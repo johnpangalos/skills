@@ -34,6 +34,8 @@ export type FigmaNode = Region & {
   strokeAlign?: "inside" | "outside" | "center";
   /** True for a dashed stroke; absent for a solid one. */
   dashed?: true;
+  /** True for a dotted stroke (every dash and gap is the stroke's width); absent otherwise. */
+  dotted?: true;
   /**
    * One radius, or [top-left, top-right, bottom-right, bottom-left] when the corners differ. Null
    * is an older export's word for corners that differ, which it can't describe.
@@ -45,7 +47,7 @@ export type FigmaNode = Region & {
    * outline: the ring's width, the gap from the box's edge to its inner edge, and its colour. Null
    * when there is none (and in an older export, which has none to compare).
    */
-  outline?: { width: number; offset: number; color: string } | null;
+  outline?: { width: number; offset: number; color: string; style?: "dotted" | "dashed" } | null;
   /** Absolutely positioned children that the export couldn't read as the outline, by layer name. Reported, not compared. */
   unmeasured?: string[];
   /** Set by loadFigmaNodes and loadFigmaPage on a root (see nodesOf). Copies of the node keep it. */
@@ -234,7 +236,8 @@ function fourOf<T>(value: T | [T, T, T, T]): [T, T, T, T] {
 }
 
 /** The CSS style a line is drawn in. */
-function lineStyle(dashed: true | undefined) {
+function lineStyle(dashed: true | undefined, dotted?: true) {
+  if (dotted) return "dotted" as const;
   if (dashed) return "dashed" as const;
   return "solid" as const;
 }
@@ -741,13 +744,17 @@ export async function expectToMatchFigma(
     let letterSpacing = 0;
     if (style.letterSpacing !== "normal") letterSpacing = px(style.letterSpacing);
     let stroke: string | null = null;
-    if (borders.some((width) => width > 0)) stroke = hex(style.borderTopColor);
+    // The colour of the first side drawn: a one-sided border (an underline) has it on that side only.
+    const colours = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];
+    const drawnSide = borders.findIndex((width) => width > 0);
+    if (drawnSide >= 0) stroke = hex(colours[drawnSide]!);
     return {
       opacity: parseFloat(style.opacity),
       fill: hex(style.backgroundColor),
       stroke,
       borders,
-      borderStyle: style.borderTopStyle,
+      // Each side's style, top, right, bottom, left: a one-sided border (an underline) has its style on that side only.
+      borderStyles: [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle],
       // An outside stroke is an outline; its width is 0 when the outline is off.
       outline: {
         width: px(style.outlineWidth) * Number(style.outlineStyle !== "none"),
@@ -797,7 +804,7 @@ export async function expectToMatchFigma(
 
   // A stroke is expected solid unless it is dashed. An older export with neither a stroke nor
   // strokeAlign says nothing about its style, so it isn't checked.
-  const styled = figma.dashed === true || (figma.stroke !== null && figma.strokeAlign !== undefined);
+  const styled = figma.dashed === true || figma.dotted === true || (figma.stroke !== null && figma.strokeAlign !== undefined);
 
   // The stroke: a border inside the box, or an outline outside it (CSS draws none outside).
   if (figma.strokeAlign === "center") {
@@ -815,19 +822,29 @@ export async function expectToMatchFigma(
     expect.soft(rendered.outline.width, "outline width").toBe(figma.strokeWeight);
     expect.soft(rendered.outline.offset, "outline offset").toBe(0);
     expectSameColor(rendered.outline.color, figma.stroke, "outline");
-    if (styled) expect.soft(rendered.outline.style, "outline style").toBe(lineStyle(figma.dashed));
+    if (styled) expect.soft(rendered.outline.style, "outline style").toBe(lineStyle(figma.dashed, figma.dotted));
   } else {
     expect
       .soft(rendered.borders, "border width (top, right, bottom, left)")
       .toEqual(fourOf<number>(figma.strokeWeight));
     expectSameColor(rendered.stroke, figma.stroke, "border");
-    if (styled) expect.soft(rendered.borderStyle, "border style").toBe(lineStyle(figma.dashed));
+    // Compared on the sides Figma draws; a side of width 0 has no style to compare.
+    if (styled) {
+      const sides = fourOf<number>(figma.strokeWeight);
+      expect
+        .soft(
+          rendered.borderStyles.filter((_, i) => sides[i]! > 0),
+          "border style, on each side Figma draws",
+        )
+        .toEqual(sides.filter((width) => width > 0).map(() => lineStyle(figma.dashed, figma.dotted)));
+    }
   }
 
   // A focus ring Figma draws as a separate frame: CSS draws it as the outline, a solid line at the
   // ring's width, offset and colour. Compared only where Figma has one.
   if (figma.outline) {
-    expect.soft(rendered.outline.style, `outline-style is ${rendered.outline.style}, Figma's is solid`).toBe("solid");
+    const style = figma.outline.style ?? "solid";
+    expect.soft(rendered.outline.style, `outline-style is ${rendered.outline.style}, Figma's is ${style}`).toBe(style);
     expect
       .soft(rendered.outline.width, `outline-width is ${rendered.outline.width}px, Figma's is ${figma.outline.width}px`)
       .toBe(figma.outline.width);

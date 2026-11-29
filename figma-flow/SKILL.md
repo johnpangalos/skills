@@ -56,7 +56,7 @@ They are in this skill's `scripts/` folder, not in the project:
   variable or style, text not linked to its property, detached frames), with a hash as its last
   line.
 - `export-node.ts`: the exact values of one or more nodes, with a hash as its last line: size and
-  position; fills, strokes (with their align and dash), radius and stroke weight, each a number or
+  position; fills, strokes (with their align, and `dotted` when every dash and gap is the stroke's width, as CSS draws dots, or `dashed` for any other dash), radius and stroke weight, each a number or
   per side or corner when those differ; rings (spread-only drop shadows) and every other shadow;
   `backdropBlur`, the radius of a visible background blur in px (the length CSS's
   `backdrop-filter: blur()` takes; 0 with none; a layer blur isn't one; two or more on a box, or
@@ -70,7 +70,7 @@ They are in this skill's `scripts/` folder, not in the project:
   `backdropBlur`). A shadow with no blur, offset or spread draws nothing and is left out, and a
   background blur of radius 0 records 0. Colours are `#rrggbb`, or `#rrggbbaa` when see-through.
   On a component's entry, `outline` is a focus ring Figma draws as a separate frame around the box
-  (an even, solid, fill-less stroke; `{ width, offset, color }` as CSS draws an outline, its
+  (an even, fill-less stroke; `{ width, offset, color }` as CSS draws an outline, with `style` `dotted` or `dashed` by the same rule when its stroke is dashed, its
   colour and weight named as `outline` and `outlineWidth` in `tokens`), and `unmeasured` names by
   layer every other absolutely positioned child the export can't read as one (a ring CSS can't
   draw exactly, such as a width or offset that isn't whole pixels, and a text that isn't the
