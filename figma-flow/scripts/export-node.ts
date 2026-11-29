@@ -21,8 +21,9 @@
 // parent. A frame's `label` is null here, because its text has entries of its own.
 //
 // What a box records: its size and position, `fill`, `stroke` and `strokeWeight` (a number, or
-// top, right, bottom, left when the sides differ; 0 with no stroke), `strokeAlign` and `dashed`
-// (with a stroke only), `radius` (a number, or top-left, top-right, bottom-right, bottom-left
+// top, right, bottom, left when the sides differ; 0 with no stroke), `strokeAlign`, and `dotted` or
+// `dashed` (with a stroke only: dotted when every dash and gap of its pattern is the stroke's width,
+// as CSS draws dots, dashed for any other pattern), `radius` (a number, or top-left, top-right, bottom-right, bottom-left
 // when the corners differ), `rings` (spread-only drop shadows: no blur and no offset, a focus
 // ring, as colour and spread), `shadows` (every other visible shadow, an inset ring included: x,
 // y, blur, spread, colour, inset), `backdropBlur` (the radius of its visible background blur, in
@@ -46,7 +47,7 @@
 // positioned children: those auto layout doesn't place (layoutPositioning ABSOLUTE), and every
 // child of a box with no auto layout. An even, stroke-only frame or rectangle around the box, with
 // nothing else on it, is a focus ring, and it becomes the box's `outline`: `{ width, offset, color }`
-// as CSS draws an outline (`offset` is the gap from the box's edge to the outline's inner edge, and
+// as CSS draws an outline, plus `style` ("dotted" or "dashed", by the rule above) when its stroke is dashed (`offset` is the gap from the box's edge to the outline's inner edge, and
 // the corners follow the box's). Its colour and weight are named in `tokens` as `outline` and
 // `outlineWidth`. Every other such child is named by its layer in `unmeasured`, which the helper
 // reports, so nothing is dropped: a second ring, a ring beside the box's own outside stroke (CSS has
@@ -287,6 +288,16 @@ export default async function exportNode(...nodeIds: string[]): Promise<string> 
   const withoutDefaults = <T extends object>(fields: T): Partial<T> =>
     Object.fromEntries(Object.entries(fields).filter(([key, value]) => !isDefault(key, value))) as Partial<T>;
 
+  // How a stroke is drawn: null when solid, "dotted" when every dash and gap of its pattern is as
+  // long as the stroke is wide (with per-side weights, the widest side's), which is what CSS's
+  // `dotted` draws, and "dashed" for any other pattern.
+  const dashOf = (node: Box | FrameNode | RectangleNode): "dotted" | "dashed" | null => {
+    if (node.dashPattern.length === 0) return null;
+    const weight =
+      single(node.strokeWeight) ?? Math.max(node.strokeTopWeight, node.strokeRightWeight, node.strokeBottomWeight, node.strokeLeftWeight);
+    return weight > 0 && node.dashPattern.every((length) => Math.abs(length - weight) < 0.01) ? "dotted" : "dashed";
+  };
+
   async function describe(node: Box, withLabel: boolean) {
     const label = withLabel ? firstText(node) : undefined;
     const laidOut = flow(node);
@@ -344,7 +355,9 @@ export default async function exportNode(...nodeIds: string[]): Promise<string> 
       opacity: round(node.opacity),
       // Inside (a CSS border), outside (an outline) or centred (half each, which CSS can't draw).
       ...(stroke !== null && { strokeAlign: node.strokeAlign.toLowerCase() }),
-      ...(stroke !== null && node.dashPattern.length > 0 && { dashed: true }),
+      // A dash: dotted when every dash and gap is the stroke's width (CSS's dots), dashed otherwise.
+      ...(stroke !== null && dashOf(node) === "dashed" && { dashed: true }),
+      ...(stroke !== null && dashOf(node) === "dotted" && { dotted: true }),
       // Every other shadow, in the order CSS lists them: a blur, an offset, or an inset ring.
       shadows: shadows
         .filter((effect) => !isRing(effect))
@@ -395,7 +408,7 @@ export default async function exportNode(...nodeIds: string[]): Promise<string> 
     return radii.map((radius) => radius * scale);
   };
   // The outline CSS would draw for a ring around its box, or null where the child isn't one. A ring
-  // is unrotated, has no fill, one visible solid stroke of one weight, no dash, no visible effect,
+  // is unrotated, has no fill, one visible solid stroke of one weight (solid, dotted or dashed), no visible effect,
   // no visible child and full opacity, and sits evenly round the box: its top-left is (-d, -d) and
   // it is the box's size plus 2d. Its corners must be the box's grown by d (a square box's ring is
   // square), since the outline's corners follow the box's. `offset` is the gap from the box's edge to
@@ -406,7 +419,7 @@ export default async function exportNode(...nodeIds: string[]): Promise<string> 
     if (!Array.isArray(child.strokes) || visible(child.strokes).length !== 1) return null;
     const color = solid(child.strokes);
     const weight = single(child.strokeWeight);
-    if (color === null || weight === null || child.dashPattern.length > 0) return null;
+    if (color === null || weight === null) return null;
     if (visible(child.effects).length > 0) return null;
     if ("children" in child && child.children.some((grandchild) => grandchild.visible)) return null;
     const inset = -child.x;
@@ -422,7 +435,9 @@ export default async function exportNode(...nodeIds: string[]): Promise<string> 
     const gap = child.strokeAlign === "OUTSIDE" ? inset : child.strokeAlign === "INSIDE" ? inset - weight : inset - weight / 2;
     // Chromium snaps an outline's width and offset to whole pixels, so a ring that isn't whole can't be matched.
     if (!Number.isInteger(round(weight)) || !Number.isInteger(round(gap))) return null;
-    return { width: round(weight), offset: round(gap), color };
+    // A dotted or dashed ring is an outline of that style; a solid one leaves `style` out.
+    const style = dashOf(child);
+    return { width: round(weight), offset: round(gap), color, ...(style !== null && { style }) };
   };
   // A component's entry: its box, and its outline and unmeasured children. The absolutely positioned
   // children are those auto layout doesn't place, and every child of a box with no auto layout. A box

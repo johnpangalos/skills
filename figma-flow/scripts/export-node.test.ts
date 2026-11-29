@@ -753,7 +753,6 @@ test("A1 hostile: a ring that isn't an even, stroke-only ring is unmeasured, not
   const cases: [string, Partial<Fake>][] = [
     ["uneven, (-2,-3)", { x: -2, y: -3 }],
     ["filled", { fills: white }],
-    ["dashed", { dashPattern: [4, 2] }],
     ["per-side weights", { strokeWeight: mixed, strokeTopWeight: 1, strokeRightWeight: 2, strokeBottomWeight: 2, strokeLeftWeight: 2 }],
     ["two stroke paints", { strokes: [bluePaint, bluePaint] }],
     ["radius 4 where CSS draws 6", { topLeftRadius: 4, topRightRadius: 4, bottomRightRadius: 4, bottomLeftRadius: 4 }],
@@ -865,4 +864,37 @@ test("format 2: a component with no absolutely positioned child has no outline o
   assert.equal("outline" in parse(out)["Plain"]!, false);
   assert.equal("unmeasured" in parse(out)["Plain"]!, false);
   assert.doesNotMatch(out, /"outline"|"unmeasured"/);
+});
+
+test("A1: a dotted or dashed ring is an outline with that style: dotted when every dash and gap is its width", async () => {
+  const styleOf = async (dashPattern: number[]) =>
+    (await entryOf(withChild(ring("50:3", "focus ring", 40, 20, 3, { dashPattern })))).outline as Record<string, unknown>;
+  assert.deepEqual(await styleOf([2, 2]), { width: 2, offset: 3, color: "#0066ff", style: "dotted" });
+  assert.deepEqual(await styleOf([4, 2]), { width: 2, offset: 3, color: "#0066ff", style: "dashed" });
+  assert.deepEqual(await styleOf([2, 3]), { width: 2, offset: 3, color: "#0066ff", style: "dashed" });
+  // A solid ring leaves `style` out, so an export written before this reads the same.
+  assert.deepEqual(await styleOf([]), { width: 2, offset: 3, color: "#0066ff" });
+});
+
+test("A1: a dotted stroke is `dotted`, by the widest side when the sides differ, and any other dash is `dashed`", async () => {
+  const solidStroke = [{ type: "SOLID", visible: true, color: { r: 0, g: 0, b: 0 } }];
+  const nodes = parse(
+    await run(
+      [
+        frame("51:1", [
+          box("51:2", "FRAME", "Dots", { strokes: solidStroke, strokeWeight: 2, dashPattern: [2, 2] }),
+          box("51:3", "FRAME", "Dashes", { strokes: solidStroke, strokeWeight: 2, dashPattern: [4, 2] }),
+          box("51:4", "FRAME", "Underline", {
+            strokes: solidStroke, strokeWeight: mixed, strokeTopWeight: 0, strokeRightWeight: 0, strokeBottomWeight: 2, strokeLeftWeight: 0, dashPattern: [2, 2],
+          }),
+        ]),
+      ],
+      "51:1",
+    ),
+  );
+  assert.equal(nodes["Page > Dots"]!.dotted, true);
+  assert.equal("dashed" in nodes["Page > Dots"]!, false);
+  assert.equal(nodes["Page > Dashes"]!.dashed, true);
+  assert.equal("dotted" in nodes["Page > Dashes"]!, false);
+  assert.equal(nodes["Page > Underline"]!.dotted, true);
 });
