@@ -366,6 +366,8 @@ function report(outcome, extra) {
     base_tree: setup.base_tree.trim(),
     diff_command: diffSince(setup.base_tree.trim()),
     notes,
+    for_the_main_conversation:
+      "Relay this report to the user: the outcome, what is still open and the project file lines. Code and test edits belong to the implementor, so don't fix an open finding yourself; list it, and offer another run.",
     ...extra,
   }
 }
