@@ -502,8 +502,8 @@ def grade(run_dir, scenario, arm):
         rules = [dict(r, kind="process") for r in PIPELINE_RULES] + rules
     for check in rules:
         kind = check.get("kind", "outcome")
-        if kind == "process" and not arm["skill"]:
-            continue  # the baseline is only held to outcomes
+        if kind == "process" and (not arm["skill"] or arm.get("process") is False):
+            continue  # the baseline, and a workflow arm whose script spawns the agents, are held to outcomes
         if "cmd" in check:
             if not workspace.exists():
                 continue

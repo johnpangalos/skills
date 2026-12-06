@@ -104,6 +104,8 @@ def command(scenario, arm, prompt):
     # a plugin-loaded skill is namespaced under its plugin name
     name = arm["source"].name if arm["skill"] else ""
     prefix = {"plugin": f"/{name}:{name} ", "project": f"/{name} "}.get(arm["skill"], "")
+    if arm.get("command"):  # another of the plugin's commands, e.g. its named workflow
+        prefix = f"/{name}:{arm['command']} "
     plugin = ["--plugin-dir", str(arm["source"])] if arm["skill"] == "plugin" else []
     for other in arm.get("also_sources", ()):  # plugins the arm's skill hands off to
         plugin += ["--plugin-dir", str(other)]

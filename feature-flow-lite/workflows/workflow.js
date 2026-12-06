@@ -174,9 +174,11 @@ const setup = await agent(
     '',
     '1. Find the feature-flow-lite folder.' +
       (pluginRootHint ? ` It is ${pluginRootHint}.` : '') +
-      ' Otherwise look for references/checks.md under ~/.claude/plugins, ~/.claude/skills and the current repo ' +
-      "(`find ~/.claude \"$PWD\" -path '*feature-flow-lite*/references/checks.md' -not -path '*/evals/*' 2>/dev/null`); " +
-      'prefer a folder that also has workflows/, and the highest version among several.',
+      ' Otherwise find references/checks.md: first ' +
+      "`find ~/.claude \"$PWD\" -path '*feature-flow-lite*/references/checks.md' -not -path '*/evals/*' 2>/dev/null`, " +
+      "and if that finds nothing (a plugin loaded with --plugin-dir), `find / -xdev -path '*feature-flow-lite*/references/checks.md' " +
+      "-not -path '*/evals/*' -not -path '/proc/*' 2>/dev/null`. Prefer a folder that also has workflows/workflow.js, and the " +
+      'highest version among several.',
     '2. Read its SKILL.md: the "Project file" section, and step 1 of "Flow" (acceptance criteria, the sibling, hostile inputs). ' +
       'Do what they say, here, yourself: read or write FEATURE_FLOW.md at the repo root (from templates/project-criteria.md if it is missing), ' +
       'then write the acceptance criteria with the sibling and hostile inputs. Spawn no agents.',
