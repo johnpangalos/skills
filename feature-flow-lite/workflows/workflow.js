@@ -23,7 +23,7 @@ export const meta = {
 // skill) and the same round resumes with it; two rulings at most. The full checks
 // run once per round as their own step (the skill's mod caches repeats; nothing
 // does here), so the implementor runs only targeted tests and the quick checks,
-// and the checks step sets aside tests that pass alone or fail on the base tree.
+// and the checks step sets aside tests that pass alone or fail on the base tree, never one the change added or edited.
 
 const request = typeof args === 'string' ? args : args?.request
 if (typeof request !== 'string' || request.trim() === '') {
@@ -158,7 +158,7 @@ const CHECK_RUN = {
           failing_lines: { type: 'string', description: 'Only the failing lines, at most ~20; empty when it passed.' },
           not_the_change: {
             type: 'string',
-            description: 'Tests that failed in the full run but passed when re-run alone, or failed the same way on the base tree, each with which; empty if none.',
+            description: 'Tests that failed in the full run but passed when re-run alone, or failed the same way on the base tree, each with which; never a test file the change added or edited; empty if none.',
           },
         },
         required: ['command', 'passed', 'failing_lines', 'not_the_change'],
@@ -415,7 +415,9 @@ async function runChecks(phaseName) {
         'So for a failing test command, re-run only its failing test files, alone, once. For any that still fail, run them again on the base tree: ' +
         `\`p=$(mktemp) && git diff --binary ${setup.base_tree.trim()} "$(${SNAPSHOT})" > "$p" && git apply -R "$p" && { <the failing test files>; ` +
         'git apply "$p"; } ; rm -f "$p"` (it takes the change out, runs them, and puts the change back; run `git status --short` after to confirm). ' +
-        'List under not_the_change the tests that passed alone or failed the same way on the base tree. The command passed if nothing else failed.',
+        'List under not_the_change the tests that passed alone or failed the same way on the base tree. The command passed if nothing else failed. ' +
+        `Never set aside a test file this change added or edited (\`git diff --name-only ${setup.base_tree.trim()} "$(${SNAPSHOT})"\` lists them): ` +
+        'a new test that fails under load is flaky, and that is the change\'s to fix, so it stays failing.',
       `Then run this and return its output as tree:\n${SNAPSHOT}`,
     ].join('\n'),
     { ...RUNNER, label: `checks ${checkRuns}`, phase: phaseName, schema: CHECK_RUN },

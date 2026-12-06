@@ -78,7 +78,8 @@ const PRODUCT = {
   library: 'fit with the codebase: follows its existing patterns, naming, doc comments, test style and changelog conventions; a maintainer would merge it as is',
   feature: 'fit with the codebase: follows its existing patterns, naming, doc comments, test style and changelog/docs conventions; a maintainer would merge it as is',
 }
-// a challenge can pass its own `probe` text; feature changes in an existing repo always do
+// a challenge can pass its own `probe` text; feature changes in an existing repo always do.
+// `judge_setup` tells the judges how to make a copy runnable (an install, a browser path) when it isn't obvious.
 
 function kindOf(ch) {
   return ch.kind === 'library' || ch.kind === 'feature' ? 'a feature change in an existing open-source repo' : 'a small greenfield coding task'
@@ -109,7 +110,7 @@ ${ch.prompt}
 BUILDS (read-only; before building or running one, copy it to a fresh folder: rm -rf /tmp/judge-${ch.id}-<letter> && cp -r <dir> /tmp/judge-${ch.id}-<letter>):
 ${builds}
 
-Independent inspectors scored each build (they may be calibrated differently from each other):
+${ch.judge_setup ? `SETUP for each copy: ${ch.judge_setup}\n\n` : ''}Independent inspectors scored each build (they may be calibrated differently from each other):
 ${JSON.stringify(reports, null, 1)}
 
 1. Re-check every blocker and major defect the inspectors claimed by reproducing it yourself. List each as confirmed or refuted with a one-line reason. Also look for anything important an inspector missed.
