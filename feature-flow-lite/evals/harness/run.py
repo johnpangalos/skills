@@ -136,6 +136,7 @@ def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
     # claude -p stops background subagents 10 minutes after the last turn by default, which cut off
     # slow gatekeepers mid-review. Wait for them; the timeout below still bounds the run.
     env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
+    env.update({k: os.path.expanduser(v) for k, v in (scenario.get("env") or {}).items()})  # e.g. a browser path the repo needs
     env.update(arm.get("env") or {})  # an arm's own variables, e.g. to turn on a mod feature for an A/B
     started = time.time()
     with open(run_dir / "trace.jsonl", "w") as trace, open(run_dir / "stderr.txt", "w") as err:
@@ -145,7 +146,10 @@ def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
             err.write("\nharness: timed out\n")
     # the skill's per-repo project file is kept with the run, out of the build a judge sees
     project_file = workspace / "FEATURE_FLOW.md"
-    if project_file.exists():
+    tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "FEATURE_FLOW.md"], cwd=workspace, capture_output=True).returncode == 0
+    if tracked and project_file.exists():  # the repo ships its own: keep a copy, and leave the build's edits to it in the diff
+        shutil.copy(project_file, run_dir / "FEATURE_FLOW.md")
+    elif project_file.exists():
         shutil.move(project_file, run_dir / "FEATURE_FLOW.md")
     diff = subprocess.run(
         "git add -A -N . ':!.claude' && git diff HEAD -- . ':!.claude'",

@@ -19,6 +19,8 @@ git remote remove origin
 git checkout -q -B main "$commit"
 case "$name" in
   chi) go mod download 2>/dev/null ;;
+  # copies, not hardlinks into the shared store, so a build that edits node_modules changes only itself
+  comp0) pnpm install -s --frozen-lockfile --prefer-offline --config.package-import-method=copy >/dev/null ;;
   click) uv sync -q --frozen ;;
   fd)
     # seed target/ from a cached build so each run only recompiles fd itself
