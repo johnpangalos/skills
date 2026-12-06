@@ -20,7 +20,10 @@ export const meta = {
 // test can't fail is treated as [blocking], and a fix round is any implementor
 // call after the first, two at most. When the implementor stops on criteria that
 // contradict each other, an Opus ruling decides (the orchestrator's job in the
-// skill) and the same round resumes with it; two rulings at most.
+// skill) and the same round resumes with it; two rulings at most. The full checks
+// run once per round as their own step (the skill's mod caches repeats; nothing
+// does here), so the implementor runs only targeted tests and the quick checks,
+// and the checks step sets aside tests that pass alone or fail on the base tree.
 
 const request = typeof args === 'string' ? args : args?.request
 if (typeof request !== 'string' || request.trim() === '') {
@@ -116,6 +119,11 @@ const SETUP = {
     approved_differences: { type: 'string', description: 'Wrappers only; empty otherwise.' },
     targeted_check: { type: 'string', description: 'How to run one test file or package.' },
     full_checks: { type: 'array', items: { type: 'string' }, description: 'Every command the project file lists under Checks: Full, in order.' },
+    quick_checks: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'The full checks that are not a run of the whole test suite (lint, format, type check), in order; empty if every one is.',
+    },
     run_it: { type: 'string', description: "The project file's Run it line." },
     project_checklist: { type: 'string', description: "The project file's Reviewer checklist, word for word." },
     checks_catalog: {
@@ -134,7 +142,7 @@ const SETUP = {
   },
   required: [
     'plugin_root', 'project_file', 'existing_codebase', 'base_tree', 'goal', 'files', 'constraints', 'acceptance_criteria',
-    'approved_differences', 'targeted_check', 'full_checks', 'run_it', 'project_checklist', 'checks_catalog', 'triggered',
+    'approved_differences', 'targeted_check', 'full_checks', 'quick_checks', 'run_it', 'project_checklist', 'checks_catalog', 'triggered',
   ],
 }
 const CHECK_RUN = {
@@ -148,8 +156,12 @@ const CHECK_RUN = {
           command: { type: 'string' },
           passed: { type: 'boolean' },
           failing_lines: { type: 'string', description: 'Only the failing lines, at most ~20; empty when it passed.' },
+          not_the_change: {
+            type: 'string',
+            description: 'Tests that failed in the full run but passed when re-run alone, or failed the same way on the base tree, each with which; empty if none.',
+          },
         },
-        required: ['command', 'passed', 'failing_lines'],
+        required: ['command', 'passed', 'failing_lines', 'not_the_change'],
       },
     },
     tree: { type: 'string', description: 'The output of the snapshot command.' },
@@ -202,7 +214,8 @@ const setup = await agent(
     `4. After FEATURE_FLOW.md is final, run this and return its output as base_tree:\n${SNAPSHOT}`,
     '5. Read references/checks.md and return every "## " section in checks_catalog, copied exactly: same words, same line breaks. ' +
       'Under triggered, list the titles of the sections whose trigger the request or your criteria already match. Usually 0 to 3.',
-    '6. full_checks are every command under Checks: Full in the project file, even ones the request did not name.',
+    '6. full_checks are every command under Checks: Full in the project file, even ones the request did not name. ' +
+      'quick_checks are those of them that do not run the whole test suite (lint, format, type check).',
   ].join('\n'),
   { label: 'criteria', phase: 'Criteria', schema: SETUP },
 )
@@ -263,7 +276,8 @@ function handoff(role, extra) {
   const checks =
     role === 'reviewer'
       ? `CHECKS: run it with: ${setup.run_it}. The orchestrator has run the full checks; don't re-run them.`
-      : `CHECKS: while working: ${setup.targeted_check}\nAt the end, once: ${setup.full_checks.join(' && ')}`
+      : `CHECKS: while working: ${setup.targeted_check}\nAt the end, once: ${[setup.targeted_check, ...setup.quick_checks].join(' && ')}\n` +
+        `The full checks (${setup.full_checks.join(' && ')}) run as their own step right after you; don't run them.`
   return [
     `GOAL: ${setup.goal}`,
     `FILES: ${files}`,
@@ -397,11 +411,19 @@ async function runChecks(phaseName) {
       'From the repo root, run each command below once, in order, and report each result. Edit no file.',
       ...setup.full_checks.map(c => `- ${c}`),
       'For a failing command, quote only the failing lines, at most about 20.',
+      'A test run can fail for reasons that are not this change: a machine under load, a test killed for memory, a failure already on the base commit. ' +
+        'So for a failing test command, re-run only its failing test files, alone, once. For any that still fail, run them again on the base tree: ' +
+        `\`p=$(mktemp) && git diff --binary ${setup.base_tree.trim()} "$(${SNAPSHOT})" > "$p" && git apply -R "$p" && { <the failing test files>; ` +
+        'git apply "$p"; } ; rm -f "$p"` (it takes the change out, runs them, and puts the change back; run `git status --short` after to confirm). ' +
+        'List under not_the_change the tests that passed alone or failed the same way on the base tree. The command passed if nothing else failed.',
       `Then run this and return its output as tree:\n${SNAPSHOT}`,
     ].join('\n'),
     { ...RUNNER, label: `checks ${checkRuns}`, phase: phaseName, schema: CHECK_RUN },
   )
   if (!result) return { passed: false, failing: 'the checks step returned nothing', tree: undefined }
+  for (const r of result.results) {
+    if (r.not_the_change.trim()) note(`checks ${checkRuns}: set aside as not this change (${r.command}): ${r.not_the_change.trim()}`)
+  }
   const failing = result.results
     .filter(r => !r.passed)
     .map(r => `${r.command}\n${r.failing_lines}`)
