@@ -45,6 +45,15 @@ spawn or a tool call; it keeps the handoffs and the loop honest:
 
 Act on its notes.
 
+## As a workflow
+
+The same flow also ships as a named workflow, `feature-flow-lite:workflow`
+(`workflows/workflow.js`): a script runs the steps below, the fix-round cap and the handoffs, and
+spawns an Opus agent for the criteria, the triggered checks and the final read. Run it only when
+the user asks for the workflow: call the Workflow tool with that name and the request as `args`
+(a string, or `{ request, pluginRoot }`), then report from what it returns. Otherwise run the
+flow here.
+
 ## Project file
 
 What holds for every change in one repo lives in that repo, in `FEATURE_FLOW.md` at the repo

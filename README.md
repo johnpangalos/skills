@@ -32,6 +32,8 @@ feature-flow-lite ships four named subagents (`feature-flow-lite:implementor` an
 
 feature-flow-lite keeps what's true of one repo (check commands, conventions, standing criteria, the reviewer's checklist) in that repo's `FEATURE_FLOW.md`. The first run writes it from [`templates/project-criteria.md`](feature-flow-lite/templates/project-criteria.md); edit and commit it like a CLAUDE.md.
 
+feature-flow-lite also ships the same flow as a named workflow, `feature-flow-lite:workflow` (in a plugin install). Ask for it by name ("run the feature-flow-lite workflow on …"): a script then drives the steps, the handoffs and the two-round cap instead of the main conversation, an Opus agent writes the criteria and does the final read, and it returns a report for the main conversation to relay.
+
 feature-flow-lite also ships a mod that needs Claude Code v2.1.287 or later and loads only where the plugin's hooks load. It keeps the acceptance criteria and triggered checks in every handoff, carries the reviewer's blocking findings into the next fix round, notes the last fix round, a test that can't fail and edits the main conversation makes itself, and prints `/ff-usage`. It only adds notes and text; it never blocks a call.
 
 ```sh
