@@ -54,6 +54,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Check queue | Background checks queued for one low-priority, one-thread worker that agents can preempt | On react-aria, same load: panel + queued mod 25.2 min, panel alone 27.9 min; both pass everything and the audit would merge both (against 51–64 min for the unqueued mod). Also fixed two base-check bugs. | Keep (1 build per arm) |
 | Heavy limiter | The queued mod with heavy-limiter (one machine-wide pool of cores and memory), on the final code, the macOS port included | One react-aria build alone: 30.2 min, every outcome check and the probe pass; the audit wanted two new eslint nesting warnings fixed. Base checks, agents' checks and queued checks all ran through the pool; nothing waited. | Works end to end (1 build) |
 | Panel repeats | Do the panel's time and quality hold over more builds? | Quality held: all 4 new builds pass every outcome check, and the audit would merge all 4. Time didn't: chi-etag took 25.4 and 37.0 min against 18.8, because fix rounds vary from 1 to 4. | Panel kept; time is 19–37 min, not 20 |
+| Workflow (0.6) | Does the flow run as a script (named workflow) as well as by the main conversation? | Level on outcomes (one Flush miss each in 6 builds), cost ($1.66 against $1.62) and judged quality (7.38 against 7.17); main context halved; slower on chi-etag (29 against 22 min). | Shipped as an option; the skill stays the default |
 
 ### Earlier rounds (1–5)
 
@@ -582,6 +583,28 @@ What to take from it:
 
 On chi-etag that is about $3.00 a build against $6.68–7.67 for the Opus panel (55–60% less) and about 20 minutes against 31–40; on rac-shadow-hide about $3.94 against $6.21 for shipped 0.3 and $4.88–5.98 for the Opus panel (25–35% less), in about the same 26 minutes. It's 3 builds on one task and 2 on the other: repeat the combo at 5+ builds per task before reading a quality difference into it.
 
+### 22. The flow as a named workflow (0.6)
+
+feature-flow-lite 0.6 also ships the flow as a script, `workflows/workflow.js`, run with the Workflow tool as `feature-flow-lite:workflow`. The script runs the steps, the two-fix-round cap and the handoffs; Opus agents write the criteria, pick the triggered checks from the diff and do the final read; the four roles and a check runner are Haiku. The main conversation only launches it and relays the report. Arms: `lite-shipped-0.5` (the skill as it is, with its mod) against `lite-workflow` (the same plugin, invoked as `/feature-flow-lite:workflow`, held to outcome checks only because the script, not the main conversation, spawns the agents). Both run the main session on Opus at medium. Three builds per arm on each task, two at a time on a 4-CPU machine, then blind-judged: one Opus inspector per build and two independent Opus judges per task. The two judges' scores never differed by more than 0.5 on any build.
+
+| Task | Arm | Cost | Time | Main context | Outcome | Probes | Judges |
+|---|---|---|---|---|---|---|---|
+| chi-etag | skill 0.5 | $1.96, $1.72, $1.69 (mean $1.79) | 23, 21, 21 min | 96–105k | 5/5, 5/5, **4/5** | 6, 6, 7 of 7 | 8, 8, 5.5 (**7.17**) |
+| chi-etag | workflow | $1.86, $1.99, $1.55 (mean $1.80) | 27, 29, 32 min | 45–49k | 5/5, 5/5, **4/5** | 6, 7, 5 of 7 | 7, 7.5, 6 (**6.83**) |
+| click-duration | skill 0.5 | $1.24, $1.94, $1.18 (mean $1.45) | 10, 17, 10 min | 85–110k | 6/6 ×3 | 6, 7, 6 of 8 | 7, 7, 7.5 (**7.17**) |
+| click-duration | workflow | $1.53, $1.50, $1.54 (mean $1.52) | 15, 11, 13 min | 40–41k | 6/6 ×3 | 7, 6, 6 of 8 | 8, 8, 7.75 (**7.92**) |
+
+- **Level on correctness and cost.** Each arm failed one outcome check in six builds, and it was the same one: the hidden `TestFlushDoesNotBypassTheBuffer` on chi-etag, where the build let a Flush stream the response. Both judges named that as what separated the chi-etag builds. Mean cost $1.62 for the skill and $1.66 for the workflow.
+- **The workflow keeps the main thread small, and its agents spend the saving.** The main conversation ends at 40–49k tokens of context against 85–110k, and costs $0.62–0.75 against $1.10–1.81. The workflow's own Opus agents (criteria, triggered checks, final read) cost about the same again, because each starts fresh and re-reads the repo and the skill.
+- **Slower on chi-etag.** 27–32 min against 21–23: every chi-etag workflow build used both fix rounds (two then ran a third review), and the script runs the full checks as a separate Haiku step each round. On click-duration the time was level (11–15 min against 10–17).
+- **Judges: a split by task.** Workflow builds ranked higher on click-duration (7.92 against 7.17; the judges credited a small `--help` default change in one and a syntax hint in error messages in another) and lower on chi-etag (6.83 against 7.17; one Flush miss each, but the skill's two other builds scored 8 and 8 against 7 and 7.5: the workflow's two buffered non-200 responses and accepted `*` inside a list, and one added the most net/http emulation chi doesn't need). Overall 7.38 against 7.17, inside the roughly 0.9-point spread one build carries.
+- **The script holds the rules the skill's orchestrator skips.** Every skill build failed at least one process check (handoffs without `GOAL:` in five, stages not announced in five); the workflow builds the handoffs, so the template and the round cap hold by construction. In all six workflow builds every triggered check reached the implementor and reviewer word for word.
+- **One gap: a blocked run.** In one chi-etag workflow build the second fix round returned `blocked` on two of its own criteria contradicting each other (HEAD with no body and `If-None-Match: *`). The main conversation then settled it and edited the code itself, despite the report saying to relay open findings. That build is the workflow's Flush miss.
+
+**Recommendation.** Keep the skill as the default and ship the workflow as an option, as 0.6 does. On these two tasks it matches the skill on correctness, cost and judged quality, and its process holds by construction, but it's slower on the harder task and 3 builds per task can't separate the two. Worth trying next: stop the final read from sending work back when a fix round was already spent on review findings, and give the criteria agent the hostile-inputs rule that "a buffering wrapper's Flush must not stream" for wrappers, since both arms missed it once.
+
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals, probes, blind mapping and judging) is in `harness/workflow-bench-data/`.
+
 ### Open questions
 
 - Does v5 plus the screenshot reviewer alone (without v9's verify paragraph) keep the product gain and the tests?
@@ -671,6 +694,7 @@ Process checks (`kind: process`) apply only to skill arms. Outcome checks (hidde
 | `lite-review-gate`, `lite-review-gate-cache` | The `review-gate` variant (one Opus gatekeeper that reviews and decides, a criteria check before the implementor, the investigator started at once); the second arm sets `FEATURE_FLOW_CHECK_CACHE=1` through its `env` |
 | `lite-review-panel`, `lite-review-panel-mod` | The `review-panel` variant (three gatekeepers at once by focus, batched fixes verified by `SendMessage`, a fresh final gate; check cache on, `SendMessage` allowed, session persistence kept), and `review-panel-mod`, the same plus `FEATURE_FLOW_EXTRAS=1` (base checks, checks ahead, request and `RULED ON` added to handoffs) |
 | `lite-0.3-*` | Section 21's cost cuts on top of `lite-shipped-0.3`: `lean-orch`, `orch-low` (`--effort low`), `sonnet-orch` (`--model sonnet`), `one-fix-round`, `two-panel`, `sonnet-repo-seat` (a Sonnet `repo-panelist`), and `combo` (lean-orch + one-fix-round at `low`). Their builds' data (gzipped traces, gradings, audits, probes, `threads.json`) is in `harness/cost-cuts-data/`. |
+| `lite-shipped-0.5`, `lite-workflow` | Section 22: the skill as shipped in 0.5, and the same plugin invoked as its named workflow (`command: "workflow"`, `Workflow` allowed, `process: false` so only outcome checks apply). Data in `harness/workflow-bench-data/`. |
 
 The full feature-flow skill isn't in the tree any more, so its arms load it from history: an arm can pin any git `ref` of any skill `folder`, and the harness extracts that version with `git archive`. An arm can also lay a variant's files over the skill (`variant`: `harness/variants/<name>/`, which can replace SKILL.md or add and replace agents), pin every agent's model and effort or a single agent's (`agents`), set environment variables for its runs (`env`), and tell the grader which model every role should run on (`roster_model`). The skill's value claim is that `lite-v2` matches `baseline` on outcomes for no more money.
 
