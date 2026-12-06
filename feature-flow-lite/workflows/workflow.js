@@ -18,7 +18,9 @@ export const meta = {
 // ACCEPTANCE CRITERIA and one TRIGGERED CHECKS block, the reviewer's [blocking]
 // findings go to the implementor in its own words, a [minor] finding that says a
 // test can't fail is treated as [blocking], and a fix round is any implementor
-// call after the first, two at most.
+// call after the first, two at most. When the implementor stops on criteria that
+// contradict each other, an Opus ruling decides (the orchestrator's job in the
+// skill) and the same round resumes with it; two rulings at most.
 
 const request = typeof args === 'string' ? args : args?.request
 if (typeof request !== 'string' || request.trim() === '') {
@@ -27,6 +29,7 @@ if (typeof request !== 'string' || request.trim() === '') {
 const pluginRootHint = typeof args === 'object' && args !== null && typeof args.pluginRoot === 'string' ? args.pluginRoot : undefined
 
 const MAX_FIX_ROUNDS = 2
+const MAX_RULINGS = 2
 
 // The roles' pins, as in agents/*.md. Passed on every call so the pins hold
 // whatever the session's model is.
@@ -153,6 +156,19 @@ const CHECK_RUN = {
   },
   required: ['results', 'tree'],
 }
+const RULING = {
+  type: 'object',
+  properties: {
+    decided: { type: 'boolean', description: 'False only when the request leaves a choice users would see, which only they can make.' },
+    ruling: {
+      type: 'string',
+      description: 'What the implementor does now, in a few sentences: which criterion wins and why, and each test to change because it encodes the one that lost.',
+    },
+    acceptance_criteria: { type: 'string', description: 'The full list again, the losing line rewritten; every other line unchanged.' },
+    question: { type: 'string', description: 'When not decided: the one question for the user. Empty otherwise.' },
+  },
+  required: ['decided', 'ruling', 'acceptance_criteria', 'question'],
+}
 const FINAL_READ = {
   type: 'object',
   properties: {
@@ -219,7 +235,9 @@ if (setup.existing_codebase) {
       `FILES: ${files}`,
       `ACCEPTANCE CRITERIA:\n${criteria}`,
       '',
-      'Under conventions, list each convention a change like this has to follow here, as a testable statement.',
+      'Under conventions, list each convention a change like this has to follow here, as a testable statement. ' +
+        'Only where this change does what the code you copy it from does: where it differs (it buffers what that code ' +
+        'streams, say), write what the convention becomes here, or leave it out.',
     ].join('\n'),
     { ...ROLES.investigator, label: 'investigator', phase: 'Investigate', schema: INVESTIGATION },
   )
@@ -236,7 +254,7 @@ if (setup.existing_codebase) {
     note('The investigator returned nothing; the implementor works from the criteria alone.')
   }
 }
-// From here on the criteria block is fixed: every handoff carries it unchanged.
+// From here on the criteria block is fixed, but for a ruling: every handoff carries it unchanged.
 
 const triggeredBlock = () =>
   triggered.length ? `TRIGGERED CHECKS:\n\n${triggered.map(t => catalog.get(t)).join('\n\n')}` : 'TRIGGERED CHECKS: none'
@@ -299,9 +317,53 @@ let implementorCalls = 0
 let fixRounds = 0
 let testsTouched = false
 let blocked
+let question
+const rulings = []
+
+// The orchestrator's ruling on what stopped the implementor. Returns the ruling
+// text, or undefined when only the user can decide (question is then set).
+async function rule(phaseName, stopped) {
+  const ruling = await agent(
+    [
+      'You are the orchestrator of a feature-flow-lite run. The implementor stopped: it found the acceptance criteria, ' +
+        'or a criterion and a test, contradicting each other, and deciding which wins is your job, not its. Edit no code or test.',
+      `REQUEST:\n${request.trim()}`,
+      `ACCEPTANCE CRITERIA:\n${criteria}`,
+      setup.approved_differences.trim() ? `APPROVED DIFFERENCES: ${setup.approved_differences.trim()}` : '',
+      `WHAT STOPPED IT:\n${stopped.summary}\n${stopped.findings.map(f => `- [${f.tag}] ${f.text}`).join('\n')}\n${stopped.open_questions}`,
+      '',
+      'Decide from the request first, then the standard or the existing code it points to; read the code if you need to. ' +
+        'Pick the reading a maintainer of this repo would merge. Set decided to false only if the request leaves a choice ' +
+        'users would see and gives nothing to decide it by.',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    { label: `ruling ${rulings.length + 1}`, phase: phaseName, schema: RULING },
+  )
+  ran.push('ruling')
+  if (!ruling) return undefined
+  if (!ruling.decided) {
+    question = ruling.question
+    note(`Only the user can decide: ${ruling.question}`)
+    return undefined
+  }
+  rulings.push(ruling.ruling)
+  if (ruling.acceptance_criteria.trim()) criteria = ruling.acceptance_criteria.trim()
+  note(`Ruling ${rulings.length}: ${ruling.ruling}`)
+  return ruling.ruling
+}
+
+async function implementorCall(label, phaseName, extra) {
+  const result = await agent(handoff('implementor', extra), { ...ROLES.implementor, label, phase: phaseName, schema: RESULT })
+  ran.push(label)
+  if (!result) note(`${label} returned nothing.`)
+  else if (result.files_touched.some(isTestFile)) testsTouched = true
+  return result
+}
 
 // One implementor call; a fix round when it isn't the first. Undefined when no
-// fix round is left.
+// fix round is left. A ruling resumes the same round: the round was cut short
+// by the criteria, not by the implementor.
 async function implement(label, phaseName, extra) {
   if (implementorCalls > 0) {
     if (fixRounds >= MAX_FIX_ROUNDS) return undefined
@@ -309,18 +371,21 @@ async function implement(label, phaseName, extra) {
     if (fixRounds === MAX_FIX_ROUNDS) log('This is the second fix round, the last one.')
   }
   implementorCalls += 1
-  const result = await agent(handoff('implementor', extra), { ...ROLES.implementor, label, phase: phaseName, schema: RESULT })
-  ran.push(label)
-  if (!result) {
-    note(`${label} returned nothing.`)
-    return null
+  let result = await implementorCall(label, phaseName, extra)
+  while (result && result.status === 'blocked' && rulings.length < MAX_RULINGS) {
+    const ruling = await rule(phaseName, result)
+    if (ruling === undefined) break
+    result = await implementorCall(`${label} after ruling`, phaseName, [
+      ...extra,
+      `ORCHESTRATOR'S RULING: (this settles what stopped you; the criteria above already say so, and it overrides "don't edit" for the tests it names)\n${ruling}`,
+    ])
   }
+  if (!result) return null
   if (result.status === 'blocked') {
     blocked = `${label}: ${result.summary} ${result.open_questions}`
     note(`The implementor is blocked: ${result.summary}`)
   }
-  if (result.files_touched.some(isTestFile)) testsTouched = true
-  else if (!testsTouched) note(`${label} changed no test files; the acceptance criteria require tests.`)
+  if (!testsTouched) note(`${label} changed no test files; the acceptance criteria require tests.`)
   return result
 }
 
@@ -357,6 +422,11 @@ async function checkAndFix(phaseName) {
 
 function report(outcome, extra) {
   return {
+    for_the_main_conversation:
+      'Relay this report to the user and stop. Edit no file and run no fix yourself, whatever the outcome and however small ' +
+      'the fix looks: an edit here skips the tests-first build, the checks and the review. List what is open' +
+      (question ? `, ask the user "${question}"` : '') +
+      ', and offer another run of the workflow with the answer added to the request.',
     outcome,
     fix_rounds: fixRounds,
     agents_ran: ran,
@@ -365,9 +435,9 @@ function report(outcome, extra) {
     triggered_checks: triggered,
     base_tree: setup.base_tree.trim(),
     diff_command: diffSince(setup.base_tree.trim()),
+    rulings,
+    question_for_the_user: question,
     notes,
-    for_the_main_conversation:
-      "Relay this report to the user: the outcome, what is still open and the project file lines. Code and test edits belong to the implementor, so don't fix an open finding yourself; list it, and offer another run.",
     ...extra,
   }
 }

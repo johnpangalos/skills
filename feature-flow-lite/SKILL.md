@@ -49,10 +49,11 @@ Act on its notes.
 
 The same flow also ships as a named workflow, `feature-flow-lite:workflow`
 (`workflows/workflow.js`): a script runs the steps below, the fix-round cap and the handoffs, and
-spawns an Opus agent for the criteria, the triggered checks and the final read. Run it only when
-the user asks for the workflow: call the Workflow tool with that name and the request as `args`
-(a string, or `{ request, pluginRoot }`), then report from what it returns. Otherwise run the
-flow here.
+spawns an Opus agent for the criteria, the triggered checks, the final read, and a ruling when
+the implementor stops on criteria that contradict each other. Run it only when the user asks for
+the workflow: call the Workflow tool with that name and the request as `args` (a string, or
+`{ request, pluginRoot }`), then report from what it returns and edit nothing yourself: an open
+finding goes to the user, with an offer of another run. Otherwise run the flow here.
 
 ## Project file
 
@@ -92,7 +93,11 @@ belongs in the Reviewer checklist with its trigger. Never remove a line the user
    (`git log -S<sibling name> --stat` shows where), and how it reports errors. If the new code
    wraps or stands in for something (a response writer, a stream, a handler, a parameter type),
    list every optional interface or capability the wrapped thing can have and require the new
-   code to forward or handle each one the way the sibling does. Copy the sibling's user-facing
+   code to forward or handle each one the way the sibling does, where it does what the sibling
+   does. Where it doesn't (it buffers what the sibling streams, say), decide each one against
+   what the new code promises instead: a buffering writer's Flush, ReadFrom or Hijack must not
+   send the buffered bytes early, so forwarding Flush as a streaming sibling does is a bug
+   there. Write that decision as the criterion. Copy the sibling's user-facing
    behavior too: how it shows in help output, how its errors, bounds and defaults are worded.
    Name the sibling's path in FILES. When the request changes the wrapped thing's behavior on
    purpose (buffer what it would stream, rewrite a header it would pass through), list each
@@ -107,7 +112,8 @@ belongs in the Reviewer checklist with its trigger. Never remove a line the user
 2. **Investigator**, on every task in an existing codebase (skip it only for a new project in
    an empty repo). Give it the request and your acceptance criteria. Pass its findings into the
    implementor's handoff under FILES and CONSTRAINTS, and add any convention it finds to the
-   acceptance criteria.
+   acceptance criteria, unless it contradicts one: a convention copied from code that does
+   something different (streams where this buffers) loses to the criterion.
 3. **Implementor** with the handoff below. It works tests first: an executable test for every
    acceptance criterion and hostile input, run and seen to fail, before any non-test code, and it
    returns which test covers which criterion. Give it, as `TRIGGERED CHECKS:`, the items in
