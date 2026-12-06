@@ -152,7 +152,8 @@ def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
     elif project_file.exists():
         shutil.move(project_file, run_dir / "FEATURE_FLOW.md")
     diff = subprocess.run(
-        "git add -A -N . ':!.claude' && git diff HEAD -- . ':!.claude'",
+        # `git add` exits 1 when the repo ignores .claude itself, which isn't a reason to skip the diff
+        "git add -A -N . ':!.claude'; git diff HEAD -- . ':!.claude'",
         shell=True, cwd=workspace, capture_output=True, text=True,
     ).stdout
     (run_dir / "diff.patch").write_text(diff)
