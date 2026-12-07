@@ -56,6 +56,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Panel repeats | Do the panel's time and quality hold over more builds? | Quality held: all 4 new builds pass every outcome check, and the audit would merge all 4. Time didn't: chi-etag took 25.4 and 37.0 min against 18.8, because fix rounds vary from 1 to 4. | Panel kept; time is 19–37 min, not 20 |
 | Workflow (0.6) | Does the flow run as a script (named workflow) as well as by the main conversation? | Level on outcomes (one Flush miss each in 6 builds), cost ($1.66 against $1.62) and judged quality (7.38 against 7.17); main context halved; slower on chi-etag (29 against 22 min). | Shipped as an option; the skill stays the default |
 | Workflow fixes (0.6.1–0.6.3), bigger task | Do the Flush criterion, a report-only main thread and once-per-round checks fix the workflow, and does it hold on a bigger task? | chi-etag: every build passed Flush; workflow 7.67 against skill 7.58 at about the same cost. comp0 (a cross-cutting React fix): workflow 5.67 against 7.12, 45% dearer ($2.94 against $2.04), 11 min slower; one workflow build shipped a regression from its unreviewed last fix round and said so. react-spectrum's workflow builds timed out on its suite. | Skill stays the default; 0.6.3 keeps a build's own flaky tests failing |
+| Workflow 0.7.4 | Does 0.7.4 (one build, reined-in base comparison, back-to-green, last round for the final read, criteria first) close the gap? | chi-etag: 7.33 against the skill's 7.42 and 0.6's 7.17, the cheapest arm ($1.67), 5 min slower than the skill. comp0: 5.08 against 0.6's 5.58 and the skill's 6.75, $3.01 against $2.04, 51 against 35 min; one build ran out of rulings and ended unchecked. The run summary was never written (`.git` writes need approval). | Skill stays the default; 0.7.5 to fix the summary and check after a blocked end |
 
 ### Earlier rounds (1–5)
 
@@ -683,7 +684,29 @@ The two settings did what they were for: one build per run, back inside the time
 
 The only `negative_message_says_negative` miss left also failed in every 0.6 build. Two builds per round is a small sample: 0.7.4 matches 0.6 on click-duration, which is the bar for running comp0 and chi-etag again.
 
-Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, and the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`.
+**0.7.4 on chi-etag and comp0.** Three builds each of `lite-workflow-0.7.4` (`c3dca4a`), blind-judged together with the three skill and three 0.6 workflow builds from earlier in this section (nine builds per task, one Opus inspector per build, two Opus judges). The old builds were judged again on this panel, so their scores below differ a little from the ones above; the order within each task holds.
+
+| | Cost | Time | Outcome | Probes | Judges |
+|---|---|---|---|---|---|
+| chi-etag: skill 0.6.1 | mean $1.79 | 22 min | 5/5 ×3 | 6, 6, 6 of 7 | 6.75, 7.25, 8.25 (**7.42**) |
+| chi-etag: workflow 0.6.1 | mean $1.91 | 32 min | 5/5 ×3 | 6, 6, 6 of 7 | 7, 7.25, 7.25 (**7.17**) |
+| chi-etag: workflow 0.7.4 | $1.74, $1.62, $1.65 (mean $1.67) | 28, 28, 26 min | 5/5 ×3 | 7, 6, 6 of 7 | 7.5, 7.5, 7 (**7.33**) |
+| comp0: skill 0.6.2 | mean $2.04 | 35 min | 7/7 ×3 | — | 7.25, 6, 7 (**6.75**) |
+| comp0: workflow 0.6.2 | mean $2.94 | 46 min | 6/7, 7/7, 7/7 | — | 3.5, 5.25, 8 (**5.58**) |
+| comp0: workflow 0.7.4 | $3.10, $2.87, $3.06 (mean $3.01) | 48, 52, 53 min | **6/7, 6/7**, 7/7 | — | 3, 6.25, 6 (**5.08**) |
+
+- **chi-etag: level with the skill, and the cheapest of the three.** 0.7.4 scored 7.33 against the skill's 7.42 and the 0.6 workflow's 7.17, at $1.67 against $1.79 and $1.91. One build passed all 7 probes, the only one of these nine to do so. It is still slower than the skill (27 against 22 min). Every build used both fix rounds. The base comparison raised blocking findings (trailers, Hijack, CloseNotifier) with a base and a change result each. The final read sent its findings to the last round as 0.7.3 intended.
+- **comp0: no better than 0.6, and behind the skill.** 0.7.4 scored 5.08 against 5.58 for the 0.6 workflow and 6.75 for the skill. It cost about 50% more than the skill ($3.01 against $2.04) and took about 16 minutes longer (51 against 35 min). Two builds scored 6 to 6.5, near the skill's weakest. Both ignore `autoFocus` on a `tabIndex={-1}` element, and one adds a line to `CONTINUE.md` for a nested `defaultOpen` case every build fails, which trips the check that `CONTINUE.md` no longer lists the gap. One build scored 3.
+- **The build that scored 3 ran out of rulings.** Its criteria ruled out reading React's private `__reactProps$`, which all other eight builds do. The implementor then patched `HTMLElement.prototype.focus` during commits instead, and blocked three times in its first fix round on criteria it couldn't meet together. Two Opus rulings settled two of them. The third block ended the run with no checks after the fix, so the failing browser test the grader found went unreported. The judges scored it 3 for that red gate, the global monkey-patch, and missing remounted controls. It was the only build to avoid React internals, which the judges counted against every other build.
+- **The run summary was never written, in any of the six builds.** The workflow writes it to `.git/ff-last-run.md`. In a headless session a write inside `.git` needs an approval no one can give, so all six summary agents reported the write as denied. In an interactive session the same write would likely stop the run for a permission prompt. The steer file is only read, and isn't affected.
+
+**Verdict.** 0.7.4 recovered the click-duration score and is the cheapest arm on chi-etag. On the bigger task it is no better than 0.6, which trailed the skill. Keep the skill as the default and the workflow as an option. Two fixes for 0.7.5:
+- Keep the run summary outside `.git`: return it in the workflow's result and have the main conversation show it, or write it to a path the session can write without approval.
+- When the last ruling leaves the implementor blocked, run the checks once before reporting, so a red gate is in the report.
+
+Each arm is 3 builds per task, and comp0's gaps rest largely on one build per workflow arm.
+
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, and the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`.
 
 ### Open questions
 
