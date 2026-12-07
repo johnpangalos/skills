@@ -56,9 +56,9 @@ only when the user asks for the workflow: call the Workflow tool with that name 
 - `{ request, mode: 'criteria' }` stops after the acceptance criteria and returns them with a
   `setup`. Show the user the criteria, then run it again with `{ request, setup }`, the user's
   edits in `setup.acceptance_criteria`, to build from exactly those.
-- `candidates` (1 to 3, default 2) is how many first builds run side by side in separate
+- `candidates` (1 to 3, default 1) is how many first builds run side by side in separate
   checkouts; the one that passes the checks with the fewest blocking review findings is kept.
-  1 builds once in the repo.
+  1 builds once in the repo. More than 1 costs more time and didn't improve results in testing.
 
 While it runs it logs a steer file (`.git/ff-steer.md`). To pass the run a note from the user,
 write it there: the next checks step reads it, every later handoff carries it, and a note that

@@ -1,12 +1,12 @@
 export const meta = {
   name: 'workflow',
-  description: 'feature-flow-lite as code: Haiku map, Opus criteria, parallel Haiku builds, simplify, red-team and base-behavior review, at most two fix rounds',
+  description: 'feature-flow-lite as code: Haiku map, Opus criteria, Haiku build (optionally several side by side), simplify, red-team and base-behavior review, at most two fix rounds',
   whenToUse:
     'A feature, a small project or a multi-file bug fix, when you want the feature-flow-lite pipeline run as a fixed script instead of by the main conversation. Pass the request as args: a string, or { request, pluginRoot, mode, setup, candidates }.',
   phases: [
     { title: 'Investigate', detail: 'investigator (haiku) maps the code for the criteria' },
     { title: 'Criteria', detail: 'project file, acceptance criteria, sibling, hostile inputs, a brief for later steps' },
-    { title: 'Build', detail: 'implementors (haiku), tests first, in parallel checkouts; the best passing build is kept' },
+    { title: 'Build', detail: 'implementors (haiku), tests first; with candidates > 1, side by side in separate checkouts and the best passing one is kept' },
     { title: 'Simplify', detail: 'simplifier (haiku), reverted if it breaks the checks' },
     { title: 'Review', detail: 'red-team reviewer and a base-behavior comparison (haiku); blocking findings back to the implementor' },
     { title: 'Final read', detail: 'the whole diff against the sibling and hostile inputs' },
@@ -26,16 +26,17 @@ export const meta = {
 // change added or edited.
 //
 // What a script does that the skill's conversation can't, or doesn't reliably:
-// - Parallel builds. Builds of one request vary more than any setting does, and
-//   the Haiku builds are the cheap part, so the first build runs `candidates` times
-//   (default 2) in separate git worktrees. The one that passes the checks with the
-//   fewest blocking review findings is kept; its review is the first review.
+// - Optional parallel builds. With `candidates` above 1 (default 1, at most 3) the
+//   first build runs that many times in separate git worktrees. The one that passes
+//   the checks with the fewest blocking review findings is kept; its review is the
+//   first review. Off by default: it cost time without improving results in testing.
 // - Back to green. A fix round that leaves the checks failing with no round left
 //   is undone: the tree goes back to the last one that passed, and what that round
 //   was sent stays open in the report.
 // - A base comparison. A second Haiku reviewer runs the same probes on the change
-//   and on the base tree, so behavior the request didn't ask to change can't move
-//   quietly.
+//   and on the base tree and reports what moved. Only a difference it reproduced on
+//   both trees, which the request didn't ask for, counts as blocking; findings about
+//   new behavior with no base counterpart are minor.
 // - Fewer Opus re-reads. The investigator maps the code first and the criteria step
 //   writes from its map, then hands a short brief to the final read and the
 //   rulings, which don't re-read the skill or the repo. Picking the triggered
@@ -54,7 +55,7 @@ if (typeof request !== 'string' || request.trim() === '') {
 }
 const pluginRootHint = typeof opts.pluginRoot === 'string' ? opts.pluginRoot : undefined
 const MODE = opts.mode === 'criteria' ? 'criteria' : 'build'
-const CANDIDATES = Number.isInteger(opts.candidates) ? Math.max(1, Math.min(3, opts.candidates)) : 2
+const CANDIDATES = Number.isInteger(opts.candidates) ? Math.max(1, Math.min(3, opts.candidates)) : 1
 
 const MAX_FIX_ROUNDS = 2
 const MAX_RULINGS = 2
@@ -864,8 +865,10 @@ const compared = !setup.existing_codebase ? undefined : await agent(
       `\`p=$(mktemp) && git diff --binary ${base} "$(${SNAPSHOT})" > "$p" && git apply -R "$p" && { <run the probe>; git apply "$p"; } ; rm -f "$p"\`, ` +
       'then `git status --short` to confirm the change is back. Keep probe files out of that diff: outside the repo from `mktemp -d`, or, where the ' +
       'runner has to find them, created after taking the change out and named `zz_base_`; delete them before you finish.',
-    'Each probe whose result differs between the base tree and the change, where the criteria and approved differences don\'t ask for the ' +
-      'difference, is [blocking]: give the probe and both results. Behavior that is the same is not a finding.',
+    'Report what changed. A probe whose result differs between the base tree and the change, where the criteria and approved differences ' +
+      'don\'t ask for the difference, is [blocking]: give the probe, then "Base: <result>" and "Change: <result>". A difference the criteria ' +
+      'or approved differences ask for is not a finding. Behavior that is new, with no counterpart on the base tree to compare, is not yours ' +
+      'to judge (the other reviewer covers it): at most [minor]. Behavior that is the same is not a finding.',
   ]
     .filter(Boolean)
     .join('\n'),
@@ -873,6 +876,10 @@ const compared = !setup.existing_codebase ? undefined : await agent(
 )
 if (setup.existing_codebase) ran.push('base comparison')
 if (compared) {
+  // Only a reproduced base/change difference blocks; anything else it marked
+  // blocking (new behavior with nothing to compare) is reported as minor.
+  const reproduced = f => /\bbase\b[^:]*:/i.test(f.text) && /\bchange\b[^:]*:/i.test(f.text)
+  for (const f of compared.findings) if (f.tag === 'blocking' && !reproduced(f)) f.tag = 'minor'
   const moved = compared.findings.filter(f => f.tag === 'blocking').map(f => `(base comparison) ${f.text}`)
   history.push(`base comparison: ${moved.length} blocking${moved.length ? `: ${moved.join(' | ').slice(0, 600)}` : ''}`)
   blocking = [...blocking, ...moved]
