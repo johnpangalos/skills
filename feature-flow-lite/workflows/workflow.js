@@ -303,7 +303,11 @@ if (opts.setup !== undefined) {
         'highest version among several.',
       '2. Read its SKILL.md: the "Project file" section, and step 1 of "Flow" (acceptance criteria, the sibling, hostile inputs). ' +
         'Do what they say, here, yourself: read or write FEATURE_FLOW.md at the repo root (from templates/project-criteria.md if it is missing), ' +
-        'then write the acceptance criteria with the sibling and hostile inputs. Name the sibling first under files. Spawn no agents.',
+        'then write the acceptance criteria with the sibling and hostile inputs. Name the sibling first under files. Spawn no agents. ' +
+        'Where the change makes a platform feature work (an HTML attribute, an ARIA role, a standard header or status code, a CLI or ' +
+        "file-format convention), that platform's rules for it are criteria too: which elements, values or forms it applies to, and what " +
+        'happens where it cannot apply. Write them from the specification, not from helpers the repo already has (a helper written for ' +
+        'another purpose often covers only the common case), and give each a hostile input. A build that narrows a rule to the common case is wrong.',
       '3. If the current folder is not inside a git repository, run `git init` and say so in constraints.',
       `4. After FEATURE_FLOW.md is final, run this and return its output as base_tree:\n${SNAPSHOT}`,
       '5. Read references/checks.md and return every "## " section in checks_catalog, copied exactly: same words, same line breaks. ' +
