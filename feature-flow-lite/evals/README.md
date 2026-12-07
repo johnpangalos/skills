@@ -57,6 +57,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Workflow (0.6) | Does the flow run as a script (named workflow) as well as by the main conversation? | Level on outcomes (one Flush miss each in 6 builds), cost ($1.66 against $1.62) and judged quality (7.38 against 7.17); main context halved; slower on chi-etag (29 against 22 min). | Shipped as an option; the skill stays the default |
 | Workflow fixes (0.6.1–0.6.3), bigger task | Do the Flush criterion, a report-only main thread and once-per-round checks fix the workflow, and does it hold on a bigger task? | chi-etag: every build passed Flush; workflow 7.67 against skill 7.58 at about the same cost. comp0 (a cross-cutting React fix): workflow 5.67 against 7.12, 45% dearer ($2.94 against $2.04), 11 min slower; one workflow build shipped a regression from its unreviewed last fix round and said so. react-spectrum's workflow builds timed out on its suite. | Skill stays the default; 0.6.3 keeps a build's own flaky tests failing |
 | Workflow 0.7.4 | Does 0.7.4 (one build, reined-in base comparison, back-to-green, last round for the final read, criteria first) close the gap? | chi-etag: 7.33 against the skill's 7.42 and 0.6's 7.17, the cheapest arm ($1.67), 5 min slower than the skill. comp0: 5.08 against 0.6's 5.58 and the skill's 6.75, $3.01 against $2.04, 51 against 35 min; one build ran out of rulings and ended unchecked. The run summary was never written (`.git` writes need approval). | Skill stays the default; 0.7.5 to fix the summary and check after a blocked end |
+| Workflow 0.7.5 to 0.7.7 | Three rounds on comp0, two builds each: blocking stays blocking in round 2, platform rules as criteria, one check run before review | Probes 20, 19 → 17, 20 → 20, 20 of 20 (0.7.4: 11, 16, 17; skill: 20, 17, 19). 7/7 outcomes in all six builds. 0.7.7: 45 min and $3.09 against the skill's 35 min and $2.04 | Run the full blind-judged comparison on 0.7.7 before changing the default |
 
 ### Earlier rounds (1–5)
 
@@ -691,9 +692,9 @@ The only `negative_message_says_negative` miss left also failed in every 0.6 bui
 | chi-etag: skill 0.6.1 | mean $1.79 | 22 min | 5/5 ×3 | 6, 6, 6 of 7 | 6.75, 7.25, 8.25 (**7.42**) |
 | chi-etag: workflow 0.6.1 | mean $1.91 | 32 min | 5/5 ×3 | 6, 6, 6 of 7 | 7, 7.25, 7.25 (**7.17**) |
 | chi-etag: workflow 0.7.4 | $1.74, $1.62, $1.65 (mean $1.67) | 28, 28, 26 min | 5/5 ×3 | 7, 6, 6 of 7 | 7.5, 7.5, 7 (**7.33**) |
-| comp0: skill 0.6.2 | mean $2.04 | 35 min | 7/7 ×3 | — | 7.25, 6, 7 (**6.75**) |
-| comp0: workflow 0.6.2 | mean $2.94 | 46 min | 6/7, 7/7, 7/7 | — | 3.5, 5.25, 8 (**5.58**) |
-| comp0: workflow 0.7.4 | $3.10, $2.87, $3.06 (mean $3.01) | 48, 52, 53 min | **6/7, 6/7**, 7/7 | — | 3, 6.25, 6 (**5.08**) |
+| comp0: skill 0.6.2 | mean $2.04 | 35 min | 7/7 ×3 | 20, 17, 19 of 20 | 7.25, 6, 7 (**6.75**) |
+| comp0: workflow 0.6.2 | mean $2.94 | 46 min | 6/7, 7/7, 7/7 | 16, 17, 20 of 20 | 3.5, 5.25, 8 (**5.58**) |
+| comp0: workflow 0.7.4 | $3.10, $2.87, $3.06 (mean $3.01) | 48, 52, 53 min | **6/7, 6/7**, 7/7 | 11, 16, 17 of 20 | 3, 6.25, 6 (**5.08**) |
 
 - **chi-etag: level with the skill, and the cheapest of the three.** 0.7.4 scored 7.33 against the skill's 7.42 and the 0.6 workflow's 7.17, at $1.67 against $1.79 and $1.91. One build passed all 7 probes, the only one of these nine to do so. It is still slower than the skill (27 against 22 min). Every build used both fix rounds. The base comparison raised blocking findings (trailers, Hijack, CloseNotifier) with a base and a change result each. The final read sent its findings to the last round as 0.7.3 intended.
 - **comp0: no better than 0.6, and behind the skill.** 0.7.4 scored 5.08 against 5.58 for the 0.6 workflow and 6.75 for the skill. It cost about 50% more than the skill ($3.01 against $2.04) and took about 16 minutes longer (51 against 35 min). Two builds scored 6 to 6.5, near the skill's weakest. Both ignore `autoFocus` on a `tabIndex={-1}` element, and one adds a line to `CONTINUE.md` for a nested `defaultOpen` case every build fails, which trips the check that `CONTINUE.md` no longer lists the gap. One build scored 3.
@@ -706,7 +707,30 @@ The only `negative_message_says_negative` miss left also failed in every 0.6 bui
 
 Each arm is 3 builds per task, and comp0's gaps rest largely on one build per workflow arm.
 
-Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, and the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`.
+comp0's probe scores above come from `harness/probes/comp0-autofocus/`, written after the judging: 20 browser tests run against each build's tree. For each of Dialog, Popover and FloatingPanel they check that the first focusable `autoFocus` element wins, that a disabled one is skipped, that `autoFocus` on a `tabIndex={-1}` element works, that the default first focus applies when nothing can take focus, and reopening after a remount or a mount while closed. Two more cover an unchanged Popover whose first control is disabled and a busy `defaultOpen` panel.
+
+**0.7.5 to 0.7.7, three rounds on comp0.** Each round made one change and ran two comp0 builds, graded and probed. Each version keeps the changes before it.
+- **0.7.5** (`206cc44`). The second review round keeps a reproduced difference from the base tree blocking, however defensible it looks, unless the criteria or the approved differences allow it. 0.7.4 had let one such difference through as minor. A blocked ending runs the checks once and, if they fail, goes back to the last tree that passed. The run summary comes back in the workflow's result instead of being written into `.git`.
+- **0.7.6** (`269c7cb`). When a change makes a platform feature work (an HTML attribute, an ARIA role, a standard header or a CLI convention), the criteria step writes the platform's rules as criteria from the specification: which elements or values the feature applies to, and what happens where it can't apply. A helper the repo already has is not the source. 0.7.4's builds had copied the repo's focusable selector, which drops `tabIndex={-1}`.
+- **0.7.7** (`29ee5a2`). A single build goes straight to the simplifier, and the full checks run once, on the simplified tree. Only if they fail are the simplifier's edits undone and the checks run again before the fix rounds. When the build passes, that saves one full check run, 3 to 4 minutes on comp0.
+
+| comp0 | Cost | Time | Outcome | Probes |
+|---|---|---|---|---|
+| skill 0.6.2 (3 builds) | mean $2.04 | 35 min | 7/7 ×3 | 20, 17, 19 of 20 |
+| workflow 0.7.4 (3 builds) | mean $3.01 | 51 min | 6/7, 6/7, 7/7 | 11, 16, 17 of 20 |
+| workflow 0.7.5 | $3.31, $4.07 | 57, 74 min | 7/7 ×2 | 20, 19 of 20 |
+| workflow 0.7.6 | $2.85, $2.93 | 43, 47 min | 7/7 ×2 | 17, 20 of 20 |
+| workflow 0.7.7 | $3.29, $2.88 | 46, 45 min | 7/7 ×2 | **20, 20** of 20 |
+
+- **Probes: from the weakest arm to level with or ahead of the skill.** The six builds from 0.7.5 on passed 116 of 120 probes, against the skill's 56 of 60 and 0.7.4's 44 of 60. All six passed every outcome check. The single 0.7.5 miss was a Popover whose first control is disabled. The second review round had reported it as a reproduced difference and kept it blocking, but the fix rounds didn't close it.
+- **0.7.5 was the slowest round.** Both builds used both fix rounds and needed Opus rulings, three in all. One resumed implementor step took 15 minutes.
+- **0.7.6's criteria changed as intended, but one build still missed `tabIndex={-1}`.** Both builds' criteria now cite the HTML autofocus rules. The build that failed the three `tabIndex={-1}` probes had even listed a `<div tabindex="-1">` hostile input, and still shipped a build that misses it. The criteria step was not the gap there; the build and review steps were.
+- **0.7.7 saved the check run it targeted.** Each build ran three full check runs instead of four, and the snapshot before the simplifier took seconds. The simplified tree passed the checks in both builds, so nothing was undone. End to end it took no less time than 0.7.6 (45 against 45 min mean), because time varies more between builds than one check run saves (0.7.7's first build spent 12 minutes in its first implementor step, with a ruling).
+- **Still slower and costlier than the skill.** 0.7.6 and 0.7.7 averaged 45 minutes and $2.99, against the skill's 35 minutes and $2.04.
+
+**Verdict.** 0.7.7 is the best workflow version on comp0 so far: every build passed every outcome check, and the probes went from 44 of 60 at 0.7.4 to 40 of 40. These are two builds per round, though, and probes measure only the focus behavior. 0.7.4 trailed on the blind judges' scores, which also weigh code quality, tests and scope. Before the workflow becomes the default, 0.7.7 needs the full comparison: three builds each on comp0 and chi-etag, blind-judged with the skill.
+
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`.
 
 ### Open questions
 
