@@ -659,7 +659,31 @@ Section 22 left two gaps in the workflow and one miss both arms shared. 0.6.1 fi
 
 The two settings did what they were for: one build per run, back inside the time and cost range, and the base comparison raised no blocking finding in either build (it had driven the 0.7 build's rounds). Quality didn't come back. Every 0.7.x build failed a hidden test that none of section 22's six did, and the probes fell. Both misses trace to the criteria. In rep 1 nobody asked for an `int` default (the implementor noted that `default=5` is rejected, and no reviewer took it up). In rep 2 the criteria left out the range in `--help`, which all three 0.6 workflow builds' criteria had. The final read caught it, but it offered "show the range or correct the docstring", and the last fix round corrected the docstring. The 0.6 criteria also asked for bounds and defaults written in the duration syntax in messages and help; none of the 0.7.x criteria did, and `range_error_in_duration_syntax` and `default_in_duration_syntax` failed in both builds. The change common to every 0.7.x build is the leaner criteria step: Opus writes the criteria from the investigator's map instead of reading the skill and the code itself. On this evidence it is the likely cause, but it is not isolated. The result is negative, so comp0 and chi-etag weren't rerun on 0.7.x.
 
-Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`.
+**0.7.2 to 0.7.4, three rounds to get the score back.** Each round made one change and ran two click-duration builds against the same bar. Each version keeps the change before it, except where 0.7.4 replaces 0.7.2's.
+
+| | 0.7.1 | 0.7.2 | 0.7.3 | 0.7.4 | 0.6 workflow (section 22) |
+|---|---|---|---|---|---|
+| Change | (above) | criteria step told to read the sibling and the touched code itself, from the investigator's map | review loop uses one fix round; the last is kept for the final read, with what review left open | criteria first, investigator after (the 0.6 order) | — |
+| Outcome checks | 5/6, 5/6 | **6/6, 6/6** | 6/6, 5/6 | **6/6, 6/6** | 6/6 ×3 |
+| Probes (of 8) | 4, 3 | 4, 5 | 5, 4 | **6, 7** | 7, 6, 6 |
+| Cost | $1.39, $1.36 | $1.66, $1.35 | $1.76, $1.45 | $1.60, $1.61 | $1.50–1.54 |
+| Time | 13.4, 15.0 min | 18.6, 18.4 min | 20.9, 13.2 min | 14.5, 18.7 min | 11–15 min |
+
+- **0.7.2** got the outcomes back (both builds 6/6). The probes barely moved, and both builds used their two fix rounds on review findings. Their final reads named the output problems the probes check (values in duration syntax, the error wording), with no round left to fix them.
+- **0.7.3** kept the last round for the final read. That made no difference: one build again rejected an `int` default, and the probes stayed at 9 of 16. What separated 0.7.x from 0.6 was one probe: `docs_prose_and_example` (a docs section with prose and an example, not just an autoclass entry) failed in all seven 0.7.x builds and passed in all six 0.6 ones. The 0.6 criteria asked for that section. The 0.7.x criteria, written from an investigator's map that listed only the autoclass block, never did.
+- **0.7.4** goes back to the 0.6 order: Opus explores the repo itself for the criteria, then the investigator adds files, callers and conventions for the build. Both builds passed every outcome check and the docs probe, and scored 6 and 7 of 8, the 0.6 level. Mapping the code first saved nothing in any round (0.7.x builds cost $1.35–1.76 against 0.6's $1.50–1.54), so 0.7.4 drops it.
+
+0.7.4 keeps the rest of 0.7:
+- one build by default, with side-by-side builds as an option;
+- the reined-in base comparison, which raised no blocking finding in any of the six builds;
+- back-to-green;
+- the last fix round kept for the final read;
+- the brief for the final read and rulings;
+- criteria-only mode, the steer file and the run summary.
+
+The only `negative_message_says_negative` miss left also failed in every 0.6 build. Two builds per round is a small sample: 0.7.4 matches 0.6 on click-duration, which is the bar for running comp0 and chi-etag again.
+
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, and the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`.
 
 ### Open questions
 
