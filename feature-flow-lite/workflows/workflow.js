@@ -18,7 +18,8 @@ export const meta = {
 // ACCEPTANCE CRITERIA and one TRIGGERED CHECKS block, the reviewer's [blocking]
 // findings go to the implementor in its own words, a [minor] finding that says a
 // test can't fail is treated as [blocking], and a fix round is any implementor
-// call after the first, two at most. When the implementor stops on criteria that
+// call after the first, two at most,
+// and the review loop leaves the last one for the final read. When the implementor stops on criteria that
 // contradict each other, an Opus ruling decides and the same round resumes with
 // it; two rulings at most. The full checks run once per round as their own step,
 // so the implementor runs only targeted tests and the quick checks, and the checks
@@ -891,7 +892,9 @@ const minor = () => [
   ...(compared ? compared.findings.filter(f => f.tag === 'minor').map(f => `(base comparison) ${f.text}`) : []),
 ]
 
-while (blocking.length > 0 && !blocked && !stopRequested) {
+// The last fix round is kept for the final read: what the review loop leaves
+// open goes to it together with the final read's findings.
+while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_ROUNDS - 1) {
   const before = checks.tree
   const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Review', [
     `REVIEWER'S BLOCKING FINDINGS: (the reviewers' own words; fix each one. A path under a temporary build-N checkout means the same file here.)\n${blocking.map(b => `- ${b}`).join('\n')}`,
@@ -933,9 +936,11 @@ const final = await agent(
     `FILES (the sibling is named here): ${files}`,
     `ACCEPTANCE CRITERIA:\n${criteria}`,
     notesBlock(),
-    blocking.length ? `OPEN BLOCKING FINDINGS (no fix round left):\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
+    blocking.length ? `OPEN BLOCKING FINDINGS: (they go to the last fix round with yours; don't repeat them)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
     'Read it against the sibling and the hostile inputs. Under send_back, list what that maintainer would send back: a capability the sibling ' +
-      "has that this lacks, a wrong edge case, a docs sentence the code doesn't back, an edit to an unrelated line. Leave out style nits.",
+      "has that this lacks, a wrong edge case, a docs sentence the code doesn't back, an edit to an unrelated line. Leave out style nits. " +
+      'Each item names the code change that fixes it; where the code falls short of the criteria or the sibling, ask for the code to do it, ' +
+      'not for the docs or a docstring to stop claiming it.',
     'Then add to FEATURE_FLOW.md at the repo root one line per thing this run taught it (a check CI runs that it didn\'t list, a convention ' +
       'you caught here, a finding that will recur; a miss a diff can show and a probe can reproduce goes in the Reviewer checklist with its ' +
       'trigger), never removing a line the user wrote, and list the lines you added.',
@@ -947,15 +952,20 @@ const final = await agent(
 ran.push('final read')
 let sendBack = final ? final.send_back : []
 if (final) history.push(`final read: ${sendBack.length} to send back${sendBack.length ? `: ${sendBack.join(' | ').slice(0, 600)}` : ''}`)
-if (sendBack.length > 0 && blocking.length === 0) {
+if ((sendBack.length > 0 || blocking.length > 0) && !stopRequested) {
   const before = checks.tree
   const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Final read', [
-    `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}`,
-  ])
+    blocking.length ? `REVIEWER'S BLOCKING FINDINGS: (still open; the reviewers' own words; fix each one)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
+    sendBack.length ? `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}` : '',
+    "Don't edit the acceptance criteria, the triggered checks, or a test a reviewer named.",
+  ].filter(Boolean))
   if (fixed !== undefined && !blocked) {
     checks = await checkAndFix('Final read')
-    if (checks.passed) sendBack = []
-    else {
+    if (checks.passed) {
+      if (blocking.length) note(`Sent to the last fix round and not reviewed again: ${blocking.join(' | ').slice(0, 400)}`)
+      sendBack = []
+      blocking = []
+    } else {
       note(`The last fix round left the checks failing, so its edits were undone; the final read's findings stay open. What failed: ${checks.failing.slice(0, 400)}`)
       await restoreTree(before, 'back to last passing tree', 'Final read')
       checks = { passed: true, failing: '', tree: before, changed: 0 }
