@@ -7,7 +7,7 @@ export const meta = {
     { title: 'Criteria', detail: 'project file, acceptance criteria, sibling, hostile inputs, a brief for later steps' },
     { title: 'Investigate', detail: 'investigator (haiku): files, callers and conventions for the build' },
     { title: 'Build', detail: 'implementors (haiku), tests first; with candidates > 1, side by side in separate checkouts and the best passing one is kept' },
-    { title: 'Simplify', detail: 'simplifier (haiku), reverted if it breaks the checks' },
+    { title: 'Simplify', detail: 'simplifier (haiku), then the first check run; its edits are undone if the checks fail' },
     { title: 'Review', detail: 'red-team reviewer and a base-behavior comparison (haiku); blocking findings back to the implementor' },
     { title: 'Final read', detail: 'the whole diff against the sibling and hostile inputs' },
   ],
@@ -52,6 +52,9 @@ export const meta = {
 //   .git needed an approval an unattended run can't give.)
 // - A blocked end runs the checks once and, if they fail, goes back to the last
 //   tree that passed.
+// - One check run before review. A single build goes straight to the simplifier,
+//   and the full checks run once, on the simplified tree; only if they fail are the
+//   simplifier's edits undone and the checks run again before any fix round.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
@@ -588,8 +591,8 @@ async function runChecks(phaseName, dir) {
 }
 
 // Checks, and failing checks back to the implementor while fix rounds are left.
-async function checkAndFix(phaseName) {
-  let checks = await runChecks(phaseName)
+async function checkAndFix(phaseName, first) {
+  let checks = first || (await runChecks(phaseName))
   while (!checks.passed && !blocked && !stopRequested) {
     const fixed = await implement(`implementor fix ${fixRounds + 1}`, phaseName, [`FAILING CHECKS: (fix these)\n${checks.failing}`])
     if (fixed === undefined) break
@@ -779,6 +782,9 @@ async function buildInParallel(n) {
 phase('Build')
 let checks
 let firstReview
+// A single build goes to the simplifier before any check run: the checks run once,
+// on the simplified tree, and only if they fail does the simplifier's work come out.
+let unchecked = false
 const parallelBuild = CANDIDATES > 1 && setup.existing_codebase ? await buildInParallel(CANDIDATES) : undefined
 if (parallelBuild) {
   checks = parallelBuild.checks
@@ -786,16 +792,27 @@ if (parallelBuild) {
 } else {
   await implement('implementor', 'Build', [])
   if (blocked) return await finishBlocked('Build', {})
-  checks = await checkAndFix('Build')
+  unchecked = true
 }
-if (blocked) return await finishBlocked('Build', {})
-if (stopRequested) return await finish('stopped by the user', { checks_passed: checks.passed })
-if (!checks.passed) return await finish('checks failing', { failing_checks: checks.failing })
+if (!unchecked) {
+  if (blocked) return await finishBlocked('Build', {})
+  if (stopRequested) return await finish('stopped by the user', { checks_passed: checks.passed })
+  if (!checks.passed) return await finish('checks failing', { failing_checks: checks.failing })
+}
 
 // ---- Simplify ------------------------------------------------------------
 
 phase('Simplify')
-const beforeSimplify = checks.tree
+let beforeSimplify = checks && checks.tree
+if (unchecked) {
+  const snap = await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, {
+    ...RUNNER,
+    label: 'snapshot before simplifier',
+    phase: 'Simplify',
+    schema: TREE,
+  })
+  beforeSimplify = snap ? snap.tree.trim() : undefined
+}
 const simplified = await agent(
   [
     `GOAL: ${setup.goal}`,
@@ -810,7 +827,19 @@ const simplified = await agent(
 )
 ran.push('simplifier')
 if (simplified) history.push(`simplifier: ${simplified.summary}`)
-if (simplified && simplified.files_touched.length > 0) {
+const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0)
+if (unchecked) {
+  checks = await runChecks('Simplify')
+  if (!checks.passed && simplerTouched && beforeSimplify && !stopRequested) {
+    note("The checks failed after the simplifier, so its edits were undone and the checks run again on the implementor's tree.")
+    await restoreTree(beforeSimplify, 'revert simplifier', 'Simplify')
+    checks = await runChecks('Simplify')
+  }
+  if (!checks.passed && !stopRequested) checks = await checkAndFix('Build', checks)
+  if (blocked) return await finishBlocked('Build', {})
+  if (stopRequested) return await finish('stopped by the user', { checks_passed: checks.passed })
+  if (!checks.passed) return await finish('checks failing', { failing_checks: checks.failing })
+} else if (simplerTouched) {
   checks = await runChecks('Simplify')
   if (!checks.passed) {
     note('The simplifier broke the checks; its edits were reverted.')
