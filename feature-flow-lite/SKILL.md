@@ -48,12 +48,24 @@ Act on its notes.
 ## As a workflow
 
 The same flow also ships as a named workflow, `feature-flow-lite:workflow`
-(`workflows/workflow.js`): a script runs the steps below, the fix-round cap and the handoffs, and
-spawns an Opus agent for the criteria, the triggered checks, the final read, and a ruling when
-the implementor stops on criteria that contradict each other. Run it only when the user asks for
-the workflow: call the Workflow tool with that name and the request as `args` (a string, or
-`{ request, pluginRoot }`), then report from what it returns and edit nothing yourself: an open
-finding goes to the user, with an offer of another run. Otherwise run the flow here.
+(`workflows/workflow.js`): a script runs the steps, the fix-round cap and the handoffs, and Opus
+agents write the criteria, do the final read and settle criteria that contradict each other. Run it
+only when the user asks for the workflow: call the Workflow tool with that name and the request as
+`args`, a string or an object:
+
+- `{ request, mode: 'criteria' }` stops after the acceptance criteria and returns them with a
+  `setup`. Show the user the criteria, then run it again with `{ request, setup }`, the user's
+  edits in `setup.acceptance_criteria`, to build from exactly those.
+- `candidates` (1 to 3, default 2) is how many first builds run side by side in separate
+  checkouts; the one that passes the checks with the fewest blocking review findings is kept.
+  1 builds once in the repo.
+
+While it runs it logs a steer file (`.git/ff-steer.md`). To pass the run a note from the user,
+write it there: the next checks step reads it, every later handoff carries it, and a note that
+says to stop ends the run at that step. When it returns, report from what it returns and edit
+nothing yourself: an open finding goes to the user, with an offer of another run. To answer a
+question about the run afterwards, read the run summary it names (`.git/ff-last-run.md`).
+Otherwise run the flow here.
 
 ## Project file
 
