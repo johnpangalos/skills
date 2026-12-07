@@ -55,6 +55,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Heavy limiter | The queued mod with heavy-limiter (one machine-wide pool of cores and memory), on the final code, the macOS port included | One react-aria build alone: 30.2 min, every outcome check and the probe pass; the audit wanted two new eslint nesting warnings fixed. Base checks, agents' checks and queued checks all ran through the pool; nothing waited. | Works end to end (1 build) |
 | Panel repeats | Do the panel's time and quality hold over more builds? | Quality held: all 4 new builds pass every outcome check, and the audit would merge all 4. Time didn't: chi-etag took 25.4 and 37.0 min against 18.8, because fix rounds vary from 1 to 4. | Panel kept; time is 19–37 min, not 20 |
 | Workflow (0.6) | Does the flow run as a script (named workflow) as well as by the main conversation? | Level on outcomes (one Flush miss each in 6 builds), cost ($1.66 against $1.62) and judged quality (7.38 against 7.17); main context halved; slower on chi-etag (29 against 22 min). | Shipped as an option; the skill stays the default |
+| Workflow fixes (0.6.1–0.6.3), bigger task | Do the Flush criterion, a report-only main thread and once-per-round checks fix the workflow, and does it hold on a bigger task? | chi-etag: every build passed Flush; workflow 7.67 against skill 7.58 at about the same cost. comp0 (a cross-cutting React fix): workflow 5.67 against 7.12, 45% dearer ($2.94 against $2.04), 11 min slower; one workflow build shipped a regression from its unreviewed last fix round and said so. react-spectrum's workflow builds timed out on its suite. | Skill stays the default; 0.6.3 keeps a build's own flaky tests failing |
 
 ### Earlier rounds (1–5)
 
@@ -604,6 +605,47 @@ feature-flow-lite 0.6 also ships the flow as a script, `workflows/workflow.js`, 
 **Recommendation.** Keep the skill as the default and ship the workflow as an option, as 0.6 does. On these two tasks it matches the skill on correctness, cost and judged quality, and its process holds by construction, but it's slower on the harder task and 3 builds per task can't separate the two. Worth trying next: stop the final read from sending work back when a fix round was already spent on review findings, and give the criteria agent the hostile-inputs rule that "a buffering wrapper's Flush must not stream" for wrappers, since both arms missed it once.
 
 Raw data (gzipped traces, diffs, gradings, the workflow runs' journals, probes, blind mapping and judging) is in `harness/workflow-bench-data/`.
+
+### 23. The workflow, fixed and rerun (0.6.1, 0.6.2), and a bigger task
+
+Section 22 left two gaps in the workflow and one miss both arms shared. 0.6.1 fixed them: the skill's Sibling paragraph now says a buffering wrapper's Flush, ReadFrom or Hijack must not send the buffered bytes early (forwarding Flush as a streaming sibling does is a bug there), and the "As a workflow" section tells the main conversation to report and edit nothing after the workflow returns. Arms: `lite-skill-0.6.1` and `lite-workflow-0.6.1` (both at `d9c0dba`), Opus at medium, Haiku roles, three builds each, two at a time.
+
+**chi-etag, rerun.** One Opus inspector per build and two Opus judges scored the six new builds and section 22's six together, blind, so the old and new builds share one scale.
+
+| Arm | Cost | Time | Main context | Outcome | Probes | Judges |
+|---|---|---|---|---|---|---|
+| skill 0.5 (section 22) | $1.96, $1.72, $1.69 | 23, 21, 21 min | 96–105k | 5/5, 5/5, **4/5** | 6, 6, 7 of 7 | 7.75, 7.75, 5.75 (**7.08**) |
+| workflow 0.6 (section 22) | $1.86, $1.99, $1.55 | 27, 29, 32 min | 45–49k | 5/5, 5/5, **4/5** | 6, 7, 5 of 7 | 7.75, 7.5, 6 (**7.08**) |
+| skill 0.6.1 | $2.02, $1.71, $1.63 (mean $1.79) | 25, 22, 19 min | 95–105k | 5/5 ×3 | 6, 6, 6 of 7 | 7.25, 7.5, 8 (**7.58**) |
+| workflow 0.6.1 | $1.75, $1.52, $2.46 (mean $1.91) | 27, 29, 39 min | 40–47k | 5/5 ×3 | 6, 6, 6 of 7 | 7, 8, 8 (**7.67**) |
+
+- **The Flush fix holds.** The hidden `TestFlushDoesNotBypassTheBuffer` passed in all six new builds, against four of six in section 22. With it gone, both new arms rank above both old ones, by about half a point.
+- **The main conversation stayed out of it.** In none of the three workflow builds did the main conversation edit a repo file after the workflow returned. One build used the ruling step (rep 3, twice: HEAD with no body and `*` in a list, the same pair as section 22's blocked run); the script settled both and the run finished.
+- **The miss every build shares:** a HEAD response with no body (`http.ServeContent` behind the middleware) gets no ETag while the GET does. Both judges noted it in all twelve builds. It's the next line for chi's `FEATURE_FLOW.md` checklist.
+- Cost and time are as before: the workflow is level on cost ($1.91 against $1.79) and slower (27–39 min against 19–25), with half the main context.
+
+**react-spectrum (`rac-shadow-hide`), the first bigger task.** The three skill builds took 21–35 min and $1.46–2.17, and passed every outcome check apart from the type check's known `@mdx-js` workspace fault (section 21). All three workflow builds hit the 90-minute limit before the simplifier or reviewer ran. Their journals show why: the repo's full suite has failures the change doesn't cause (an ICU locale test in `@internationalized/number`, a flaky DatePicker era test), the workflow's check step re-ran the whole 7,000-test suite each round and reported them, and both fix rounds and both rulings went on deciding they were pre-existing. The implementor also ran the full suite itself before handing over.
+
+0.6.2 fixes the workflow (`b8d6f72`): the implementor runs only targeted tests and the quick checks (lint, format, type check), the full checks run once per round as their own step, and that step re-runs a failing test file alone and on the base tree, setting aside a failure that passes alone or fails the same way without the change (`not_the_change`, written to the journal). The skill text is unchanged.
+
+**comp0 (`comp0-autofocus`), the bigger task in place of react-spectrum.** react-spectrum's slow, noisy suite measured the harness more than the flow, so the bigger task moved to mewhhaha/comp0, a React component library whose full checks run in about 3 minutes. The task is a cross-cutting fix from its `CONTINUE.md`: make React's `autoFocus` work in five overlay families. Arms `lite-skill-0.6.2` and `lite-workflow-0.6.2` (both at `b8d6f72`), three builds each, then the same blind panel as chi-etag (one Opus inspector per build, two Opus judges; the judges never differed by more than 0.5 on a build).
+
+| Arm | Cost | Time | Main context | Outcome | Judges |
+|---|---|---|---|---|---|
+| skill 0.6.2 | $2.12, $2.06, $1.95 (mean $2.04) | 34, 34, 36 min | 104–121k | 7/7 ×3 | 7.75, 6.25, 7.35 (**7.12**) |
+| workflow 0.6.2 | $3.27, $2.52, $3.04 (mean $2.94) | 50, 46, 40 min | 53–59k | **6/7**, 7/7, 7/7 | 3.75, 5.75, 7.5 (**5.67**) |
+
+- **Every build fixed it the same way.** All six find the `autoFocus` control by reading React's private `__reactProps$` key on each DOM node (the only place the client-side prop survives), in a helper under `internal/`, wired into the modal dialog, `PopoverContent` and both FloatingPanel parts, with tests next to each family. All six passed the 20 hidden Chromium tests. The judges set the shared approach aside and ranked on the edges.
+- **What separated them: checking that focus landed.** The two best skill builds and the best workflow build try each `autoFocus` candidate and fall back when `focus()` doesn't take. One skill build and one workflow build don't, so a `<div autoFocus>` leaves a Popover's focus on the trigger, outside the open surface, which both judges reproduced as a regression from the base commit. The top workflow build (7.5) was also the only one to keep a FloatingPanel opened with `defaultOpen` inside a busy region from taking focus, a gap the base commit already had.
+- **The workflow's lowest build shipped a regression, and said so.** Its second fix round, sent by the final read, changed Popover's first focus without `autoFocus`, and an existing unit test (`overlay.composition.test.tsx`) failed. The last check step caught it, no round was left, and the report said not to merge. The judges scored it 3.75 for the failing required check and a test that pins React's version. The skill's builds also spent their last fix round without a review after it, but their checks passed.
+- **Slower and dearer on the bigger task.** The workflow cost 45% more ($2.94 against $2.04) and took about 11 minutes longer on average (45 against 35 min), though the full checks ran once per round as 0.6.2 intended and no round went on pre-existing failures. Its main context stayed at half the skill's.
+- **The main conversation stayed out of it again,** in all three workflow builds; one used the ruling step once and finished.
+- **One gap in 0.6.2's set-aside rule.** In one workflow build the check step's first run failed one of the build's own new tests (a drawer test, under load); it passed alone and was set aside as not the change. A flaky new test is the change's to fix. 0.6.3 (`workflows/workflow.js`) never sets aside a test file the change added or edited; it hasn't been benchmarked.
+- **Harness fixes from this run:** `run.py` saved an empty `diff.patch` for every comp0 build (comp0 ignores `.claude`, so the `git add` before the diff failed; the diffs were rebuilt from the workspaces), `prepare_blind.py` showed a tracked `.claude/skills/verify/SKILL.md` as deleted in every blind diff (both judges named it a harness artifact common to all six), the judges now copy builds to their own folders, and `judge.workflow.js` takes a `judge_setup` line for builds that need an install. One skill build failed the browser suite on a tour test while another build ran beside it; it passes alone and in two quiet full runs, so it counts as a pass (see `comp0-autofocus/notes.md`).
+
+**Recommendation.** Keep the skill as the default, and keep the workflow as an option only. Across chi-etag and comp0 the skill matched or beat it on judged quality (7.58 against 7.67 on chi-etag, 7.12 against 5.67 on comp0), cost no more, and was faster. On the bigger task the workflow's cost and time grew more than the skill's, and its one bad build came from a last fix round it couldn't check. Worth trying in both: when the last fix round breaks the checks, revert to the last passing tree and report the finding, rather than hand over a failing change. For comp0, add to its `FEATURE_FLOW.md` checklist that focus moved by an overlay must be checked with `document.activeElement` and fall back when it didn't land. Each comparison here is 3 builds per arm, and the comp0 gap rests largely on one build.
+
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`.
 
 ### Open questions
 

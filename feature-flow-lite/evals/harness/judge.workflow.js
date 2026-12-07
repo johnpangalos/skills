@@ -100,14 +100,14 @@ Record every defect with severity (blocker: a spec requirement fails; major: a r
 Score 1-10 each: correctness (meets the spec, including edge cases), robustness, code_quality (structure, idiom, clarity; more code is not better), tests (do they test meaningful behavior), docs (${b.diff ? 'the docs, changelog and comments the repo expects for a change like this' : 'README and run instructions'}), product (${PRODUCT[ch.kind]}). overall is your holistic 1-10. Calibrate: 5 = works with notable gaps, 7 = good, 8 = ${b.diff ? 'a maintainer would merge it with at most small edits' : 'solid production-quality small project'}, 10 = exemplary. stats: files, non-blank source lines (excluding lockfiles and generated files), test cases.`
 }
 
-function judgePrompt(ch, reports) {
+function judgePrompt(ch, reports, i = 1) {
   const builds = ch.builds.map(b => `${b.letter}: ${b.dir}${b.shots ? ` (screenshots ${b.shots})` : ''}${b.diff ? ` (diff ${b.diff})` : ''}`).join('\n')
   return `You are the final judge comparing ${ch.builds.length} anonymized builds of the same task. You don't know who or what built them; don't speculate.
 
 TASK:
 ${ch.prompt}
 
-BUILDS (read-only; before building or running one, copy it to a fresh folder: rm -rf /tmp/judge-${ch.id}-<letter> && cp -r <dir> /tmp/judge-${ch.id}-<letter>):
+BUILDS (read-only; before building or running one, copy it to a fresh folder: rm -rf /tmp/judge${i}-${ch.id}-<letter> && cp -r <dir> /tmp/judge${i}-${ch.id}-<letter>):
 ${builds}
 
 ${ch.judge_setup ? `SETUP for each copy: ${ch.judge_setup}\n\n` : ''}Independent inspectors scored each build (they may be calibrated differently from each other):
@@ -131,7 +131,7 @@ const results = await pipeline(
     const n = ch.judges || 1
     log(`${ch.id}: ${reports.length}/${ch.builds.length} inspections back, ${n} judge(s)`)
     return parallel(Array.from({ length: n }, (_, i) => () =>
-      agent(judgePrompt(ch, reports) + (n > 1 ? `\n\n(You are judge ${i + 1} of ${n}; the others work independently.)` : ''),
+      agent(judgePrompt(ch, reports, i + 1) + (n > 1 ? `\n\n(You are judge ${i + 1} of ${n}; the others work independently.)` : ''),
         { label: `judge ${ch.id}${n > 1 ? ` #${i + 1}` : ''}`, phase: 'Judge', schema: JUDGE, effort: 'high' })
     )).then(judges => ({ id: ch.id, reports, judge: judges.filter(Boolean)[0], judges: judges.filter(Boolean) }))
   }
