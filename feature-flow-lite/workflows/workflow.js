@@ -1,11 +1,11 @@
 export const meta = {
   name: 'workflow',
-  description: 'feature-flow-lite as code: Haiku map, Opus criteria, Haiku build (optionally several side by side), simplify, red-team and base-behavior review, at most two fix rounds',
+  description: 'feature-flow-lite as code: Opus criteria, Haiku map, Haiku build (optionally several side by side), simplify, red-team and base-behavior review, at most two fix rounds',
   whenToUse:
     'A feature, a small project or a multi-file bug fix, when you want the feature-flow-lite pipeline run as a fixed script instead of by the main conversation. Pass the request as args: a string, or { request, pluginRoot, mode, setup, candidates }.',
   phases: [
-    { title: 'Investigate', detail: 'investigator (haiku) maps the code for the criteria' },
     { title: 'Criteria', detail: 'project file, acceptance criteria, sibling, hostile inputs, a brief for later steps' },
+    { title: 'Investigate', detail: 'investigator (haiku): files, callers and conventions for the build' },
     { title: 'Build', detail: 'implementors (haiku), tests first; with candidates > 1, side by side in separate checkouts and the best passing one is kept' },
     { title: 'Simplify', detail: 'simplifier (haiku), reverted if it breaks the checks' },
     { title: 'Review', detail: 'red-team reviewer and a base-behavior comparison (haiku); blocking findings back to the implementor' },
@@ -38,10 +38,11 @@ export const meta = {
 //   and on the base tree and reports what moved. Only a difference it reproduced on
 //   both trees, which the request didn't ask for, counts as blocking; findings about
 //   new behavior with no base counterpart are minor.
-// - Fewer Opus re-reads. The investigator maps the code first and the criteria step
-//   writes from its map, then hands a short brief to the final read and the
-//   rulings, which don't re-read the skill or the repo. Picking the triggered
-//   checks from the diff is Haiku's.
+// - Fewer Opus re-reads. The criteria step reads the code itself (writing the
+//   criteria from an investigator's map first lost the sibling's docs and output
+//   details in testing) and hands a short brief to the final read and the rulings,
+//   which don't re-read the skill or the repo. Picking the triggered checks from
+//   the diff is Haiku's.
 // - Two ways in. mode 'criteria' stops after the criteria and returns them, for the
 //   user to edit; passing that setup back in builds from it. While a build runs,
 //   the main conversation can leave a note in the steer file the run logs at the
@@ -281,37 +282,6 @@ if (opts.setup !== undefined) {
   if (missing.length) throw new Error(`feature-flow-lite:workflow: args.setup is missing ${missing.join(', ')}; pass the setup a 'criteria' run returned.`)
   log('Building from the criteria passed in.')
 } else {
-  // ---- Investigate -------------------------------------------------------
-
-  phase('Investigate')
-  const found = await agent(
-    [
-      `GOAL: map this codebase for the request below. The orchestrator writes the acceptance criteria from your map, so it doesn't have to explore.`,
-      `REQUEST:\n${request.trim()}`,
-      '',
-      'Find, with paths and line numbers: the files the change will touch and their callers; the closest existing sibling of what is added ' +
-        'or fixed (another middleware, flag, component, parameter type), and each thing it does that the change shares a reason for ' +
-        '(interfaces it forwards, registries, ordering tables, docs pages and completions it appears in: `git log -S<sibling name> --stat` ' +
-        'shows where); how the repo tests a change like this; docs that contradict the code. Put each under findings as a [note].',
-      'Under conventions, list each convention a change like this has to follow here, as a testable statement. Only where this change ' +
-        'does what the code you copy it from does: where it differs (it buffers what that code streams, say), write what the convention ' +
-        'becomes here, or leave it out.',
-      'If the repo has no code yet, say so in the summary and return empty findings and conventions.',
-    ].join('\n'),
-    { ...ROLES.investigator, label: 'investigator', phase: 'Investigate', schema: INVESTIGATION },
-  )
-  ran.push('investigator')
-  const map = found
-    ? [
-        found.summary,
-        ...found.findings.map(f => `- ${f.text}`),
-        found.conventions.length ? `Conventions:\n${found.conventions.map(c => `- ${c}`).join('\n')}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n')
-    : ''
-  if (!found) note('The investigator returned nothing; the criteria step explores on its own.')
-
   // ---- Criteria ----------------------------------------------------------
 
   phase('Criteria')
@@ -320,7 +290,6 @@ if (opts.setup !== undefined) {
       'You are the orchestrator of a feature-flow-lite run. You write the acceptance criteria; you never edit code or tests.',
       '',
       `REQUEST:\n${request.trim()}`,
-      map ? `\nTHE INVESTIGATOR'S MAP OF THE CODE: (where to look; it is a pointer, not a reading)\n${map}` : '',
       '',
       '1. Find the feature-flow-lite folder.' +
         (pluginRootHint ? ` It is ${pluginRootHint}.` : '') +
@@ -331,11 +300,7 @@ if (opts.setup !== undefined) {
         'highest version among several.',
       '2. Read its SKILL.md: the "Project file" section, and step 1 of "Flow" (acceptance criteria, the sibling, hostile inputs). ' +
         'Do what they say, here, yourself: read or write FEATURE_FLOW.md at the repo root (from templates/project-criteria.md if it is missing), ' +
-        "then write the acceptance criteria with the sibling and hostile inputs. Read the sibling's code and the code the change touches " +
-        "yourself, from the map's paths, before you write them: the criteria name what the sibling does, not what the map says it does. " +
-        "Add each of the investigator's conventions as a criterion, " +
-        'unless it contradicts one: a convention copied from code that does something different (streams where this buffers) loses. ' +
-        'Put the files it found, the sibling first, under files. Spawn no agents.',
+        'then write the acceptance criteria with the sibling and hostile inputs. Name the sibling first under files. Spawn no agents.',
       '3. If the current folder is not inside a git repository, run `git init` and say so in constraints.',
       `4. After FEATURE_FLOW.md is final, run this and return its output as base_tree:\n${SNAPSHOT}`,
       '5. Read references/checks.md and return every "## " section in checks_catalog, copied exactly: same words, same line breaks. ' +
@@ -378,10 +343,40 @@ const steerFile = `${setup.git_dir.trim().replace(/\/+$/, '')}/ff-steer.md`
 const summaryFile = `${setup.git_dir.trim().replace(/\/+$/, '')}/ff-last-run.md`
 log(`To steer this run, write a note to ${steerFile}. It is read at the next checks step; a note that says to stop ends the run there.`)
 
-const files = setup.files.trim()
-const constraints = setup.constraints.trim()
+let files = setup.files.trim()
+let constraints = setup.constraints.trim()
 let criteria = setup.acceptance_criteria.trim()
 const unchanged = setup.unchanged_behaviors.map(b => b.trim()).filter(Boolean)
+
+// ---- Investigate ---------------------------------------------------------
+
+if (setup.existing_codebase) {
+  phase('Investigate')
+  const found = await agent(
+    [
+      `GOAL: ${setup.goal}`,
+      `FILES: ${files}`,
+      `ACCEPTANCE CRITERIA:\n${criteria}`,
+      '',
+      'Under conventions, list each convention a change like this has to follow here, as a testable statement. ' +
+        'Only where this change does what the code you copy it from does: where it differs (it buffers what that code ' +
+        'streams, say), write what the convention becomes here, or leave it out.',
+    ].join('\n'),
+    { ...ROLES.investigator, label: 'investigator', phase: 'Investigate', schema: INVESTIGATION },
+  )
+  ran.push('investigator')
+  if (found) {
+    const lines = found.findings.map(f => `- ${f.text}`).join('\n')
+    if (lines) {
+      files += `\nFrom the investigator:\n${lines}`
+      constraints += `\nFrom the investigator: respect the conventions, callers and risks listed under FILES.`
+    }
+    const fresh = found.conventions.map(c => c.trim()).filter(c => c && !criteria.includes(c))
+    if (fresh.length) criteria += `\n${fresh.map(c => `- ${c}`).join('\n')}`
+  } else {
+    note('The investigator returned nothing; the implementor works from the criteria alone.')
+  }
+}
 // From here on the criteria block is fixed, but for a ruling: every handoff carries it unchanged.
 
 const triggeredBlock = () =>
