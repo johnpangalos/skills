@@ -319,7 +319,7 @@ if (opts.setup !== undefined) {
       'You are the orchestrator of a feature-flow-lite run. You write the acceptance criteria; you never edit code or tests.',
       '',
       `REQUEST:\n${request.trim()}`,
-      map ? `\nTHE INVESTIGATOR'S MAP OF THE CODE: (start from it; read code yourself only to settle what it leaves open)\n${map}` : '',
+      map ? `\nTHE INVESTIGATOR'S MAP OF THE CODE: (where to look; it is a pointer, not a reading)\n${map}` : '',
       '',
       '1. Find the feature-flow-lite folder.' +
         (pluginRootHint ? ` It is ${pluginRootHint}.` : '') +
@@ -330,7 +330,9 @@ if (opts.setup !== undefined) {
         'highest version among several.',
       '2. Read its SKILL.md: the "Project file" section, and step 1 of "Flow" (acceptance criteria, the sibling, hostile inputs). ' +
         'Do what they say, here, yourself: read or write FEATURE_FLOW.md at the repo root (from templates/project-criteria.md if it is missing), ' +
-        "then write the acceptance criteria with the sibling and hostile inputs. Add each of the investigator's conventions as a criterion, " +
+        "then write the acceptance criteria with the sibling and hostile inputs. Read the sibling's code and the code the change touches " +
+        "yourself, from the map's paths, before you write them: the criteria name what the sibling does, not what the map says it does. " +
+        "Add each of the investigator's conventions as a criterion, " +
         'unless it contradicts one: a convention copied from code that does something different (streams where this buffers) loses. ' +
         'Put the files it found, the sibling first, under files. Spawn no agents.',
       '3. If the current folder is not inside a git repository, run `git init` and say so in constraints.',
