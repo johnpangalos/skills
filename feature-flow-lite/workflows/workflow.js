@@ -48,7 +48,10 @@ export const meta = {
 //   the main conversation can leave a note in the steer file the run logs at the
 //   start: each checks step reads it, and the note goes into every later handoff
 //   (or stops the run, if it says so).
-// - A run summary in the repo's git folder, for follow-up questions.
+// - A run summary in what it returns, for follow-up questions. (Writing it into
+//   .git needed an approval an unattended run can't give.)
+// - A blocked end runs the checks once and, if they fail, goes back to the last
+//   tree that passed.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
@@ -340,7 +343,6 @@ if (dropped.length) log(`Not in references/checks.md, dropped: ${dropped.join(',
 
 const base = setup.base_tree.trim()
 const steerFile = `${setup.git_dir.trim().replace(/\/+$/, '')}/ff-steer.md`
-const summaryFile = `${setup.git_dir.trim().replace(/\/+$/, '')}/ff-last-run.md`
 log(`To steer this run, write a note to ${steerFile}. It is read at the next checks step; a note that says to stop ends the run there.`)
 
 let files = setup.files.trim()
@@ -535,6 +537,7 @@ async function implement(label, phaseName, extra) {
 }
 
 let checkRuns = 0
+let green // the last tree of the main checkout that passed the checks
 async function runChecks(phaseName, dir) {
   checkRuns += 1
   const result = await agent(
@@ -576,6 +579,7 @@ async function runChecks(phaseName, dir) {
     .map(r => `${r.command}\n${r.failing_lines}`)
     .join('\n\n')
   history.push(`checks ${checkRuns}${dir ? ` in ${dir}` : ''}: ${failing === '' ? 'pass' : `fail: ${failing.slice(0, 300)}`}`)
+  if (failing === '' && !dir) green = result.tree.trim()
   return { passed: failing === '', failing, tree: result.tree.trim(), changed: result.changed_lines }
 }
 
@@ -605,6 +609,19 @@ async function restoreTree(tree, label, phaseName) {
   if (!done || done.tree.trim() !== tree) note(`${label}: the tree did not come back to ${tree}; check \`${diffSince(tree)}\`.`)
 }
 
+// A blocked implementor can leave edits no check has seen. Check once, and if the
+// checks fail, go back to the last tree that passed, so the run never hands over a
+// failing tree without saying so.
+async function finishBlocked(phaseName, extra) {
+  const after = await runChecks(phaseName)
+  let failing
+  if (!after.passed && green) {
+    note(`The blocked implementor left the checks failing, so its edits were undone; the tree is back to the last one that passed. What failed: ${after.failing.slice(0, 400)}`)
+    await restoreTree(green, 'back to last passing tree', phaseName)
+  } else if (!after.passed) failing = after.failing
+  return await finish('blocked', { blocked, ...extra, failing_checks: failing, checks_passed: after.passed || Boolean(green) })
+}
+
 async function finish(outcome, extra) {
   const result = {
     for_the_main_conversation:
@@ -612,7 +629,7 @@ async function finish(outcome, extra) {
       'the fix looks: an edit here skips the tests-first build, the checks and the review. List what is open' +
       (question ? `, ask the user "${question}"` : '') +
       ', and offer another run of the workflow with the answer added to the request. For a question about why the run did ' +
-      `something, read the run summary at ${summaryFile}.`,
+      'something, read run_summary in this result.',
     outcome,
     fix_rounds: fixRounds,
     agents_ran: ran,
@@ -625,7 +642,6 @@ async function finish(outcome, extra) {
     rulings,
     question_for_the_user: question,
     notes,
-    run_summary: summaryFile,
     ...extra,
   }
   const open = ['failing_checks', 'open_blocking', 'open_final_read', 'minor']
@@ -647,11 +663,7 @@ async function finish(outcome, extra) {
   ]
     .filter(Boolean)
     .join('\n\n')
-  await agent(
-    `Write the text between the markers to ${summaryFile} with the Write tool, replacing what is there, exactly as given. Then reply "done".\n` +
-      `<<<SUMMARY\n${summary}\nSUMMARY>>>`,
-    { ...RUNNER, label: 'run summary', phase: 'Final read' },
-  )
+  result.run_summary = summary
   return result
 }
 
@@ -769,10 +781,10 @@ if (parallelBuild) {
   firstReview = parallelBuild.review
 } else {
   await implement('implementor', 'Build', [])
-  if (blocked) return await finish('blocked', { blocked })
+  if (blocked) return await finishBlocked('Build', {})
   checks = await checkAndFix('Build')
 }
-if (blocked) return await finish('blocked', { blocked })
+if (blocked) return await finishBlocked('Build', {})
 if (stopRequested) return await finish('stopped by the user', { checks_passed: checks.passed })
 if (!checks.passed) return await finish('checks failing', { failing_checks: checks.failing })
 
@@ -910,6 +922,8 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
     handoff('reviewer', [
       `ROUND 2: review only the hunks that changed: \`${diffSince(before)}\`. The whole change: \`${diffSince(base)}\`.`,
       `YOUR EARLIER BLOCKING FINDINGS: (re-run the probe behind each, on the base tree too for a base comparison one; say which now pass)\n${blocking.map(b => `- ${b}`).join('\n')}`,
+      'One that still reproduces stays [blocking], however defensible the new behavior looks: only the acceptance criteria and the ' +
+        'approved differences approve a difference from the base tree, and you are not the one to approve it.',
     ]),
     { ...ROLES.reviewer, label: `reviewer round ${fixRounds + 1}`, phase: 'Review', schema: RESULT },
   )
@@ -917,7 +931,7 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
   blocking = blockingOf(review)
   if (review) history.push(`review round ${fixRounds + 1}: ${blocking.length} blocking: ${blocking.join(' | ').slice(0, 600)}`)
 }
-if (blocked) return await finish('blocked', { blocked, open_blocking: blocking, minor: minor() })
+if (blocked) return await finishBlocked('Review', { open_blocking: blocking, minor: minor() })
 if (stopRequested) return await finish('stopped by the user', { open_blocking: blocking, minor: minor(), checks_passed: checks.passed })
 
 // ---- Final read ----------------------------------------------------------
@@ -954,7 +968,8 @@ if ((sendBack.length > 0 || blocking.length > 0) && !stopRequested) {
     sendBack.length ? `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}` : '',
     "Don't edit the acceptance criteria, the triggered checks, or a test a reviewer named.",
   ].filter(Boolean))
-  if (fixed !== undefined && !blocked) {
+  if (blocked) return await finishBlocked('Final read', { open_blocking: blocking, open_final_read: sendBack, minor: minor() })
+  if (fixed !== undefined) {
     checks = await checkAndFix('Final read')
     if (checks.passed) {
       if (blocking.length) note(`Sent to the last fix round and not reviewed again: ${blocking.join(' | ').slice(0, 400)}`)

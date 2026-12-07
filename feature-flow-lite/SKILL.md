@@ -64,7 +64,7 @@ While it runs it logs a steer file (`.git/ff-steer.md`). To pass the run a note 
 write it there: the next checks step reads it, every later handoff carries it, and a note that
 says to stop ends the run at that step. When it returns, report from what it returns and edit
 nothing yourself: an open finding goes to the user, with an offer of another run. To answer a
-question about the run afterwards, read the run summary it names (`.git/ff-last-run.md`).
+question about the run afterwards, read the `run_summary` it returns.
 Otherwise run the flow here.
 
 ## Project file
