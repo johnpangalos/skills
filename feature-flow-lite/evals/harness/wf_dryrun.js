@@ -20,6 +20,7 @@ async function agent(prompt, o = {}) {
   const l = o.label || ''
   calls.push(l)
   // Every implementor call (first build, parallel builds, fix rounds, after a ruling) carries the proportion line; reviewers don't.
+  if (l.startsWith('implementor') && prompt.includes('dup-remark')) throw new Error(`${l} was sent a final-read remark`)
   if (l.startsWith('implementor') && !prompt.includes('PROPORTION:')) throw new Error(`${l} lacks the PROPORTION line`)
   if (l.startsWith('reviewer') && prompt.includes('PROPORTION:')) throw new Error(`${l} got the implementor's PROPORTION line`)
   // Only the first build's implementor calls (not fix rounds, not resumes after a ruling) may stop for a ruling when no route meets every line.
@@ -127,7 +128,9 @@ async function agent(prompt, o = {}) {
     if (prompt.includes('GIT_INDEX_FILE') || !prompt.includes('git show T')) throw new Error('final read prompt reads the live tree, not a pinned tree')
     // Alongside reviewer round 2 it skips what fix round 1 was sent (that reviewer re-checks it).
     if (calls[calls.length - 2] === 'reviewer round 2' && !prompt.includes('SENT TO FIX ROUND 1')) throw new Error('concurrent final read lacks the round-1 list')
-    return { send_back: scenario === 'revert' ? [] : ['nit at x:1'], project_file_lines_added: ['Checks: run z'] }
+    // It sends back only what would block the merge; the rest are remarks for the summary, never sent to a fix round.
+    if (!prompt.includes('only what that maintainer would block the merge on') || !prompt.includes('under remarks')) throw new Error('final read lacks the send-back bar')
+    return { send_back: scenario === 'revert' ? [] : ['nit at x:1'], remarks: ['dup-remark'], project_file_lines_added: ['Checks: run z'] }
   }
   if (l.startsWith('revert') || l.startsWith('back to')) return { tree: prompt.match(/back to tree (\S+),/)[1], did: 'ok' }
   return 'done'
@@ -143,7 +146,7 @@ async function parallel(ts) { return Promise.all(ts.map(t => t().catch(e => { co
 const EXPECT = {
   // With a base checkout: the reviewer, base comparison and final read all run alongside checks 1 on one snapshot, fix round 1 gets every
   // finding, and checks 2 run alongside review round 2; a clean round 2 ends the run after one fix round.
-  happy: { outcome: 'done', result: { mergeable: true, fix_rounds: 1 }, has: ['project_file_suggested'], calls: ['implementor', 'base checkout', 'simplifier', 'triggered checks', 'snapshot after simplifier', 'checks 1', 'reviewer', 'base comparison', 'final read', 'implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'remove base checkout'], never: ['project file lines', 'implementor fix 2'] },
+  happy: { outcome: 'done', noted: 'Final read remark (not sent back): dup-remark', result: { mergeable: true, fix_rounds: 1 }, has: ['project_file_suggested'], calls: ['implementor', 'base checkout', 'simplifier', 'triggered checks', 'snapshot after simplifier', 'checks 1', 'reviewer', 'base comparison', 'final read', 'implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'remove base checkout'], never: ['project file lines', 'implementor fix 2'] },
   // Without one (it couldn't be made) the review steps run one after another, as in 0.7.8.
   nobase: { outcome: 'done', result: { mergeable: true }, calls: ['implementor', 'base checkout', 'simplifier', 'checks 1', 'reviewer', 'base comparison', 'implementor fix 1', 'checks 2', 'reviewer round 2', 'final read', 'implementor fix 2'], never: ['snapshot for review round', 'remove base checkout'] },
   nobaserevert: { calls: ['implementor fix 1', 'checks 2', 'implementor fix 2', 'checks 3', 'back to last passing tree', 'final read'] },
@@ -199,6 +202,7 @@ function expectFailures(r) {
   const filled = k => r[k] !== undefined && !(Array.isArray(r[k]) && r[k].length === 0)
   for (const k of e.has || []) if (!filled(k)) bad.push(`no ${k} in the result`)
   for (const k of e.lacks || []) if (filled(k)) bad.push(`unexpected ${k} in the result`)
+  if (e.noted && !JSON.stringify(r.notes || []).includes(e.noted)) bad.push(`no note with ${JSON.stringify(e.noted)}`)
   return bad
 }
 const run = new Function('args', 'agent', 'parallel', 'phase', 'log', 'return (async()=>{' + src + '})()')
