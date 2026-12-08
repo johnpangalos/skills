@@ -235,10 +235,7 @@ export const meta = {
 //   3.0 min each) and the triggered-check pick all sat on the critical path (in
 //   the first 0.7.9 chi build the pick, then beside the first check run, was still
 //   the longer leg by 0.2 min); every full check run in the 11 builds of 0.7.7 and
-//   0.7.8 passed first time. The Workflow runtime in these builds ran at most two
-//   agents at a time (the rest queue), so a group of more than two takes about its
-//   agent-minutes over two, not its longest leg; round 1 on comp0 still took about
-//   6.5 min against 9.5 in 0.7.8's order.
+//   0.7.8 passed first time.
 // - The final read runs with the first review, not the second, so fix round 1 gets
 //   every finding (reviewer, base comparison, final read) at once and review round
 //   2 checks the final read's items too (one not done is blocking). A round 2 with
