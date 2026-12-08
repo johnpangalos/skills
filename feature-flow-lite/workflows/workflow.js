@@ -126,6 +126,36 @@ export const meta = {
 // ruling plus a resumed implementor (3 to 6 min), four of them avoidable, and Opus
 // volume (about $2.70 of the $3.59). 0.7.9 aims at time and cost with the quality
 // floors held. Each change below is general, not tied to a task:
+// - Criteria check themselves before they reach the build. Every line that says
+//   what the code does today (a criterion, hostile input or unchanged behavior) is
+//   checked against the code before it is written, or left out. Before returning,
+//   the step checks its own lines hold together (each criterion and hostile input
+//   along a route that keeps every constraint and unchanged behavior; where two of
+//   its own lines conflict it narrows its own, never the request's), and for each
+//   shared part the change will edit it searches for the other users and keeps a
+//   route that leaves them as they are, listed under unchanged behavior. Evidence:
+//   three of 0.7.8's five rulings came from the criteria step's own lines (a wrong
+//   "as today" claim whose resume changed no file; a constraint against its own
+//   hostile input; a scope line against another user of a shared part).
+// - Compound inputs and spellings. Where an input is a list or another compound
+//   value, the criteria say what an invalid part does to the rest (the spec where it
+//   says; else each part is read on its own), with a hostile input that puts the
+//   invalid part before a valid one, and one where a special value is only the start
+//   of a longer invalid one. A value another component writes in a spelling the
+//   platform treats as the same but the usual accessor would not produce gets a
+//   hostile input too. Both 0.7.8 chi-etag builds missed exactly the probes their
+//   criteria left without such an input; a criteria-only run of this prompt pinned
+//   both cases in one set for the first time.
+// - Less Opus output in the criteria step. references/checks.md is copied by a
+//   Haiku runner alongside the criteria step instead of by Opus (6.6k of the 25 to
+//   29k characters the step wrote in 0.7.8), and the step writes each fact once
+//   (files one line per path, criteria and hostile inputs as short lines, no
+//   restated request prose). On criteria-only runs the step stayed at 0.7.8's time
+//   and cost with the added checks (comp0 4.0 min, $1.32; chi 2.5 to 3.7 min).
+//   The criteria step stays at medium effort: at low it cost $0.5 to $0.8 less but
+//   dropped probe-relevant cases on both scenarios, and on one narrowed the request.
+// - PROPORTION bounds the sizes a triggered check's own text suggests (a 0.7.8
+//   implementor met a 1000-iteration property check against it).
 // - Implementors rank the lines themselves. Every implementor handoff carries the
 //   request in the user's words and a RANKING line: (1) the request, the user's
 //   notes, behavior they keep, and a base difference a reviewer reproduced that the
