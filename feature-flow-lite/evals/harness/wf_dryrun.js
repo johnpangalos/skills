@@ -1,8 +1,10 @@
 // Dry-run workflow.js with stub agents, in seconds and for free. Usage: node wf_dryrun.js <workflow.js> [scenario]
-// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside tiebreak noedit emptyresume nobase nobaserevert r2fail probes lintrepair nobaselint
+// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside tiebreak noedit emptyresume nobase nobaserevert r2fail probes lintrepair nobaselint readclean
 const fs = require('fs')
 const src = fs.readFileSync(process.argv[2], 'utf8').replace(/^export const meta/m, 'const meta')
 const scenario = process.argv[3] || 'happy'
+// The workflow's one layout switch: the final read alongside the first review (true) or alongside the second (false, 0.7.8's layout).
+const R1 = /const FINAL_READ_IN_ROUND_1 = true\b/.test(src)
 const argsIn = scenario === 'criteria' ? { request: 'do x', mode: 'criteria' } : scenario === 'single' ? { request: 'do x', candidates: 1 } : scenario === 'parallel' || scenario === 'noworktree' ? { request: 'do x', candidates: 2 } : 'do x'
 
 const SETUP = {
@@ -136,7 +138,7 @@ async function agent(prompt, o = {}) {
     if (calls[calls.length - 2] === 'reviewer round 2' && !prompt.includes('SENT TO FIX ROUND 1')) throw new Error('concurrent final read lacks the round-1 list')
     // It sends back only what would block the merge; the rest are remarks for the summary, never sent to a fix round.
     if (!prompt.includes('only what that maintainer would block the merge on') || !prompt.includes('under remarks')) throw new Error('final read lacks the send-back bar')
-    return { send_back: scenario === 'revert' ? [] : ['nit at x:1'], remarks: ['dup-remark'], project_file_lines_added: ['Checks: run z'] }
+    return { send_back: scenario === 'revert' || scenario === 'readclean' ? [] : ['nit at x:1'], remarks: ['dup-remark'], project_file_lines_added: ['Checks: run z'] }
   }
   if (l.startsWith('revert') || l.startsWith('back to')) return { tree: prompt.match(/back to tree (\S+),/)[1], did: 'ok' }
   return 'done'
@@ -147,7 +149,7 @@ async function parallel(ts) { return Promise.all(ts.map(t => t().catch(e => { co
 // What each scenario must do, so a path that stops being reached fails flowcheck instead of passing quietly
 // (0.7.7's one-check-run cut had left revert, steer and blockedred off their paths). outcome: the result's
 // outcome starts with it; calls: labels that must appear, in order; never: labels that must not appear;
-// result: fields of the result that must equal these values; has / lacks: fields that must be (non-empty) / absent or empty.
+// before: [a, b] pairs, b's first call comes after a's; result: fields of the result that must equal these values; has / lacks: fields that must be (non-empty) / absent or empty.
 // A scenario not listed here is only run. When you change a path on purpose, update its line here.
 const EXPECT = {
   // With a base checkout: the reviewer, base comparison and final read all run alongside checks 1 on one snapshot, fix round 1 gets every
@@ -190,7 +192,20 @@ const EXPECT = {
   // A resume that returns pass touching no file after a ruling that asked for edits is asked once more.
   emptyresume: { outcome: 'done', calls: ['implementor', 'ruling 1', 'implementor after ruling', 'implementor after ruling, again', 'simplifier'] },
   ruled: { outcome: 'done', calls: ['final read', 'implementor fix 1', 'ruling 1', 'implementor fix 1 after ruling', 'checks 2', 'reviewer round 2'] },
+  // The final read sends nothing back and review round 2 is clean: done after one fix round.
+  readclean: { outcome: 'done', result: { mergeable: true, fix_rounds: 1 }, calls: ['final read', 'implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'remove base checkout'], never: ['implementor fix 2'] },
 }
+// With the final read alongside the second review (FINAL_READ_IN_ROUND_1 false): fix round 1 gets only the reviewers' findings, the
+// final read runs with checks 2 and reviewer round 2, and its findings go to the last, unreviewed fix round.
+if (!R1) Object.assign(EXPECT, {
+  happy: { outcome: 'done', noted: 'Final read remark (not sent back): dup-remark', result: { mergeable: true, fix_rounds: 2 }, has: ['project_file_suggested'], calls: ['implementor', 'base checkout', 'simplifier', 'triggered checks', 'snapshot after simplifier', 'checks 1', 'reviewer', 'base comparison', 'implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'final read', 'implementor fix 2', 'remove base checkout', 'checks 3'], before: [['implementor fix 1', 'final read']], never: ['project file lines'] },
+  probes: { outcome: 'done', result: { mergeable: true, fix_rounds: 2 }, calls: ['checks 1', 'reviewer', 'base comparison', 'checks 2', 'implementor fix 1', 'snapshot for review round', 'checks 3', 'reviewer round 2', 'final read', 'checks 4', 'implementor fix 2'] },
+  revert: { outcome: 'open findings', result: { mergeable: false, checks_passed: true }, has: ['open_blocking'], calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'final read', 'implementor fix 2', 'checks 3', 'back to last passing tree'], before: [['implementor fix 1', 'final read']] },
+  stillopen: { outcome: 'done', result: { fix_rounds: 2 }, calls: ['implementor fix 1', 'reviewer round 2', 'final read', 'implementor fix 2', 'remove base checkout', 'checks 3'], before: [['implementor fix 1', 'final read']] },
+  pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['implementor fix 1', 'final read', 'project file lines', 'implementor fix 2', 'checks 3'] },
+  ruled: { outcome: 'done', calls: ['implementor fix 1', 'ruling 1', 'implementor fix 1 after ruling', 'checks 2', 'reviewer round 2', 'final read'] },
+  readclean: { outcome: 'done', result: { mergeable: true, fix_rounds: 1 }, calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'final read', 'remove base checkout'], before: [['implementor fix 1', 'final read']], never: ['implementor fix 2'] },
+})
 function expectFailures(r) {
   // Every build result tells the main conversation it has all it needs to relay, so it runs no checking commands of its own.
   if (typeof r.for_the_main_conversation === 'string' && r.outcome !== 'criteria ready' && !r.for_the_main_conversation.includes('run no command')) return ['for_the_main_conversation lacks the no-command line']
@@ -205,6 +220,7 @@ function expectFailures(r) {
     at = k + 1
   }
   for (const c of e.never || []) if (calls.includes(c)) bad.push(`unexpected call ${JSON.stringify(c)}`)
+  for (const [a, b] of e.before || []) if (calls.indexOf(b) >= 0 && calls.indexOf(b) < calls.indexOf(a)) bad.push(`${JSON.stringify(b)} ran before ${JSON.stringify(a)}`)
   for (const [k, v] of Object.entries(e.result || {})) if (r[k] !== v) bad.push(`${k} ${JSON.stringify(r[k])}, expected ${JSON.stringify(v)}`)
   const filled = k => r[k] !== undefined && !(Array.isArray(r[k]) && r[k].length === 0)
   for (const k of e.has || []) if (!filled(k)) bad.push(`no ${k} in the result`)

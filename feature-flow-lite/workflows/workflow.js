@@ -1656,6 +1656,10 @@ phase('Simplify')
 let beforeSimplify = checks && checks.tree
 let earlyReview // [review, base comparison], when they ran alongside the first check run
 let finalEarly // the final read, when it ran alongside the first review
+// Where the final read runs: alongside the first review (its findings go to fix round 1 and the
+// second reviewer re-checks them), or, when false, alongside the second review (0.7.8's layout: its
+// findings go to the last, unreviewed round, and fix round 1 gets only the reviewers' findings).
+const FINAL_READ_IN_ROUND_1 = false
 const FIRST_ROUND_LINE =
   'The reviewers are reviewing this same tree now, and every finding, theirs and yours, goes to the next fix round; a reviewer re-checks yours after it.'
 if (unchecked) {
@@ -1695,8 +1699,8 @@ const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0
 if (unchecked) {
   // Picking the triggered checks only reads the diff, so it runs alongside the first check run. With a
   // base checkout the whole first review starts there too, on a snapshot of the simplified tree
-  // (nothing takes the change out of the main checkout): reviewer, base comparison and the final read,
-  // so fix round 1 gets every finding at once. It counts only if the checks pass, since a failing
+  // (nothing takes the change out of the main checkout): reviewer, base comparison and, with
+  // FINAL_READ_IN_ROUND_1, the final read. It counts only if the checks pass, since a failing
   // tree gets fixed and reviewed afresh.
   const snap1 = baseDir && !stopRequested
     ? await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, { ...RUNNER, label: 'snapshot after simplifier', phase: 'Simplify', schema: TREE })
@@ -1708,7 +1712,7 @@ if (unchecked) {
       if (!triggerPicked) await pickTriggered()
       return tree1 ? await parallel([firstReviewer, baseComparison]) : undefined
     },
-    async () => (tree1 ? await finalRead(tree1, FIRST_ROUND_LINE) : undefined),
+    async () => (tree1 && FINAL_READ_IN_ROUND_1 ? await finalRead(tree1, FIRST_ROUND_LINE) : undefined),
   ])
   checks = ran1 || { ...NO_CHECKS }
   // A reviewer's probe kept part of the suite from running: run the checks again now that the reviewers are done.
@@ -1721,7 +1725,7 @@ if (unchecked) {
     checks = { ...checks, tree: tree1 }
     earlyReview = both1 || [undefined, undefined]
     finalEarly = read1 || undefined
-  } else if (tree1) note('The first review and final read ran alongside a check run that failed, so they were set aside; they run again once the checks pass.')
+  } else if (tree1) note(`The first review${FINAL_READ_IN_ROUND_1 ? ' and final read' : ''} ran alongside a check run that failed, so ${FINAL_READ_IN_ROUND_1 ? 'they were' : 'it was'} set aside; ${FINAL_READ_IN_ROUND_1 ? 'they run' : 'it runs'} again once the checks pass.`)
   if (!checks.passed && simplerTouched && beforeSimplify && !stopRequested) {
     note("The checks failed after the simplifier, so its edits were undone and the checks run again on the implementor's tree.")
     await restoreTree(beforeSimplify, 'revert simplifier', 'Simplify')
