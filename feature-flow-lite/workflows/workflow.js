@@ -219,20 +219,23 @@ export const meta = {
 //   removed on every exit, a thrown error included). With it nothing takes the
 //   change out of the main checkout, so steps that used to wait for each other run
 //   at once on one snapshot read by its hash: after the simplifier, the first
-//   check run, the triggered-check pick and then the reviewer and the base
-//   comparison (its base side probed in the base checkout), and the final read.
-//   They count only if those checks pass; otherwise they are set aside and 0.7.8's
-//   order runs. Review round 2 runs its checks and reviewer at once on the fixed
-//   tree. Reviewers name in-repo probe files zz_*; snapshots leave them out (files
-//   and folders), the checks runner doesn't count failures that name only them,
-//   and when a probe kept a whole package or suite from building or running
-//   (probes_in_the_way) the checks run again once the reviewers are done.
-//   Reviewers put back what they overwrote in the base checkout, and the round-2
-//   snapshot resets it. Without a base checkout (it fails, parallel builds, a new
-//   project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1 min on
-//   comp0), the first and second check runs (2.4 to 3.0 min each) and the
-//   triggered-check pick all sat on the critical path; every full check run in the
-//   11 builds of 0.7.7 and 0.7.8 passed first time.
+//   check run, the reviewer and the base comparison (its base side probed in the
+//   base checkout), and the final read. They count only if those checks pass;
+//   otherwise they are set aside and 0.7.8's order runs. The triggered-check pick,
+//   which only reads the diff, runs alongside the simplifier, so the first review
+//   starts as soon as the simplified tree is snapshotted. Review round 2 runs its
+//   checks and reviewer at once on the fixed tree. Reviewers name in-repo probe
+//   files zz_*; snapshots leave them out (files and folders), the checks runner
+//   doesn't count failures that name only them, and when a probe kept a whole
+//   package or suite from building or running (probes_in_the_way) the checks run
+//   again once the reviewers are done. Reviewers put back what they overwrote in
+//   the base checkout, and the round-2 snapshot resets it. Without a base checkout
+//   (it fails, parallel builds, a new project) the order is 0.7.8's. In 0.7.8 the
+//   base comparison (3.1 min on comp0), the first and second check runs (2.4 to
+//   3.0 min each) and the triggered-check pick all sat on the critical path (in
+//   the first 0.7.9 chi build the pick, then beside the first check run, was still
+//   the longer leg by 0.2 min); every full check run in the 11 builds of 0.7.7 and
+//   0.7.8 passed first time.
 // - The final read runs with the first review, not the second, so fix round 1 gets
 //   every finding (reviewer, base comparison, final read) at once and review round
 //   2 checks the final read's items too (one not done is blocking). A round 2 with
@@ -243,6 +246,14 @@ export const meta = {
 //   read sent back 2 to 6 items after the second review, so a second fix round
 //   that no reviewer saw (about 5 to 8 min plus a check run on comp0) ran every
 //   time. This replaces 0.7.8's final read alongside the second review.
+// - After the last fix round, when the only failing commands are quick checks
+//   (lint, format, types), one narrow implementor call outside the round count
+//   fixes exactly what they report, with no behavior or assertion change, and the
+//   checks run again; only if they still fail does back-to-green run. The first
+//   0.7.9 comp0 build (a pre-release) passed every hidden check and probe yet
+//   ended not mergeable: a lint warning in a test line of its last fix round sent
+//   the whole round back and reopened what it had fixed. Without a base checkout,
+//   the serial path's last back-to-green still has no such repair.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
