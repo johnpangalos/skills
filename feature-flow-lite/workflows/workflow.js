@@ -121,108 +121,121 @@ export const meta = {
 //
 // What changed in 0.7.9. 0.7.8 fixed the criteria (every set named its routes and
 // stated platform rules right; comp0 probes 20, 20, 20) but cost more than 0.7.7:
-// $3.59 and 48 min a comp0 build, $2.01 and 29 min on chi-etag, against the skill's
-// $2.04 and 35 min on comp0. Most of the extra was 5 rulings in 5 builds, each a
-// ruling plus a resumed implementor (3 to 6 min), four of them avoidable, and Opus
-// volume (about $2.70 of the $3.59). 0.7.9 aims at time and cost with the quality
-// floors held. Each change below is general, not tied to a task:
+// $3.59 and 48 min a comp0 build, $2.01 and 29 min on chi-etag, against the
+// skill's $2.04 and 35 min on comp0. Most of the extra was 5 rulings in 5 builds,
+// each a ruling plus a resumed implementor (3 to 6 min), four of them avoidable,
+// and Opus volume (about $2.70 of the $3.59). 0.7.9 aims at time and cost with the
+// quality floors held. Each change below is general, not tied to a task:
 // - Criteria check themselves before they reach the build. Every line that says
 //   what the code does today (a criterion, hostile input or unchanged behavior) is
 //   checked by reading the code before it is written, or left out; no probe runs
-//   (with probes the comp0 criteria step took 5.1 to 5.5 min). Where the platform or
-//   a library acts on the feature by itself at some moment (at mount, on load), the
-//   criteria say per path whether that comes before or after the new code, with a
-//   hostile input for the path where it comes first. Before returning, the step
-//   checks its own lines hold together (each criterion and hostile input along a
-//   route that keeps every constraint and unchanged behavior, each unchanged
-//   behavior against every criterion on the same inputs; where two of its own lines
-//   conflict it narrows its own, never the request's), and for each shared part the
+//   (with probes the comp0 criteria step took 5.1 to 5.5 min). Where the platform
+//   or a library acts on the feature by itself at some moment (at mount, on load),
+//   the criteria say per path whether that comes before or after the new code,
+//   with a hostile input for the path where it comes first, above all where the
+//   request says nothing may happen. Before returning, the step checks its own
+//   lines hold together (each criterion and hostile input along a route that keeps
+//   every constraint and unchanged behavior, each unchanged behavior against every
+//   criterion on the same inputs; an unchanged behavior or constraint of its own
+//   never forbids what a criterion or hostile input needs, so it is narrowed to
+//   inputs that don't use the feature, or the hostile input goes if the request
+//   doesn't name it; it never narrows the request), and for each shared part the
 //   change will edit it searches once for the other users one level up (callers,
 //   and users of the parts that call it), lists them under unchanged behavior and
-//   keeps a route that leaves them as they are. Evidence:
-//   three of 0.7.8's five rulings came from the criteria step's own lines (a wrong
-//   "as today" claim whose resume changed no file; a constraint against its own
-//   hostile input; a scope line against another user of a shared part).
+//   keeps a route that leaves them as they are. Evidence: three of 0.7.8's five
+//   rulings came from the criteria step's own lines (a wrong "as today" claim
+//   whose resume changed no file; a constraint against its own hostile input; a
+//   scope line against another user of a shared part).
 // - Compound inputs and spellings. Where an input is a list or another compound
-//   value, the criteria say what an invalid part does to the rest (the spec where it
-//   says; else each part is read on its own), with a hostile input that puts the
-//   invalid part before a valid one, and one where a special value is only the start
-//   of a longer invalid one. A value another component writes in a spelling the
-//   platform treats as the same but the usual accessor would not produce gets a
-//   hostile input too. Both 0.7.8 chi-etag builds missed exactly the probes their
-//   criteria left without such an input; a criteria-only run of this prompt pinned
-//   both cases in one set for the first time.
+//   value, the criteria say what an invalid part does to the rest (the spec where
+//   it says; else each part is read on its own), with a hostile input that puts
+//   the invalid part before a valid one, and one where a special value is only the
+//   start of a longer invalid one. A value another component writes in a spelling
+//   the platform treats as the same but the usual accessor would not produce gets
+//   a hostile input too. Both 0.7.8 chi-etag builds missed exactly the probes
+//   their criteria left without such an input; a criteria-only run of this prompt
+//   pinned both cases in one set for the first time.
 // - Less Opus output in the criteria step. references/checks.md is copied by a
 //   Haiku runner alongside the criteria step instead of by Opus (6.6k of the 25 to
 //   29k characters the step wrote in 0.7.8), and the step writes each fact once
 //   (files one line per path, criteria and hostile inputs as short lines, no
 //   restated request prose). On criteria-only runs the step stayed at 0.7.8's time
-//   and cost with the added checks (comp0 4.0 min, $1.32; chi 2.5 to 3.7 min).
-//   The criteria step stays at medium effort: at low it cost $0.5 to $0.8 less but
-//   dropped probe-relevant cases on both scenarios, and on one narrowed the request.
+//   and cost with the added checks (comp0 3.8 to 4.1 min; chi 2.5 to 3.7 min). The
+//   criteria step stays at medium effort: at low it cost $0.5 to $0.8 less but
+//   dropped probe-relevant cases on both scenarios, and on one narrowed the
+//   request.
 // - PROPORTION bounds the sizes a triggered check's own text suggests (a 0.7.8
 //   implementor met a 1000-iteration property check against it).
 // - Implementors rank the lines themselves. Every implementor handoff carries the
 //   request in the user's words and a RANKING line: (1) the request, the user's
-//   notes, behavior they keep, and a base difference a reviewer reproduced that the
-//   criteria don't ask for; (2) rules the repo writes down; (3) every other line,
-//   which the criteria step added on its own judgment. A rank-3 line that conflicts
-//   with a higher one, or misstates what the code does today, is set aside without
-//   stopping and listed in set_aside; set-aside lines ride with the user's notes into
-//   every later step (a reviewer marks a wrong one blocking), the result and the run
-//   summary. An implementor blocks only on lines of the same rank or no route. Three
-//   of 0.7.8's five rulings (a wrong "as today" claim, a scope line against an
-//   unchanged user of a shared part, a criteria constraint against a criterion) were
-//   decided by exactly this ranking, each a ruling plus a resume of 3 to 6 min.
+//   notes, behavior they keep, and a base difference a reviewer reproduced that
+//   the criteria don't ask for; (2) rules the repo writes down; (3) every other
+//   line, which the criteria step added on its own judgment. A rank-3 line that
+//   conflicts with a higher one, or misstates what the code does today, is set
+//   aside without stopping and listed in set_aside; set-aside lines ride with the
+//   user's notes into every later step (a reviewer marks a wrong one blocking),
+//   the result and the run summary. An implementor blocks only on lines of the
+//   same rank or no route. Three of 0.7.8's five rulings (a wrong "as today"
+//   claim, a scope line against an unchanged user of a shared part, a criteria
+//   constraint against a criterion) were decided by exactly this ranking, each a
+//   ruling plus a resume of 3 to 6 min.
 // - Fix rounds may edit a test a reviewer named where that finding asks; they must
-//   not weaken or delete it. 0.7.8's "don't edit a test the reviewer named" stopped a
-//   fix round whose finding asked for that edit (a ruling and a 2.7 min resume).
+//   not weaken or delete it. 0.7.8's "don't edit a test the reviewer named"
+//   stopped a fix round whose finding asked for that edit (a ruling and a 2.7 min
+//   resume).
 // - Rulings name only edits, and say (edits_needed) when the tree already meets
 //   them. The resume then runs only the targeted tests and returns at once; any
-//   resume runs only targeted tests and quick checks, since the full checks are their
-//   own step. In 0.7.8 a resume after a ruling that kept the code took 4.0 min and
-//   changed no file, and every comp0 resume ran the full suite itself (2 to 2.4 of
-//   its 4 to 5 min), once because the ruling said to.
-// - A resume that returns pass touching no file after a ruling that asked for edits
-//   is asked once more, then noted (0.7.8 accepted such a resume silently).
+//   resume runs only targeted tests and quick checks, since the full checks are
+//   their own step. In 0.7.8 a resume after a ruling that kept the code took 4.0
+//   min and changed no file, and every comp0 resume ran the full suite itself (2
+//   to 2.4 of its 4 to 5 min), once because the ruling said to.
+// - Fix rounds are told the change and its tests are already in the tree: read and
+//   change only what the findings and failing checks name, add or change a test
+//   only where a finding asks or the fix changes behavior no test covers, and skip
+//   the sizing pass unless a test file is added. 0.7.8's fix rounds took 10.2
+//   agent-min a comp0 build (fix 2 up to 43 tool calls at 9 to 10 s each) on a
+//   handoff that read like a fresh build.
+// - A resume that returns pass touching no file after a ruling that asked for
+//   edits is asked once more, then noted (0.7.8 accepted such a resume silently).
 // - A ruling in the last fix round, which nothing reviews afterwards, prefers the
-//   smallest route that closes the stop (documenting a limit where the request does
-//   not ask for that case) over code reaching into another component's internals;
-//   0.7.8's one last-round ruling coupled the change to another component's private
-//   fields, the over-scoped kind of code judges docked.
+//   smallest route that closes the stop (documenting a limit where the request
+//   does not ask for that case) over code reaching into another component's
+//   internals; 0.7.8's one last-round ruling coupled the change to another
+//   component's private fields, the over-scoped kind of code judges docked.
 // - A ruling returns the criteria and constraints empty when it rewrites none of
-//   them (the run keeps the current lists). Every 0.7.8 ruling re-emitted both full
-//   lists, about 2.5k Opus output tokens and 20 to 30 s each, even when one line
-//   changed or none did.
+//   them (the run keeps the current lists). Every 0.7.8 ruling re-emitted both
+//   full lists, about 2.5k Opus output tokens and 20 to 30 s each, even when one
+//   line changed or none did.
 // - Parallel review. A Haiku runner makes a checkout of the base commit while the
 //   first implementor works (dependencies installed offline from the local cache
 //   only, never the network; at most about 4 min; its size is in the run summary;
-//   removed in finish() on every exit). With it nothing takes the change out of the
-//   main checkout, so steps that used to wait for each other run at once on one
-//   snapshot read by its hash: after the simplifier, the first check run, the
-//   triggered-check pick and then the reviewer and the base comparison (its base
-//   side probed in the base checkout), and the final read. They count only if those
-//   checks pass; otherwise they are set aside and 0.7.8's order runs. Review round 2
-//   runs its checks and reviewer at once on the fixed tree. Reviewers name in-repo
-//   probe files zz_*; snapshots leave them out (files and folders), the checks
-//   runner doesn't count failures that name only them, and when a probe kept a
-//   whole package or suite from building or running (probes_in_the_way) the checks
-//   run again once the reviewers are done. Reviewers put back what they overwrote in
-//   the base checkout, and the round-2 snapshot resets it. Without a base checkout (it fails, parallel builds, a new
-//   project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1 min on comp0),
-//   the first and second check runs (2.4 to 3.0 min each) and the triggered-check
-//   pick all sat on the critical path; every full check run in the 11 builds of
-//   0.7.7 and 0.7.8 passed first time.
+//   removed on every exit, a thrown error included). With it nothing takes the
+//   change out of the main checkout, so steps that used to wait for each other run
+//   at once on one snapshot read by its hash: after the simplifier, the first
+//   check run, the triggered-check pick and then the reviewer and the base
+//   comparison (its base side probed in the base checkout), and the final read.
+//   They count only if those checks pass; otherwise they are set aside and 0.7.8's
+//   order runs. Review round 2 runs its checks and reviewer at once on the fixed
+//   tree. Reviewers name in-repo probe files zz_*; snapshots leave them out (files
+//   and folders), the checks runner doesn't count failures that name only them,
+//   and when a probe kept a whole package or suite from building or running
+//   (probes_in_the_way) the checks run again once the reviewers are done.
+//   Reviewers put back what they overwrote in the base checkout, and the round-2
+//   snapshot resets it. Without a base checkout (it fails, parallel builds, a new
+//   project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1 min on
+//   comp0), the first and second check runs (2.4 to 3.0 min each) and the
+//   triggered-check pick all sat on the critical path; every full check run in the
+//   11 builds of 0.7.7 and 0.7.8 passed first time.
 // - The final read runs with the first review, not the second, so fix round 1 gets
 //   every finding (reviewer, base comparison, final read) at once and review round
 //   2 checks the final read's items too (one not done is blocking). A round 2 with
-//   nothing blocking and passing checks ends the run done after one fix round; only
-//   otherwise does the last fix round run, on round 2's blocking findings and failing
-//   checks, and back-to-green then goes to the tree before fix round 1 with all of
-//   its items open again. In every 0.7.7 and 0.7.8 build the final read sent back 2
-//   to 6 items after the second review, so a second fix round that no reviewer saw
-//   (about 5 to 8 min plus a check run on comp0) ran every time. This replaces
-//   0.7.8's final read alongside the second review.
+//   nothing blocking and passing checks ends the run done after one fix round;
+//   only otherwise does the last fix round run, on round 2's blocking findings and
+//   failing checks, and back-to-green then goes to the tree before fix round 1
+//   with all of its items open again. In every 0.7.7 and 0.7.8 build the final
+//   read sent back 2 to 6 items after the second review, so a second fix round
+//   that no reviewer saw (about 5 to 8 min plus a check run on comp0) ran every
+//   time. This replaces 0.7.8's final read alongside the second review.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
