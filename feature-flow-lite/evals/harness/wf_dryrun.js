@@ -1,9 +1,9 @@
 // Dry-run workflow.js with stub agents, in seconds and for free. Usage: node wf_dryrun.js <workflow.js> [scenario]
-// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred revert buildfail stillopen steer
+// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten
 const fs = require('fs')
 const src = fs.readFileSync(process.argv[2], 'utf8').replace(/^export const meta/m, 'const meta')
 const scenario = process.argv[3] || 'happy'
-const argsIn = scenario === 'criteria' ? { request: 'do x', mode: 'criteria' } : scenario === 'single' ? { request: 'do x', candidates: 1 } : scenario === 'parallel' ? { request: 'do x', candidates: 2 } : 'do x'
+const argsIn = scenario === 'criteria' ? { request: 'do x', mode: 'criteria' } : scenario === 'single' ? { request: 'do x', candidates: 1 } : scenario === 'parallel' || scenario === 'noworktree' ? { request: 'do x', candidates: 2 } : 'do x'
 
 const SETUP = {
   plugin_root: '/p', git_dir: '/r/.git', project_file: { written: false, lines_added: [] }, existing_codebase: true, base_tree: 'BASE',
@@ -12,26 +12,43 @@ const SETUP = {
   checks_catalog: [{ title: 'Races', text: '## Races\n\nTrigger: x' }], triggered: ['Races', 'Nope'],
 }
 let checkN = 0
+// The review clears the build, and the final read's fix round blocks.
+const CLEAN = scenario === 'blockedclean' || scenario === 'blockednoop'
 const res = (status = 'pass', findings = []) => ({ status, summary: 's', files_touched: ['a.test.js'], findings, checks: [], open_questions: 'none' })
 const calls = []
 async function agent(prompt, o = {}) {
   const l = o.label || ''
   calls.push(l)
+  // Every implementor call (first build, parallel builds, fix rounds, after a ruling) carries the proportion line; reviewers don't.
+  if (l.startsWith('implementor') && !prompt.includes('PROPORTION:')) throw new Error(`${l} lacks the PROPORTION line`)
+  if (l.startsWith('reviewer') && prompt.includes('PROPORTION:')) throw new Error(`${l} got the implementor's PROPORTION line`)
+  // Only the first build's implementor calls (not fix rounds, not resumes after a ruling) may stop for a ruling when no route meets every line.
+  const firstBuildCall = l === 'implementor' || /^implementor \d+ of \d+$/.test(l)
+  if (firstBuildCall && !prompt.includes('stop with status blocked')) throw new Error(`${l} lacks the no-route line`)
+  if (!firstBuildCall && prompt.includes('stop with status blocked')) throw new Error(`${l} got the first build's no-route line`)
+  if (l === 'simplifier' && !prompt.includes('Tests count too')) throw new Error('simplifier lacks the tests line')
   if (l === 'investigator') return { ...res(), conventions: ['conv'] }
-  if (l === 'criteria') return SETUP
+  if (l === 'criteria') return scenario === 'pfwritten' ? { ...SETUP, project_file: { written: true, lines_added: ['Kind: k'] } } : SETUP
   if (l === 'parallel checkouts') return scenario === 'noworktree' ? { ok: false, dirs: [], error: 'boom' } : { ok: true, dirs: ['/t/a/build-1', '/t/b/build-2'], error: '' }
   if (l === 'implementor' && scenario === 'blockedfirst') return res('blocked')
-  if (l === 'implementor fix 1' && (scenario === 'blockedfix' || scenario === 'blockedred')) return res('blocked')
-  if (l.startsWith('ruling')) return { decided: false, ruling: '', acceptance_criteria: '', question: 'which?' }
+  if (l === 'implementor fix 1' && (scenario === 'blockedfix' || scenario === 'blockedred' || CLEAN)) return res('blocked')
+  if (l.startsWith('ruling') && scenario === 'ruled') {
+    // The ruling sees the constraints and what the implementor was sent, and may lift a constraint.
+    if (!prompt.includes('CONSTRAINTS:\nc') || !prompt.includes('r-bug')) throw new Error('ruling prompt lacks the constraints or the findings sent')
+    return { decided: true, ruling: 'take route R', acceptance_criteria: '- a', constraints: 'c-lifted', question: '' }
+  }
+  if (l.startsWith('ruling')) return { decided: false, ruling: '', acceptance_criteria: '', constraints: '', question: 'which?' }
+  if (l === 'implementor fix 1' && scenario === 'ruled') return res('blocked')
+  if (l.endsWith('after ruling') && !(prompt.includes('CONSTRAINTS: c-lifted') && prompt.includes('take route R'))) throw new Error('resumed implementor lacks the ruling or its constraints')
   if (l.startsWith('implementor')) return res()
   if (l.startsWith('checks')) {
     checkN++
     const n = checkN + Number(process.env.CHK_SHIFT || 0)
-    const fail = (scenario === 'revert' && n >= 3) || (scenario === 'buildfail' && n <= 2) || (scenario === 'blockedfirst' && checkN === 1) || (scenario === 'blockedred' && n === 3)
+    const fail = (scenario === 'revert' && n >= 2) || (scenario === 'buildfail' && n <= 2) || (scenario === 'blockedfirst' && checkN === 1) || (scenario === 'blockedred' && n === 2)
     return {
       results: [{ command: 'test', passed: !fail, failing_lines: fail ? 'x failed' : '', not_the_change: '' }],
       tree: fail ? 'BAD' : (l.includes('build-1') ? 'T1' : l.includes('build-2') ? 'T2' : 'T' + checkN), changed_lines: l.includes('build-1') ? 50 : 40,
-      steer_text: scenario === 'steer' && n === 3 ? 'stop please' : '', steer_stop: scenario === 'steer' && n === 3,
+      steer_text: scenario === 'steer' && n === 2 ? 'stop please' : '', steer_stop: scenario === 'steer' && n === 2,
     }
   }
   if (l.startsWith('reviewer, build')) return res('pass', l.endsWith('1') ? [{ tag: 'blocking', text: 'bug' }] : [])
@@ -40,16 +57,71 @@ async function agent(prompt, o = {}) {
     return { main_tree: t, build_tree: t, did: 'ok' }
   }
   if (l === 'triggered checks') return { titles: ['Races'] }
-  if (l.startsWith('reviewer')) return res('pass', l === 'reviewer' || (scenario === 'stillopen' && l === 'reviewer round 2') ? [{ tag: 'blocking', text: 'r-bug' }] : [])
-  if (l === 'base comparison') return res('pass', [{ tag: 'blocking', text: 'new-only sub-ms rounding' }, { tag: 'blocking', text: 'probe p. Base: 90s. Change: rejected' }, { tag: 'minor', text: 'eh' }])
+  if (l.startsWith('reviewer')) return res('pass', (l === 'reviewer' && !CLEAN) || (scenario === 'stillopen' && l === 'reviewer round 2') ? [{ tag: 'blocking', text: 'r-bug' }] : [])
+  if (l === 'base comparison') return CLEAN ? res('pass', [{ tag: 'minor', text: 'eh' }]) : res('pass', [{ tag: 'blocking', text: 'new-only sub-ms rounding' }, { tag: 'blocking', text: 'probe p. Base: 90s. Change: rejected' }, { tag: 'minor', text: 'eh' }])
   if (l === 'snapshot before simplifier') return { tree: 'PRE', did: 'ok' }
+  if (l === 'snapshot after blocked') return { tree: scenario === 'blockednoop' ? 'T1' : scenario === 'blockedfirst' ? 'BASE' : 'TB', did: 'ok' }
   if (l === 'simplifier') return res()
-  if (l === 'final read') return { send_back: scenario === 'revert' ? [] : ['nit at x:1'], project_file_lines_added: [] }
+  if (l === 'project file lines') {
+    if (scenario !== 'pfwritten' || !prompt.includes('Checks: run z')) throw new Error('project file lines written for a file the run did not write, or without the lines')
+    return 'done'
+  }
+  if (l === 'final read') {
+    // An existing FEATURE_FLOW.md is the user's: the final read suggests lines; only a file this run wrote gets them written.
+    // It never writes the file itself, and reads the change by tree hash, never the live working tree.
+    const told = scenario === 'pfwritten' ? 'This run wrote the file' : "the user's and an edit would land in the change"
+    if (!prompt.includes(told) || !prompt.includes('Do not edit it')) throw new Error(`final read prompt lacks "${told}" or "Do not edit it"`)
+    if (prompt.includes('GIT_INDEX_FILE') || !prompt.includes('git show T')) throw new Error('final read prompt reads the live tree, not a pinned tree')
+    // Alongside reviewer round 2 it skips what fix round 1 was sent (that reviewer re-checks it).
+    if (calls[calls.length - 2] === 'reviewer round 2' && !prompt.includes('SENT TO FIX ROUND 1')) throw new Error('concurrent final read lacks the round-1 list')
+    return { send_back: scenario === 'revert' ? [] : ['nit at x:1'], project_file_lines_added: ['Checks: run z'] }
+  }
   if (l.startsWith('revert') || l.startsWith('back to')) return { tree: prompt.match(/back to tree (\S+),/)[1], did: 'ok' }
   return 'done'
 }
 async function parallel(ts) { return Promise.all(ts.map(t => t().catch(e => { console.error('thunk', e); return null }))) }
+// What each scenario must do, so a path that stops being reached fails flowcheck instead of passing quietly
+// (0.7.7's one-check-run cut had left revert, steer and blockedred off their paths). outcome: the result's
+// outcome starts with it; calls: labels that must appear, in order; never: labels that must not appear;
+// result: fields of the result that must equal these values; has / lacks: fields that must be (non-empty) / absent or empty.
+// A scenario not listed here is only run. When you change a path on purpose, update its line here.
+const EXPECT = {
+  happy: { outcome: 'done', result: { mergeable: true }, has: ['project_file_suggested'], calls: ['implementor', 'simplifier', 'checks 1', 'reviewer', 'base comparison', 'reviewer round 2', 'final read', 'implementor fix 2'], never: ['project file lines'] },
+  criteria: { outcome: 'criteria ready', never: ['investigator', 'implementor'] },
+  parallel: { outcome: 'done', calls: ['parallel checkouts', 'implementor 1 of 2', 'reviewer, build 1', 'apply build 2', 'remove checkouts'] },
+  noworktree: { outcome: 'done', calls: ['parallel checkouts', 'implementor', 'simplifier'] },
+  // A blocked end hands over only the last clean tree (checks passed, review left nothing blocking) or the base tree.
+  blockedfirst: { outcome: 'blocked', calls: ['implementor', 'ruling 1', 'snapshot after blocked'], never: ['simplifier', 'reviewer', 'checks 1', 'back to base tree'], result: { mergeable: false }, lacks: ['rejected_change'] },
+  blockedfix: { outcome: 'blocked', calls: ['implementor fix 1', 'ruling 1', 'snapshot after blocked', 'back to base tree'], never: ['checks 2', 'final read'], result: { mergeable: false }, has: ['rejected_change'] },
+  blockedred: { outcome: 'blocked', calls: ['implementor fix 1', 'ruling 1', 'snapshot after blocked', 'back to base tree'], never: ['checks 2'], has: ['rejected_change'] },
+  blockedclean: { outcome: 'blocked', calls: ['reviewer', 'final read', 'implementor fix 1', 'ruling 1', 'snapshot after blocked', 'back to last clean tree'], never: ['back to base tree'], result: { mergeable: false, checks_passed: true }, has: ['rejected_change', 'open_final_read'] },
+  blockednoop: { outcome: 'blocked', calls: ['final read', 'implementor fix 1', 'snapshot after blocked'], never: ['back to last clean tree', 'back to base tree'], result: { checks_passed: true }, lacks: ['rejected_change'] },
+  revert: { calls: ['implementor fix 1', 'checks 2', 'implementor fix 2', 'checks 3', 'back to last passing tree', 'final read'] },
+  buildfail: { calls: ['simplifier', 'checks 1', 'revert simplifier', 'checks 2', 'implementor fix 1', 'checks 3'] },
+  stillopen: { calls: ['reviewer round 2', 'final read', 'implementor fix 2'] },
+  steer: { outcome: 'stopped by the user', never: ['final read'] },
+  pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 2'] },
+  ruled: { outcome: 'done', calls: ['implementor fix 1', 'ruling 1', 'implementor fix 1 after ruling', 'checks 2', 'reviewer round 2', 'final read'] },
+}
+function expectFailures(r) {
+  const e = EXPECT[scenario]
+  if (!e) return []
+  const bad = []
+  if (e.outcome && !(typeof r.outcome === 'string' && r.outcome.startsWith(e.outcome))) bad.push(`outcome ${JSON.stringify(r.outcome)}, expected ${e.outcome}`)
+  let at = 0
+  for (const c of e.calls || []) {
+    const k = calls.indexOf(c, at)
+    if (k < 0) { bad.push(`no call ${JSON.stringify(c)} (in order)`); break }
+    at = k + 1
+  }
+  for (const c of e.never || []) if (calls.includes(c)) bad.push(`unexpected call ${JSON.stringify(c)}`)
+  for (const [k, v] of Object.entries(e.result || {})) if (r[k] !== v) bad.push(`${k} ${JSON.stringify(r[k])}, expected ${JSON.stringify(v)}`)
+  const filled = k => r[k] !== undefined && !(Array.isArray(r[k]) && r[k].length === 0)
+  for (const k of e.has || []) if (!filled(k)) bad.push(`no ${k} in the result`)
+  for (const k of e.lacks || []) if (filled(k)) bad.push(`unexpected ${k} in the result`)
+  return bad
+}
 const run = new Function('args', 'agent', 'parallel', 'phase', 'log', 'return (async()=>{' + src + '})()')
 run(argsIn, agent, parallel, () => {}, m => console.log('  log:', m.slice(0, 150)))
-  .then(r => { console.log('CALLS:', calls.join(' > ')); console.log('MINOR:', JSON.stringify(r.minor_findings || r.minor)); console.log('SUMMARY:', typeof r.run_summary, (r.run_summary||'').length, '| failing:', JSON.stringify(r.failing_checks), '| checks_passed', r.checks_passed); console.log('OUTCOME:', r.outcome, '| fix_rounds', r.fix_rounds, '| open', JSON.stringify(r.open_blocking), JSON.stringify(r.open_final_read)) })
+  .then(r => { console.log('CALLS:', calls.join(' > ')); console.log('MINOR:', JSON.stringify(r.minor_findings || r.minor)); console.log('SUMMARY:', typeof r.run_summary, (r.run_summary||'').length, '| failing:', JSON.stringify(r.failing_checks), '| checks_passed', r.checks_passed); console.log('OUTCOME:', r.outcome, '| fix_rounds', r.fix_rounds, '| open', JSON.stringify(r.open_blocking), JSON.stringify(r.open_final_read)); const bad = expectFailures(r); if (bad.length) { console.error('ERROR expect', scenario + ':', bad.join('; ')); process.exit(1) } })
   .catch(e => { console.error('ERROR', e); process.exit(1) })

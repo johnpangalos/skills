@@ -8,8 +8,8 @@ export const meta = {
     { title: 'Investigate', detail: 'investigator (haiku): files, callers and conventions for the build' },
     { title: 'Build', detail: 'implementors (haiku), tests first; with candidates > 1, side by side in separate checkouts and the best passing one is kept' },
     { title: 'Simplify', detail: 'simplifier (haiku), then the first check run; its edits are undone if the checks fail' },
-    { title: 'Review', detail: 'red-team reviewer and a base-behavior comparison (haiku); blocking findings back to the implementor' },
-    { title: 'Final read', detail: 'the whole diff against the sibling and hostile inputs' },
+    { title: 'Review', detail: 'red-team reviewer and a base-behavior comparison (haiku); blocking findings back to the implementor; a blocked end keeps only a clean tree or the base' },
+    { title: 'Final read', detail: 'the whole diff against the sibling and hostile inputs, alongside the second review when there is one' },
   ],
 }
 
@@ -20,7 +20,7 @@ export const meta = {
 // test can't fail is treated as [blocking], and a fix round is any implementor
 // call after the first, two at most,
 // and the review loop leaves the last one for the final read. When the implementor stops on criteria that
-// contradict each other, an Opus ruling decides and the same round resumes with
+// contradict each other or leave no route, an Opus ruling decides and the same round resumes with
 // it; two rulings at most. The full checks run once per round as their own step,
 // so the implementor runs only targeted tests and the quick checks, and the checks
 // step sets aside tests that pass alone or fail on the base tree, never one the
@@ -50,11 +50,74 @@ export const meta = {
 //   (or stops the run, if it says so).
 // - A run summary in what it returns, for follow-up questions. (Writing it into
 //   .git needed an approval an unattended run can't give.)
-// - A blocked end runs the checks once and, if they fail, goes back to the last
-//   tree that passed.
+// - A blocked end hands over only a tree the run can stand behind (see 0.7.8 below),
+//   and every result says whether the tree is mergeable.
 // - One check run before review. A single build goes straight to the simplifier,
 //   and the full checks run once, on the simplified tree; only if they fail are the
 //   simplifier's edits undone and the checks run again before any fix round.
+//
+// What changed in 0.7.8. 0.7.7's weakest comp0 build (judged 4 of 10) had criteria
+// that ruled out the route every good build took without naming one that met every
+// criterion, and stated a platform rule narrower than its spec; the implementor took
+// a route the reviewers marked blocking, blocked in the fix round, the ruling left
+// the choice to the user, and the run handed over the rejected tree because its
+// checks passed. Each change below is general, not tied to that task:
+// - Criteria. A way of building it is ruled out only with a source (the request,
+//   the project file, the repo's docs, or a hostile input it fails; seeming fragile
+//   or unusual is not one), and each ruled-out approach comes with a route that meets
+//   every criterion, checked against the code; with no such route the approach is
+//   left open and what it must not break becomes criteria. Platform rules come from
+//   the specification's text, cited, no wider and no narrower, even where a library
+//   in between handles the feature more narrowly; a case outside the usual set
+//   becomes a hostile input. An existing FEATURE_FLOW.md is left as it is (see
+//   below). The plugin-root fallback search prunes node_modules and .git and stops
+//   at the first hit (it averaged 45 s of the criteria step on comp0). A hostile
+//   input is one case a careless build gets wrong, at the smallest size that shows
+//   it: no stress sizes or repetition counts unless the request is about scale or
+//   limits (0.7.7's chi-etag criteria asked for multi-megabyte bodies and
+//   10,000-member lists, which fed the test bloat judges flagged).
+// - Rulings rank each line by where it comes from (the request and the user's notes,
+//   then rules the repo writes down, then the criteria step's own judgment). When
+//   the lines leave no route, the lowest-ranked one that unblocks a route is lifted
+//   or narrowed, never behavior the request asks for. A ruling names a concrete route,
+//   prefers one whose cost stays in the code over one users would see, returns the
+//   constraints as well as the criteria (later handoffs carry them), and asks the
+//   user only when every route left changes something users would see that nothing
+//   decides.
+// - The first build's implementor (one build, or each parallel build) looks for a
+//   route that meets every criterion and constraint first (hard work on one stays
+//   its own); only if every route it found breaks one does it build none and stop
+//   blocked, naming each route and the line it breaks, so the conflict reaches the
+//   ruling before any review. Fix rounds and resumes after a ruling don't get this
+//   line. (0.7.7's weakest build shipped a route its constraints ruled out, and paid
+//   for a full review before the ruling saw it.)
+// - A blocked end hands over only the last tree that passed the checks with no
+//   blocking review finding left, or else the base tree. Code the reviewers marked
+//   blocking, and edits no review saw, are taken out; the rejected tree stays in
+//   git and rejected_change says how to bring it back. No full check run on a
+//   blocked end (a snapshot instead). Every result says plainly whether the tree is
+//   mergeable (mergeable, tree_state, the summary's first line); only a done run is.
+//   The result and the run summary show the constraints as the rulings left them.
+// - Proportion. Every implementor handoff asks for code and tests sized like the
+//   sibling's (`wc -l` it first; past about twice its size, cut what nothing asks
+//   for), one test per criterion and hostile input, and no stress loops, huge inputs
+//   or thousand-case generated tests unless asked; the simplifier merges duplicate
+//   tests and shrinks oversized ones. Judges marked test bloat and over-scoped code
+//   in every 0.7.x chi-etag build.
+// - An existing FEATURE_FLOW.md is the user's: neither the criteria step nor the
+//   final read writes it; the lines they would add come back under
+//   project_file_suggested and in the run summary. Only a project file the run
+//   created gets lines written. (Judges flagged project-file edits as out of scope
+//   in 7 of 9 comp0 builds.)
+// - Final read alongside the second review. When the review loop reaches its
+//   second review, the final read runs at the same time on the same tree, read by
+//   its hash (git diff, git show) so the reviewer taking the change out can't
+//   disturb it, and it skips what fix round 1 was sent. The final read writes no
+//   file; when the run created FEATURE_FLOW.md, a runner adds its lines afterwards.
+//   It takes the final read (1.5 to 2.3 min on comp0) off the critical path.
+// - The dry run (evals/harness/wf_dryrun.js) checks each scenario's outcome and the
+//   steps it must and must not reach, so a path that stops being reached fails
+//   flowcheck; 0.7.7's check-run cut had moved four scenarios off their paths unseen.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
@@ -137,8 +200,12 @@ const SETUP = {
     project_file: {
       type: 'object',
       properties: {
-        written: { type: 'boolean', description: 'True if you wrote FEATURE_FLOW.md in this run.' },
-        lines_added: { type: 'array', items: { type: 'string' } },
+        written: { type: 'boolean', description: 'True only if FEATURE_FLOW.md did not exist and you created it in this run.' },
+        lines_added: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Lines you wrote into a file you created, or, when it already existed, the lines you suggest adding.',
+        },
       },
       required: ['written', 'lines_added'],
     },
@@ -146,7 +213,10 @@ const SETUP = {
     base_tree: { type: 'string', description: 'The output of the snapshot command.' },
     goal: { type: 'string' },
     files: { type: 'string', description: 'Paths to read or change and what you know about them, the sibling path included.' },
-    constraints: { type: 'string' },
+    constraints: {
+      type: 'string',
+      description: 'Scope and rules for the build, one per line; each approach ruled out with its source and the route that meets every criterion.',
+    },
     acceptance_criteria: {
       type: 'string',
       description: 'The full list, one "- " line per criterion with its hostile inputs indented beneath it.',
@@ -223,21 +293,28 @@ const CHECK_RUN = {
 const RULING = {
   type: 'object',
   properties: {
-    decided: { type: 'boolean', description: 'False only when the request leaves a choice users would see, which only they can make.' },
+    decided: { type: 'boolean', description: 'False only when every route left changes something users would see that the request does not settle.' },
     ruling: {
       type: 'string',
-      description: 'What the implementor does now, in a few sentences: which criterion wins and why, and each test to change because it encodes the one that lost.',
+      description:
+        'What the implementor does now, in a few sentences: the route to take (concrete enough to follow: which mechanism, in which files), ' +
+        'which criterion or constraint gave way and why, each test to change because it encodes the one that lost, and any earlier attempt in the tree to remove.',
     },
-    acceptance_criteria: { type: 'string', description: 'The full list again, the losing line rewritten; every other line unchanged.' },
+    acceptance_criteria: { type: 'string', description: 'The full list again, any losing line rewritten; every other line unchanged.' },
+    constraints: { type: 'string', description: 'The full constraints again, any line this ruling lifts or narrows rewritten or removed; every other line unchanged.' },
     question: { type: 'string', description: 'When not decided: the one question for the user. Empty otherwise.' },
   },
-  required: ['decided', 'ruling', 'acceptance_criteria', 'question'],
+  required: ['decided', 'ruling', 'acceptance_criteria', 'constraints', 'question'],
 }
 const FINAL_READ = {
   type: 'object',
   properties: {
     send_back: { type: 'array', items: { type: 'string' }, description: 'What a maintainer would send back, one item each, with the file and line.' },
-    project_file_lines_added: { type: 'array', items: { type: 'string' } },
+    project_file_lines_added: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'The lines for FEATURE_FLOW.md, each with its section: the ones you added, or, where you were told not to edit it, the ones you suggest.',
+    },
   },
   required: ['send_back', 'project_file_lines_added'],
 }
@@ -301,16 +378,31 @@ if (opts.setup !== undefined) {
         (pluginRootHint ? ` It is ${pluginRootHint}.` : '') +
         ' Otherwise find references/checks.md: first ' +
         "`find ~/.claude \"$PWD\" -path '*feature-flow-lite*/references/checks.md' -not -path '*/evals/*' 2>/dev/null`, " +
-        "and if that finds nothing (a plugin loaded with --plugin-dir), `find / -xdev -path '*feature-flow-lite*/references/checks.md' " +
-        "-not -path '*/evals/*' -not -path '/proc/*' 2>/dev/null`. Prefer a folder that also has workflows/workflow.js, and the " +
+        "and if that finds nothing (a plugin loaded with --plugin-dir), `find / -xdev \\( -name node_modules -o -name .git -o -path /proc \\) " +
+        "-prune -o -path '*feature-flow-lite*/references/checks.md' -not -path '*/evals/*' -print -quit 2>/dev/null`. Prefer a folder that also has workflows/workflow.js, and the " +
         'highest version among several.',
       '2. Read its SKILL.md: the "Project file" section, and step 1 of "Flow" (acceptance criteria, the sibling, hostile inputs). ' +
-        'Do what they say, here, yourself: read or write FEATURE_FLOW.md at the repo root (from templates/project-criteria.md if it is missing), ' +
-        'then write the acceptance criteria with the sibling and hostile inputs. Name the sibling first under files. Spawn no agents. ' +
+        'Do what they say, here, yourself: read FEATURE_FLOW.md at the repo root, or write it from templates/project-criteria.md if it is missing. ' +
+        "If it already exists, leave it as it is (it is the user's file, and any edit lands in the change): list the lines it should gain " +
+        'under project_file.lines_added, for the user to add, and set written to false. ' +
+        'Then write the acceptance criteria with the sibling and hostile inputs. Name the sibling first under files. Spawn no agents. ' +
+        'A hostile input is one case a careless build gets wrong, at the smallest size that shows it: no stress sizes or repetition ' +
+        'counts unless the request is about scale or limits. ' +
         'Where the change makes a platform feature work (an HTML attribute, an ARIA role, a standard header or status code, a CLI or ' +
         "file-format convention), that platform's rules for it are criteria too: which elements, values or forms it applies to, and what " +
         'happens where it cannot apply. Write them from the specification, not from helpers the repo already has (a helper written for ' +
-        'another purpose often covers only the common case), and give each a hostile input. A build that narrows a rule to the common case is wrong.',
+        'another purpose often covers only the common case), and give each a hostile input. A build that narrows a rule to the common case is wrong. ' +
+        'Where the specification text itself is wider than the usual case (a rule that covers every element, value or form of a kind, ' +
+        'including ones rarely written or not reachable by default), say so in the criterion, citing the section, and make a hostile input ' +
+        'of a case outside the usual set. Take each rule from what the specification says, no wider and no narrower; add no rule it does not state. ' +
+        'A library or framework in between that handles the feature more narrowly (on one platform, for a few element types, for the common ' +
+        "form) is a fact about that library for files, not the rule: the criterion is the specification's rule unless the request asks for the library's.",
+      "2a. Routes. Rule out a way of building it (an API, a dependency, reading a library's private state, patching shared or global code, " +
+        "a new public option) only where the request, the project file or the repo's own docs rule it out, or where a criterion's hostile " +
+        'input shows it fails, and give that source; that it seems fragile or unusual is not a source. For every approach you rule out, name under constraints a route that meets every criterion, ' +
+        'checked against the code: the functions and data it relies on exist, are reachable from where the change runs, and hold what ' +
+        'it needs at the moment it needs it. If you cannot name such a route, do not rule the approach out: leave it open, and write ' +
+        'what it must not break as criteria a test can check. Never leave the build with no allowed route.',
       '3. If the current folder is not inside a git repository, run `git init` and say so in constraints.',
       `4. After FEATURE_FLOW.md is final, run this and return its output as base_tree:\n${SNAPSHOT}`,
       '5. Read references/checks.md and return every "## " section in checks_catalog, copied exactly: same words, same line breaks. ' +
@@ -318,7 +410,7 @@ if (opts.setup !== undefined) {
       '6. full_checks are every command under Checks: Full in the project file, even ones the request did not name. ' +
         'quick_checks are those of them that do not run the whole test suite (lint, format, type check).',
       '7. Under unchanged_behaviors, list what must behave exactly as on the base commit, each as something a probe can observe ' +
-        "(\"without autoFocus, opening a Popover focuses its first focusable control\"). Under brief, write the short brief the final read " +
+        "(\"run without the new option, the command prints exactly what it printed before\"). Under brief, write the short brief the final read " +
         'will work from instead of the repo.',
     ]
       .filter(Boolean)
@@ -349,6 +441,9 @@ const dropped = setup.triggered.filter(t => !catalog.has(t.trim()))
 if (dropped.length) log(`Not in references/checks.md, dropped: ${dropped.join(', ')}`)
 
 const base = setup.base_tree.trim()
+// FEATURE_FLOW.md is the user's once it exists: a run that didn't create it suggests
+// lines instead of writing them, so the change holds only what the request asked for.
+const runWroteProjectFile = Boolean(setup.project_file && setup.project_file.written)
 const steerFile = `${setup.git_dir.trim().replace(/\/+$/, '')}/ff-steer.md`
 log(`To steer this run, write a note to ${steerFile}. It is read at the next checks step; a note that says to stop ends the run there.`)
 
@@ -399,7 +494,27 @@ const workIn = dir =>
       'relative to it. Never read from or edit any other checkout of the repo.'
     : ''
 
-function handoff(role, extra, dir) {
+// Builds ran past their repo's norms (tests four times the sibling's, stress and
+// thousand-case random tests, machinery no criterion named), which judges marked
+// down and which made the implementor and every check run slower.
+const proportion = () =>
+  'PROPORTION: size the change like ' +
+  (setup.existing_codebase ? 'the sibling (named first under FILES): `wc -l` its code and test files before you write, and ' : '') +
+  'keep code and tests in the repo\'s style and of about the size its neighbours have; where yours grows past about twice that, ' +
+  'cut what no criterion, hostile input, triggered check or finding asks for. One test per criterion and hostile input, unless one test ' +
+  'covers several. A triggered check gets one test of the kind it names, kept small: dozens of generated cases or iterations, not ' +
+  'thousands, and no multi-megabyte inputs or stress loops unless a criterion asks for them.'
+
+// The first build's implementor, finding no allowed route, stops for a ruling instead of
+// building a route the criteria or constraints rule out (0.7.7: one did, and the run paid
+// for a review of it before the conflict reached the ruling). Fix rounds and resumes after
+// a ruling don't get it: a blocked fix round can end the run on an earlier tree.
+const NO_ROUTE =
+  'Look for a route that meets every acceptance criterion and constraint first; hard or long work on one is still yours to do. Only if ' +
+  'you have looked and every route you found breaks one of them, build none: stop with status blocked, name each route and the line it ' +
+  'breaks, and the orchestrator rules on them.'
+
+function handoff(role, extra, dir, firstBuild = false) {
   const checks =
     role === 'reviewer'
       ? `CHECKS: run it with: ${setup.run_it}. The orchestrator has run the full checks; don't re-run them.`
@@ -416,6 +531,8 @@ function handoff(role, extra, dir) {
     checks,
     role === 'reviewer' ? `PROJECT CHECKLIST: ${setup.project_checklist}` : '',
     triggeredBlock(),
+    role === 'reviewer' ? '' : proportion(),
+    firstBuild ? NO_ROUTE : '',
     ...extra,
   ]
     .filter(Boolean)
@@ -465,21 +582,36 @@ const rulings = []
 
 // The orchestrator's ruling on what stopped the implementor. Returns the ruling
 // text, or undefined when only the user can decide (question is then set).
-async function rule(phaseName, stopped) {
+// The criteria step writes constraints of its own (a route it rules out, say) next
+// to what the request and the repo require; when those leave no route, the ruling
+// may lift or narrow the criteria step's own lines, and returns the constraints too.
+async function rule(phaseName, stopped, sent) {
   const ruling = await agent(
     [
-      'You are the orchestrator of a feature-flow-lite run. The implementor stopped: it found the acceptance criteria, ' +
-        'or a criterion and a test, contradicting each other, and deciding which wins is your job, not its. Edit no code or test.',
+      'You are the orchestrator of a feature-flow-lite run. The implementor stopped: it found the acceptance criteria and constraints ' +
+        'contradicting each other or a test, or leaving no route that meets them all. Deciding what gives way is your job, not its. Edit no code or test.',
       `REQUEST:\n${request.trim()}`,
       `BRIEF: (what the criteria step learned about this repo; read code only where it leaves the question open)\n${setup.brief}`,
+      `CONSTRAINTS:\n${constraints}`,
       `ACCEPTANCE CRITERIA:\n${criteria}`,
       notesBlock(),
       setup.approved_differences.trim() ? `APPROVED DIFFERENCES: ${setup.approved_differences.trim()}` : '',
+      sent.filter(Boolean).length ? `WHAT THE IMPLEMENTOR WAS SENT THIS ROUND:\n${sent.filter(Boolean).join('\n')}` : '',
       `WHAT STOPPED IT:\n${stopped.summary}\n${stopped.findings.map(f => `- [${f.tag}] ${f.text}`).join('\n')}\n${stopped.open_questions}`,
       '',
-      'Decide from the request first, then the standard or the existing code it points to. ' +
-        'Pick the reading a maintainer of this repo would merge. Set decided to false only if the request leaves a choice ' +
-        'users would see and gives nothing to decide it by.',
+      'The lines above do not weigh the same. Rank each by where it comes from: (1) the request and notes from the user; (2) rules the repo ' +
+        'writes down (its contributor docs, agent instructions, project file, CI config), which you check before counting a line as one; ' +
+        '(3) everything else the criteria step added on its own judgment, such as a route or technique it ruled out, a stricter reading of a ' +
+        'rule, or an extra case. When the lines leave no route, the lowest-ranked line that unblocks a route gives way: lift or narrow it, and say ' +
+        'so. Never rewrite behavior the request asks for, or behavior it says stays the same, while a lower-ranked line could give instead.',
+      'Then pick the route a maintainer of this repo would merge, and name it concretely enough for the implementor to follow. Prefer a route ' +
+        'whose cost stays in the code (an unofficial or undocumented API used in one place, pinned by a test that fails if it changes; more ' +
+        'code) over one whose cost users would see (behavior that differs from today where the request did not ask for it, lost state). A ' +
+        'route whose behavior a reviewer reproduced going wrong (a [blocking] finding with a probe, not only a cited constraint) does not meet ' +
+        'the criteria, and neither does a heuristic that guesses what the request asks the code to know. ' +
+        'If the tree holds an attempt along a route you reject, say to remove it.',
+      'Set decided to false only if every route left changes something users would see that the request does not settle, and nothing in ' +
+        'the request, the repo or the platform decides between them. A route that exists but costs code you would rather not write is not that.',
     ]
       .filter(Boolean)
       .join('\n'),
@@ -494,12 +626,17 @@ async function rule(phaseName, stopped) {
   }
   rulings.push(ruling.ruling)
   if (ruling.acceptance_criteria.trim()) criteria = ruling.acceptance_criteria.trim()
+  const newConstraints = typeof ruling.constraints === 'string' ? ruling.constraints.trim() : ''
+  if (newConstraints && newConstraints !== constraints) {
+    constraints = newConstraints
+    note(`Ruling ${rulings.length} changed the constraints; every later handoff carries the new ones.`)
+  }
   note(`Ruling ${rulings.length}: ${ruling.ruling}`)
   return ruling.ruling
 }
 
-async function implementorCall(label, phaseName, extra, dir) {
-  const result = await agent(handoff('implementor', extra, dir), { ...ROLES.implementor, label, phase: phaseName, schema: RESULT })
+async function implementorCall(label, phaseName, extra, dir, firstBuild = false) {
+  const result = await agent(handoff('implementor', extra, dir, firstBuild), { ...ROLES.implementor, label, phase: phaseName, schema: RESULT })
   ran.push(label)
   if (!result) note(`${label} returned nothing.`)
   else {
@@ -511,14 +648,14 @@ async function implementorCall(label, phaseName, extra, dir) {
 
 // One implementor call and the rulings it needs. A ruling resumes the same call:
 // it was cut short by the criteria, not by the implementor.
-async function implementOnce(label, phaseName, extra, dir) {
-  let result = await implementorCall(label, phaseName, extra, dir)
+async function implementOnce(label, phaseName, extra, dir, firstBuild = false) {
+  let result = await implementorCall(label, phaseName, extra, dir, firstBuild)
   while (result && result.status === 'blocked' && rulings.length < MAX_RULINGS) {
-    const ruling = await rule(phaseName, result)
+    const ruling = await rule(phaseName, result, extra)
     if (ruling === undefined) break
     result = await implementorCall(`${label} after ruling`, phaseName, [
       ...extra,
-      `ORCHESTRATOR'S RULING: (this settles what stopped you; the criteria above already say so, and it overrides "don't edit" for the tests it names)\n${ruling}`,
+      `ORCHESTRATOR'S RULING: (this settles what stopped you; the criteria and constraints above already say so, and it overrides "don't edit" for the tests it names)\n${ruling}`,
     ], dir)
   }
   return result
@@ -532,8 +669,9 @@ async function implement(label, phaseName, extra) {
     fixRounds += 1
     if (fixRounds === MAX_FIX_ROUNDS) log('This is the second fix round, the last one.')
   }
+  const firstBuild = implementorCalls === 0
   implementorCalls += 1
-  const result = await implementOnce(label, phaseName, extra)
+  const result = await implementOnce(label, phaseName, extra, undefined, firstBuild)
   if (!result) return null
   if (result.status === 'blocked') {
     blocked = `${label}: ${result.summary} ${result.open_questions}`
@@ -544,7 +682,9 @@ async function implement(label, phaseName, extra) {
 }
 
 let checkRuns = 0
-let green // the last tree of the main checkout that passed the checks
+// The last tree of the main checkout that passed the checks and whose review left no
+// blocking finding: the only tree besides the base a blocked run may hand over.
+let clean
 async function runChecks(phaseName, dir) {
   checkRuns += 1
   const result = await agent(
@@ -586,7 +726,6 @@ async function runChecks(phaseName, dir) {
     .map(r => `${r.command}\n${r.failing_lines}`)
     .join('\n\n')
   history.push(`checks ${checkRuns}${dir ? ` in ${dir}` : ''}: ${failing === '' ? 'pass' : `fail: ${failing.slice(0, 300)}`}`)
-  if (failing === '' && !dir) green = result.tree.trim()
   return { passed: failing === '', failing, tree: result.tree.trim(), changed: result.changed_lines }
 }
 
@@ -616,31 +755,96 @@ async function restoreTree(tree, label, phaseName) {
   if (!done || done.tree.trim() !== tree) note(`${label}: the tree did not come back to ${tree}; check \`${diffSince(tree)}\`.`)
 }
 
-// A blocked implementor can leave edits no check has seen. Check once, and if the
-// checks fail, go back to the last tree that passed, so the run never hands over a
-// failing tree without saying so.
+// A blocked end hands over only a tree the run can stand behind: the last one that
+// passed the checks with no blocking review finding left (clean), or else the base
+// tree. Edits the blocked implementor left, and code the reviewers marked blocking,
+// come out; the rejected tree stays in git's objects and the report says how to bring
+// it back. (0.7.7 handed over a tree whose review was still blocking because its checks
+// passed.) A rerun with the user's answer then starts from a tree with nothing rejected in it.
 async function finishBlocked(phaseName, extra) {
-  const after = await runChecks(phaseName)
-  let failing
-  if (!after.passed && green) {
-    note(`The blocked implementor left the checks failing, so its edits were undone; the tree is back to the last one that passed. What failed: ${after.failing.slice(0, 400)}`)
-    await restoreTree(green, 'back to last passing tree', phaseName)
-  } else if (!after.passed) failing = after.failing
-  return await finish('blocked', { blocked, ...extra, failing_checks: failing, checks_passed: after.passed || Boolean(green) })
+  const target = clean || base
+  const where = clean
+    ? 'the last tree that passed the checks with no blocking review finding'
+    : 'the base tree: no change from this run is kept'
+  const snap = await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, {
+    ...RUNNER,
+    label: 'snapshot after blocked',
+    phase: phaseName,
+    schema: TREE,
+  })
+  const now = snap ? snap.tree.trim() : ''
+  if (now === target) {
+    return await finish('blocked', {
+      blocked,
+      ...extra,
+      checks_passed: clean ? true : undefined,
+      tree_state: `the run ended blocked on ${where}; nothing a review rejected or no review saw is in it`,
+    })
+  }
+  if (!now) {
+    // Without the tree's hash the rejected edits couldn't be brought back, so they stay; the report says so.
+    note('The run ended blocked and the tree could not be snapshotted, so it was left as it is; it holds edits no review cleared.')
+    return await finish('blocked', {
+      blocked,
+      ...extra,
+      checks_passed: undefined,
+      tree_state: 'the run ended blocked and the tree still holds edits no review cleared (it could not be snapshotted to set them aside)',
+    })
+  }
+  const bringBack = `git diff --binary ${target} ${now} | git apply`
+  const rejected = [...(extra.open_blocking || [])]
+  note(`The run ended blocked with edits no review cleared${rejected.length ? ` (${rejected.length} blocking finding(s) open)` : ''}, so they were taken out: the tree is back to ${where}. The rejected tree is ${now}; to bring it back: \`${bringBack}\``)
+  await restoreTree(target, clean ? 'back to last clean tree' : 'back to base tree', phaseName)
+  return await finish('blocked', {
+    blocked,
+    ...extra,
+    open_blocking: [],
+    open_final_read: clean ? extra.open_final_read : [],
+    rejected_change: {
+      tree: now,
+      bring_back: bringBack,
+      diff_command: `git diff ${target} ${now}`,
+      blocking_findings: rejected,
+      final_read: clean ? [] : extra.open_final_read || [],
+    },
+    checks_passed: clean ? true : undefined,
+    tree_state: `the run ended blocked, so the edits no review cleared were taken out and the tree is back to ${where}; the rejected change is under rejected_change`,
+  })
+}
+
+// Whether the tree handed over is mergeable, said plainly: only a run that ends done is.
+function treeState(outcome, extra) {
+  if (outcome === 'done') return { mergeable: true, text: 'The tree passed the checks, and nothing the reviewers or the final read raised is left open; it is ready for the user to read and merge.' }
+  const why = [
+    extra.tree_state,
+    extra.failing_checks && extra.failing_checks.length ? 'its checks fail' : '',
+    extra.open_blocking && extra.open_blocking.length ? `${extra.open_blocking.length} blocking review finding(s) are still open in it` : '',
+    extra.open_final_read && extra.open_final_read.length ? `${extra.open_final_read.length} final-read finding(s) are still open in it` : '',
+    outcome.startsWith('stopped') ? 'the run was stopped before it finished' : '',
+  ].filter(Boolean)
+  return { mergeable: false, text: `The tree is NOT mergeable as it stands: ${why.length ? why.join('; ') : `the run ended ${outcome}`}.` }
 }
 
 async function finish(outcome, extra) {
+  const state = treeState(outcome, extra)
+  delete extra.tree_state
   const result = {
     for_the_main_conversation:
+      `Tell the user first: "${state.text}" ` +
+      (extra.rejected_change ? 'Say that the rejected change can be brought back with rejected_change.bring_back. ' : '') +
       'Relay this report to the user and stop. Edit no file and run no fix yourself, whatever the outcome and however small ' +
       'the fix looks: an edit here skips the tests-first build, the checks and the review. List what is open' +
       (question ? `, ask the user "${question}"` : '') +
       ', and offer another run of the workflow with the answer added to the request. For a question about why the run did ' +
-      'something, read run_summary in this result.',
+      'something, read run_summary in this result.' +
+      (runWroteProjectFile ? '' : ' Show the user project_file_suggested: lines for FEATURE_FLOW.md the run did not write, for them to add or drop.'),
     outcome,
+    mergeable: state.mergeable,
+    tree_state: state.text,
     fix_rounds: fixRounds,
     agents_ran: ran,
     project_file: setup.project_file,
+    constraints,
     acceptance_criteria: criteria,
     notes_from_the_user: steering,
     triggered_checks: triggered,
@@ -651,21 +855,35 @@ async function finish(outcome, extra) {
     notes,
     ...extra,
   }
+  if (!runWroteProjectFile) {
+    const lines = [...(setup.project_file ? setup.project_file.lines_added || [] : []), ...(result.project_file_lines_added || [])]
+    result.project_file_suggested = [...new Set(lines.map(l => String(l).trim()).filter(Boolean))]
+  }
   const open = ['failing_checks', 'open_blocking', 'open_final_read', 'minor']
     .filter(k => result[k] && result[k].length)
     .map(k => `## ${k.replace(/_/g, ' ')}\n\n${Array.isArray(result[k]) ? result[k].map(x => `- ${x}`).join('\n') : result[k]}`)
   const summary = [
     `# feature-flow-lite workflow run: ${outcome}`,
     '',
+    state.text,
+    '',
     `Request: ${request.trim()}`,
     '',
+    `## Constraints\n\n${constraints}`,
     `## Acceptance criteria\n\n${criteria}`,
     unchanged.length ? `## Unchanged behavior\n\n${unchanged.map(u => `- ${u}`).join('\n')}` : '',
     steering.length ? `## Notes from the user\n\n${steering.map(s => `- ${s}`).join('\n')}` : '',
     rulings.length ? `## Rulings\n\n${rulings.map(r => `- ${r}`).join('\n')}` : '',
     `## What ran\n\n${history.map(h => `- ${h}`).join('\n')}`,
     ...open,
+    result.rejected_change
+      ? `## Rejected change (taken out of the tree)\n\nTree ${result.rejected_change.tree}; see it with \`${result.rejected_change.diff_command}\`, bring it back with \`${result.rejected_change.bring_back}\`.` +
+        [...result.rejected_change.blocking_findings, ...result.rejected_change.final_read].map(x => `\n- ${x}`).join('')
+      : '',
     notes.length ? `## Notes\n\n${notes.map(n => `- ${n}`).join('\n')}` : '',
+    result.project_file_suggested && result.project_file_suggested.length
+      ? `## Suggested lines for FEATURE_FLOW.md (not written)\n\n${result.project_file_suggested.map(l => `- ${l}`).join('\n')}`
+      : '',
     `## The change\n\n\`${diffSince(base)}\``,
   ]
     .filter(Boolean)
@@ -711,7 +929,7 @@ async function buildInParallel(n) {
   }
 
   implementorCalls = 1
-  const results = await parallel(dirs.map((d, i) => () => implementOnce(`implementor ${i + 1} of ${dirs.length}`, 'Build', [], d)))
+  const results = await parallel(dirs.map((d, i) => () => implementOnce(`implementor ${i + 1} of ${dirs.length}`, 'Build', [], d, true)))
   const builds = []
   for (const [i, d] of dirs.entries()) {
     const r = results[i]
@@ -820,6 +1038,8 @@ const simplified = await agent(
     notesBlock(),
     `The change is: ${diffSince(base)}`,
     `Targeted tests: ${setup.targeted_check}`,
+    'Tests count too: merge new tests that check the same thing, and cut stress loops, multi-megabyte inputs and thousands of ' +
+      'generated cases down to what still fails on a regression. Every criterion and hostile input keeps a test that fails if it breaks.',
   ]
     .filter(Boolean)
     .join('\n'),
@@ -927,10 +1147,44 @@ if (compared) {
   history.push(`base comparison: ${moved.length} blocking${moved.length ? `: ${moved.join(' | ').slice(0, 600)}` : ''}`)
   blocking = [...blocking, ...moved]
 }
+if (review && (compared || !setup.existing_codebase) && blocking.length === 0) clean = checks.tree
 const minor = () => [
   ...(review ? review.findings.filter(f => f.tag === 'minor').map(f => f.text) : []),
   ...(compared ? compared.findings.filter(f => f.tag === 'minor').map(f => `(base comparison) ${f.text}`) : []),
 ]
+
+// The final read of one tree. It reads the tree by its hash, never the working tree,
+// so it can run while a reviewer takes the change out and puts it back, and it writes
+// no file: lines for FEATURE_FLOW.md come back and are written after it (if at all).
+function finalRead(tree, open) {
+  ran.push('final read')
+  return agent(
+    [
+      'You are the orchestrator of a feature-flow-lite run, doing its final read. Edit no file.',
+      `BRIEF: (what the criteria step learned about this repo; read code beyond the diff only where the diff needs it)\n${setup.brief}`,
+      `Read the whole change as a maintainer reviewing it would: \`git diff ${base} ${tree}\`. Read any file as it is in the change with ` +
+        `\`git show ${tree}:<path>\`, not from the working tree: another agent may be using it.`,
+      `FILES (the sibling is named here): ${files}`,
+      `ACCEPTANCE CRITERIA:\n${criteria}`,
+      notesBlock(),
+      open,
+      'Read it against the sibling and the hostile inputs. Under send_back, list what that maintainer would send back: a capability the sibling ' +
+        "has that this lacks, a wrong edge case, a docs sentence the code doesn't back, an edit to an unrelated line. Leave out style nits. " +
+        'Each item names the code change that fixes it; where the code falls short of the criteria or the sibling, ask for the code to do it, ' +
+        'not for the docs or a docstring to stop claiming it.',
+      'Then work out one line for FEATURE_FLOW.md at the repo root per thing this run taught it (a check CI runs that it didn\'t list, a convention ' +
+        'you caught here, a finding that will recur; a miss a diff can show and a probe can reproduce goes in the Reviewer checklist with its ' +
+        'trigger). Do not edit it: list each line under project_file_lines_added as "<section heading>: <line>". ' +
+        (runWroteProjectFile
+          ? 'This run wrote the file, so the lines are added to it after you.'
+          : 'The file was there before this run, so it is the user\'s and an edit would land in the change; the lines go to the user to add.'),
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    { label: 'final read', phase: 'Final read', schema: FINAL_READ },
+  )
+}
+let early // the final read, when it ran alongside the second review
 
 // The last fix round is kept for the final read: what the review loop leaves
 // open goes to it together with the final read's findings.
@@ -951,7 +1205,11 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
     break
   }
   if (stopRequested) break
-  review = await agent(
+  // The loop ends after this review, and the final read comes next whatever it finds, so the
+  // final read reads the same tree at the same time. It skips what fix round 1 was sent, which
+  // this review re-checks.
+  const sent = blocking
+  const reviewRound = () => agent(
     handoff('reviewer', [
       `ROUND 2: review only the hunks that changed: \`${diffSince(before)}\`. The whole change: \`${diffSince(base)}\`.`,
       `YOUR EARLIER BLOCKING FINDINGS: (re-run the probe behind each, on the base tree too for a base comparison one; say which now pass)\n${blocking.map(b => `- ${b}`).join('\n')}`,
@@ -960,8 +1218,17 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
     ]),
     { ...ROLES.reviewer, label: `reviewer round ${fixRounds + 1}`, phase: 'Review', schema: RESULT },
   )
+  if (fixRounds >= MAX_FIX_ROUNDS - 1) {
+    const both = await parallel([
+      reviewRound,
+      () => finalRead(checks.tree, `SENT TO FIX ROUND 1, being re-checked by a reviewer now: (don't repeat these)\n${sent.map(b => `- ${b}`).join('\n')}`),
+    ])
+    review = both[0]
+    early = { result: both[1] }
+  } else review = await reviewRound()
   ran.push('reviewer')
   blocking = blockingOf(review)
+  if (review && blocking.length === 0) clean = checks.tree
   if (review) history.push(`review round ${fixRounds + 1}: ${blocking.length} blocking: ${blocking.join(' | ').slice(0, 600)}`)
 }
 if (blocked) return await finishBlocked('Review', { open_blocking: blocking, minor: minor() })
@@ -970,28 +1237,23 @@ if (stopRequested) return await finish('stopped by the user', { open_blocking: b
 // ---- Final read ----------------------------------------------------------
 
 phase('Final read')
-const final = await agent(
-  [
-    'You are the orchestrator of a feature-flow-lite run, doing its final read. Edit no code or test.',
-    `BRIEF: (what the criteria step learned about this repo; read code beyond the diff only where the diff needs it)\n${setup.brief}`,
-    `Read the whole change as a maintainer reviewing it would: \`${diffSince(base)}\`.`,
-    `FILES (the sibling is named here): ${files}`,
-    `ACCEPTANCE CRITERIA:\n${criteria}`,
-    notesBlock(),
-    blocking.length ? `OPEN BLOCKING FINDINGS: (they go to the last fix round with yours; don't repeat them)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
-    'Read it against the sibling and the hostile inputs. Under send_back, list what that maintainer would send back: a capability the sibling ' +
-      "has that this lacks, a wrong edge case, a docs sentence the code doesn't back, an edit to an unrelated line. Leave out style nits. " +
-      'Each item names the code change that fixes it; where the code falls short of the criteria or the sibling, ask for the code to do it, ' +
-      'not for the docs or a docstring to stop claiming it.',
-    'Then add to FEATURE_FLOW.md at the repo root one line per thing this run taught it (a check CI runs that it didn\'t list, a convention ' +
-      'you caught here, a finding that will recur; a miss a diff can show and a probe can reproduce goes in the Reviewer checklist with its ' +
-      'trigger), never removing a line the user wrote, and list the lines you added.',
-  ]
-    .filter(Boolean)
-    .join('\n'),
-  { label: 'final read', phase: 'Final read', schema: FINAL_READ },
-)
-ran.push('final read')
+const final = early
+  ? early.result
+  : await finalRead(
+      checks.tree,
+      blocking.length ? `OPEN BLOCKING FINDINGS: (they go to the last fix round with yours; don't repeat them)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
+    )
+if (final && runWroteProjectFile && final.project_file_lines_added.length) {
+  await agent(
+    [
+      'Add each line below to FEATURE_FLOW.md at the repo root, under the section it starts with (the text before the first colon); ' +
+        'drop that section prefix from the line, and add the section at the end if the file has none by that name. Never remove or reword ' +
+        'a line already there. Edit no other file. Reply "done".',
+      ...final.project_file_lines_added.map(l => `- ${l}`),
+    ].join('\n'),
+    { ...RUNNER, label: 'project file lines', phase: 'Final read' },
+  )
+}
 let sendBack = final ? final.send_back : []
 if (final) history.push(`final read: ${sendBack.length} to send back${sendBack.length ? `: ${sendBack.join(' | ').slice(0, 600)}` : ''}`)
 if ((sendBack.length > 0 || blocking.length > 0) && !stopRequested) {
