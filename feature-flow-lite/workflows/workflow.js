@@ -128,12 +128,18 @@ export const meta = {
 // floors held. Each change below is general, not tied to a task:
 // - Criteria check themselves before they reach the build. Every line that says
 //   what the code does today (a criterion, hostile input or unchanged behavior) is
-//   checked against the code before it is written, or left out. Before returning,
-//   the step checks its own lines hold together (each criterion and hostile input
-//   along a route that keeps every constraint and unchanged behavior; where two of
-//   its own lines conflict it narrows its own, never the request's), and for each
-//   shared part the change will edit it searches for the other users and keeps a
-//   route that leaves them as they are, listed under unchanged behavior. Evidence:
+//   checked by reading the code before it is written, or left out; no probe runs
+//   (with probes the comp0 criteria step took 5.1 to 5.5 min). Where the platform or
+//   a library acts on the feature by itself at some moment (at mount, on load), the
+//   criteria say per path whether that comes before or after the new code, with a
+//   hostile input for the path where it comes first. Before returning, the step
+//   checks its own lines hold together (each criterion and hostile input along a
+//   route that keeps every constraint and unchanged behavior, each unchanged
+//   behavior against every criterion on the same inputs; where two of its own lines
+//   conflict it narrows its own, never the request's), and for each shared part the
+//   change will edit it searches once for the other users one level up (callers,
+//   and users of the parts that call it), lists them under unchanged behavior and
+//   keeps a route that leaves them as they are. Evidence:
 //   three of 0.7.8's five rulings came from the criteria step's own lines (a wrong
 //   "as today" claim whose resume changed no file; a constraint against its own
 //   hostile input; a scope line against another user of a shared part).
@@ -198,8 +204,11 @@ export const meta = {
 //   side probed in the base checkout), and the final read. They count only if those
 //   checks pass; otherwise they are set aside and 0.7.8's order runs. Review round 2
 //   runs its checks and reviewer at once on the fixed tree. Reviewers name in-repo
-//   probe files zz_*; snapshots leave them out and the checks runner doesn't count
-//   their failures. Without a base checkout (it fails, parallel builds, a new
+//   probe files zz_*; snapshots leave them out (files and folders), the checks
+//   runner doesn't count failures that name only them, and when a probe kept a
+//   whole package or suite from building or running (probes_in_the_way) the checks
+//   run again once the reviewers are done. Reviewers put back what they overwrote in
+//   the base checkout, and the round-2 snapshot resets it. Without a base checkout (it fails, parallel builds, a new
 //   project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1 min on comp0),
 //   the first and second check runs (2.4 to 3.0 min each) and the triggered-check
 //   pick all sat on the critical path; every full check run in the 11 builds of
