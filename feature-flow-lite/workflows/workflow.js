@@ -301,6 +301,11 @@ export const meta = {
 //   $0.05 to $0.1 and 0.5 to 1 min of round 1 per comp0 build. Risk: in 0.7.8 its
 //   findings were real and probe-relevant; whether it found them by reading or by
 //   running is not in the traces, so this needs a real build before it ships.
+// - The result tells the main conversation that everything to relay is in it: run
+//   no command and read no file to check it. The main conversation cost $0.24 to
+//   $0.34 a build in 4 to 5 Opus turns, and in 2 of 3 0.7.9 builds one turn
+//   re-checked the work itself (a git diff, a grep of the test file). Expected:
+//   about $0.03 and 5 to 10 s where it fires.
 // - (to be filled in as changes are taken)
 //
 // Open from 0.7.9's builds: the Workflow tool runs at most two agent() calls per
