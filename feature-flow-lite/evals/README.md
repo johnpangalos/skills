@@ -61,6 +61,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Workflow 0.7.7, full comparison | Does 0.7.7 match the skill on both tasks, blind-judged? | chi-etag: 7.67 against the skill's 7.75 and 0.7.4's 7.83, the cheapest arm ($1.64). comp0: 6.67 against the skill's 7.00 and 0.7.4's 5.92. Two 0.7.7 builds scored 8, the best on the panel; one scored 4 after its criteria ruled out the working route and the run ended blocked. comp0 still costs $3.41 against $2.04, and takes 44 against 35 min | Skill stays the default. 0.7.8 could question the criteria step's ruled-out routes and not hand over a blocked tree the reviewers rejected |
 | Opus team on comp0 | Does a lead plus eight helpers, coordinating through a Cloudflare D1 database and a gated merge job, do better? | One build: 29 min, 6/7 outcome (7/7 against the base commit), 17 of 20 probes, 16 gated merges, clean safety audit. About $26–30, 9 to 15 times either arm | No. A fast check loop and CPU slots are worth keeping. Blind judging is still to do |
 | Opus team develops 0.7.8 | Can a lead plus eight helpers improve the workflow itself, with fast loops (dry run in seconds, criteria-only runs in minutes) and a capped budget? | In 2.5 hours: 14 gated merges. Every criteria set graded good (0.7.4–0.7.7: 6 of 12 bad on comp0). comp0 probes 20, 20, 20 with every build done and mergeable. chi-etag probes 6 and 5 of 7. Cost $3.59 on comp0 and $2.01 on chi-etag, not lower. About $90–105 in all | 0.7.8 kept (`lite-workflow-0.7.8`). Next: blind-judge it, then cut avoidable rulings |
+| Opus team develops 0.7.9 | Can the team make the workflow faster and cheaper without losing quality? | 25 gated merges in 3.3 hours. comp0 $3.15 and 41.5 min (0.7.8: $3.59, 48), probes 20, 20, 20. chi-etag $1.78 and 24.4 min (0.7.8: $2.01, 29), probes 7, 7, 7. All 6 builds done and mergeable, 1 ruling (0.7.8: 5 in 5). About $180–195 in all | 0.7.9 kept (`lite-workflow-0.7.9`). Next: blind-judge 0.7.8 and 0.7.9, build the 0.7.10 candidate |
 
 ### Earlier rounds (1–5)
 
@@ -859,7 +860,122 @@ What 0.7.8 changes (`67fa142`; each point is in its header):
 
 h3 estimates the first three changes would bring comp0 to about 44 minutes and $3.25.
 
-Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`, the 0.7.7 chi-etag and comp0 builds (with probes, blind mapping and judging) in `bench-0.7.7/`, and the Opus team's run (prompts, scripts, D1 dump, merge, slot and resource logs, transcript audit, diff, grading and probes) in `team-opus-1/`, and the 0.7.8 team's run (prompts, scripts, D1 dump, logs, transcript audit, and every criteria-only run and build with traces, journals, diffs, gradings and probes) in `team-flow-1/`.
+**An Opus team develops 0.7.9.** The same team again, with a new brief: make the workflow (not the skill) as fast and cheap as possible without losing quality. 0.7.8 was the baseline: comp0 $3.59 and 48 min, chi-etag $2.01 and 29 min. The stretch goal was the skill on comp0 ($2.04, 35 min). The quality floors, set by the lead:
+- every build 7/7 or 5/5, done and mergeable;
+- comp0 probes at least 19 on average and none under 18;
+- chi-etag probes at least 6 of 7 on average;
+- rubric items R1 and R2 on every criteria set;
+- tests sized like the sibling's.
+
+The team coordinated through a fresh D1 database (`ff-flow-2`) and ran from 17:45 to 21:06 UTC.
+
+- **Setup changes from 0.7.8.**
+  - `crit` and `bench` detach from the agent's shell, and `run-wait` follows them, so no agent needs the Bash tool's background mode.
+  - A new `steps` tool reads a run's trace and prints each agent's start, minutes, model, tokens and tool calls, plus the workflow's wall time. Every build got a per-step breakdown against 0.7.8.
+  - Scratch files go in each worktree's `.scratch/`.
+- **Roles.**
+  - h1: timing and cost per step.
+  - h2: the build loop and rulings.
+  - h3: the criteria step.
+  - h4: the review loop's critical path.
+  - h5: Opus volume and the check runs.
+  - h6: integration, the header and generality.
+  - h7: every real build.
+  - h8: quality guard (rubric, probes, sizes).
+- **Release candidates.**
+  - RC0 (`5b15330`, a smoke build without the new criteria) came 12 minutes in.
+  - RC1 (`5a67a6c`) came at 18:26.
+  - RC2 (`1403688`) froze at 18:50.
+  - The final evaluation was 3 comp0 and 3 chi-etag builds of RC2. Every build shared the machine with one other build.
+
+What 0.7.9 changes (`1403688`; each point is in its header):
+- **Criteria step.**
+  - "As today" claims are checked by reading the code.
+  - The set checks its own consistency, including other users of a shared part one level up. An unchanged behaviour never forbids what a criterion needs.
+  - Where the platform acts first, each path gets a hostile input.
+  - Compound inputs get hostile cases: an invalid part before a valid one, a special value as the start of a longer invalid value, and a value written in a spelling the usual accessor would not produce.
+  - Output is terser, and a Haiku runner copies `references/checks.md` alongside the criteria step instead of Opus.
+- **Build loop.**
+  - The implementor gets the request and the ruling ranking. It sets aside a criteria-step line that conflicts with something ranked higher, reports it, and goes on without a ruling. Only criteria and constraint lines can be set aside; declined findings are reported.
+  - A fix round may edit a test a reviewer named, without weakening it.
+  - A ruling says whether edits are needed. A resume runs only targeted tests and quick checks, and returns at once when nothing needs changing.
+  - A last-round ruling takes the smallest route.
+  - Every fix round starts with a FIX ROUND line: change only what the findings and failing checks name.
+  - A ruling that changes no criteria returns empty lists.
+- **Review loop.**
+  - A base checkout is made offline alongside the first implementor, so the base comparison runs alongside the first reviewer.
+  - The first review starts alongside checks 1. The final read moves into round 1, alongside the first review.
+  - Round 2 runs checks 2, the second reviewer and the final read at once.
+  - The triggered-check pick runs alongside the simplifier.
+  - Reviewers' probe files are named `zz_*`, and the checks ignore them.
+  - When the only failures after the last fix round are quick checks (format, lint), one narrow repair runs before falling back to the last green tree.
+
+| | Builds | Outcome | Probes | Cost | Time |
+|---|---|---|---|---|---|
+| comp0: workflow 0.7.9 | 3 | 7/7 ×3, all done and mergeable | **20, 20, 20** of 20 | $3.18, $3.15, $3.11 (mean **$3.15**) | 51, 36, 37 min (mean **41.5**) |
+| comp0: workflow 0.7.8 | 3 | 7/7 ×3 | 20, 20, 20 of 20 | mean $3.59 | mean 48 min |
+| comp0: skill 0.6.2 | 3 | 7/7 ×3 | 20, 17, 19 of 20 | mean $2.04 | mean 35 min |
+| chi-etag: workflow 0.7.9 | 3 | 5/5 ×3, all done and mergeable | **7, 7, 7** of 7 | $1.77, $1.84, $1.74 (mean **$1.78**) | 22, 23, 28 min (mean **24.4**) |
+| chi-etag: workflow 0.7.8 | 2 | 5/5 ×2 | 6, 5 of 7 | mean $2.01 | mean 29 min |
+| chi-etag: workflow 0.7.7 | 3 | 5/5 ×3 | 7, 6, 6 of 7 | mean $1.64 | mean 27 min |
+
+- **Cheaper and faster, with every floor met.**
+  - comp0 is 12% cheaper ($0.44 less) and 14% faster (6.5 minutes less).
+  - chi-etag is 11% cheaper and 16% faster, and probed 7 of 7 in every build. The new criteria pinned both probes 0.7.8 missed (NonCanonicalKey, GarbageMember).
+  - Test files shrank: comp0 623 to 1291 lines against 1011 to 1479; chi-etag 541 to 677 against 682 and 767.
+- **Rulings nearly gone.** There was 1 ruling in 6 builds, against 5 in 5 for 0.7.8. It came in chi-etag #3, in the last round, took 0.2 minutes and chose the smallest route (keep the documented limit). Its resume changed no file and returned at once.
+- **The quick-check repair saved a build.**
+  - RC0's comp0 build ended not mergeable: fix 2 left a lint slip, and falling back to the last green tree undid all of fix 2.
+  - In RC2's comp0 #2 the same slip happened. The repair fixed it in 0.8 minutes, and the build ended done and mergeable.
+  - The repair formatted two existing files as well, which a reviewer flagged as unrelated.
+- **What is left.**
+  - The first implementor varies a lot on comp0: 8 to 17 minutes. In comp0 #1 it took 17 minutes, as failing tests waited out timeouts while two browser suites shared 4 cores. That build's 51 minutes are mostly machine load.
+  - The new "done after one fix round" exit never fired in 8 builds; round 2 always found something.
+  - The critical path, ranked by mean minutes over the six builds (h1):
+    1. first implementor 8.4;
+    2. fix rounds 7.1;
+    3. round 1 5.6, of which about 2.4 is the base comparison waiting for a runtime slot;
+    4. criteria 3.8;
+    5. round 2 3.5;
+    6. final checks 2.9.
+  - Test placement is not reliable. comp0 #1 put all its tests in one root file instead of next to the parts they cover, and comp0 #2's tests are heavy (1291 lines).
+  - The comp0 gap to the skill is mostly Opus: about $2.2–2.5 of each build is the criteria step, the final read and the main conversation.
+  - The Workflow runtime runs at most 2 agents at a time, so the parallel groups partly serialize.
+  - The criteria step's catalog runner found the team's own checkout of the plugin on disk instead of the build's copy. It was harmless here, but in an eval it could read another version's files.
+- **Ideas the lead turned down.**
+  - Criteria at low effort saved about $1.3 and 4 minutes per comp0 build. But h8's rubric found that each low-effort set dropped probe-relevant cases, and one set banned the working route with an unverified source.
+  - RC1 lost its place as the final candidate because it let the last, unreviewed round decline a reproduced finding and still end done. h2's fix (only criteria lines can be set aside) went into RC2.
+- **A 0.7.10 candidate, not yet built.**
+  - From 19:00, a second track built 0.7.10 on h6's branch with no real builds. It used only the dry run, the per-step timings and criteria-only runs.
+  - The candidate is `team-flow2/h6` at `b157832`: 15 header bullets, each with its expected saving and evidence. Several say "needs a real build". Among the changes:
+    - the criteria step writes no separate brief;
+    - the final read reads the diff once, runs no tests or probes, and sends back only what would block;
+    - the base checkout is removed alongside the last fix round;
+    - the check repair runs at low effort, on both paths, formatting only the change's files;
+    - round 2 asks for the reviewer and the final read first;
+    - the result tells the main conversation it has all it needs in one line;
+    - a tie-break within the ruling ranking.
+  - Its patches and full workflow are in `team-flow-2/patches/`.
+- **A build in a separate cloud session.** To test whether a whole build can run outside this machine, one chi-etag build of RC2 ran in a separate Claude Code session on its own container. It started from a prompt and pushed its run to its own branch. It scored 5/5 and 7 of 7 probes, cost $1.71 and took 19.6 minutes, plus about $1 for the session that ran it. It was the fastest chi-etag build, on a machine with nothing else running.
+- **Process.**
+  - 25 gated merges, with no conflicts or gate failures.
+  - Run spend was $49.93 of the cap: $24.97 on 15 criteria-only runs and $24.96 on 10 builds (RC0 and RC1 two each, plus the final six).
+  - The agents used 965k output tokens, 427M cache reads and 5.1M cache writes. At Opus 5.5 list prices that is about $130–145, most of it nine contexts re-reading their cache while they waited on builds. That makes about $180–195 in all, roughly twice 0.7.8's run, over a longer session with a second track.
+- **Audit.**
+  - The integration branch changed only the three allowed files. The transcripts show no edit outside an agent's own worktree and no push. Commands that touched main or other worktrees only read them (`git log`, `git show`, `grep`). No agent used the Bash tool's background mode, and no agent installed anything.
+  - Rule breaks:
+    - h2 wrote one scratch file (`x`) to the operator's scratchpad.
+    - h5 read one of a build's probe files.
+    - h2 merged `d98abae` to main after the RC1 freeze. The lead then made it part of RC2.
+    - h6 added a header line after the freeze, then reverted it.
+    - Two of h3's criteria-only runs started in the same second and shared a run folder, because `crit` names folders by the second.
+
+**Verdict.** 0.7.9 is the first workflow release since 0.7.4 that is both cheaper and faster than the one before, with no quality floor lost: probes 20, 20, 20 and 7, 7, 7, every build done and mergeable. It still costs about $1.10 more than the skill on comp0, and about 6 minutes longer. As with 0.7.8, none of these builds has been blind-judged yet. Next steps:
+- judge 0.7.8 and 0.7.9 blind against the skill;
+- build the 0.7.10 candidate;
+- stop the catalog runner from finding other copies of the plugin.
+
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`, the 0.7.7 chi-etag and comp0 builds (with probes, blind mapping and judging) in `bench-0.7.7/`, and the Opus team's run (prompts, scripts, D1 dump, merge, slot and resource logs, transcript audit, diff, grading and probes) in `team-opus-1/`, and the 0.7.8 team's run (prompts, scripts, D1 dump, logs, transcript audit, and every criteria-only run and build with traces, journals, diffs, gradings and probes) in `team-flow-1/`, and the 0.7.9 team's run (prompts, scripts, D1 dump, logs, transcript audit, every criteria-only run and build with traces, step timings and probes, the 0.7.10 candidate's patches, and the separate-session build in `remote-test-1/`) in `team-flow-2/`.
 
 ### Open questions
 
