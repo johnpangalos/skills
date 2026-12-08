@@ -218,24 +218,26 @@ export const meta = {
 //   only, never the network; at most about 4 min; its size is in the run summary;
 //   removed on every exit, a thrown error included). With it nothing takes the
 //   change out of the main checkout, so steps that used to wait for each other run
-//   at once on one snapshot read by its hash: after the simplifier, the first
-//   check run, the reviewer and the base comparison (its base side probed in the
-//   base checkout), and the final read. They count only if those checks pass;
-//   otherwise they are set aside and 0.7.8's order runs. The triggered-check pick,
-//   which only reads the diff, runs alongside the simplifier, so the first review
-//   starts as soon as the simplified tree is snapshotted. Review round 2 runs its
-//   checks and reviewer at once on the fixed tree. Reviewers name in-repo probe
-//   files zz_*; snapshots leave them out (files and folders), the checks runner
-//   doesn't count failures that name only them, and when a probe kept a whole
-//   package or suite from building or running (probes_in_the_way) the checks run
-//   again once the reviewers are done. Reviewers put back what they overwrote in
-//   the base checkout, and the round-2 snapshot resets it. Without a base checkout
-//   (it fails, parallel builds, a new project) the order is 0.7.8's. In 0.7.8 the
-//   base comparison (3.1 min on comp0), the first and second check runs (2.4 to
-//   3.0 min each) and the triggered-check pick all sat on the critical path (in
-//   the first 0.7.9 chi build the pick, then beside the first check run, was still
-//   the longer leg by 0.2 min); every full check run in the 11 builds of 0.7.7 and
-//   0.7.8 passed first time.
+//   together on one snapshot read by its hash (two at a time: the Workflow tool
+//   runs at most two agent() calls per workflow and queues the rest, in the order
+//   given): after the simplifier, the first check run, the reviewer and the base
+//   comparison (its base side probed in the base checkout), and the final read.
+//   They count only if those checks pass; otherwise they are set aside and 0.7.8's
+//   order runs. The triggered-check pick, which only reads the diff, runs
+//   alongside the simplifier, so the first review starts as soon as the simplified
+//   tree is snapshotted. Review round 2 runs its checks and reviewer side by side
+//   on the fixed tree. Reviewers name in-repo probe files zz_*; snapshots leave
+//   them out (files and folders), the checks runner doesn't count failures that
+//   name only them, and when a probe kept a whole package or suite from building
+//   or running (probes_in_the_way) the checks run again once the reviewers are
+//   done. Reviewers put back what they overwrote in the base checkout, and the
+//   round-2 snapshot resets it. Without a base checkout (it fails, parallel
+//   builds, a new project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1
+//   min on comp0), the first and second check runs (2.4 to 3.0 min each) and the
+//   triggered-check pick all sat on the critical path (in the first 0.7.9 chi
+//   build the pick, then beside the first check run, was still the longer leg by
+//   0.2 min); every full check run in the 11 builds of 0.7.7 and 0.7.8 passed
+//   first time.
 // - The final read runs with the first review, not the second, so fix round 1 gets
 //   every finding (reviewer, base comparison, final read) at once and review round
 //   2 checks the final read's items too (one not done is blocking). A round 2 with
@@ -271,10 +273,15 @@ export const meta = {
 //   still removes it at the end.
 // - (to be filled in as changes are taken)
 //
-// Open from 0.7.9's builds: the Workflow runtime ran at most two agents at a time
-// (the rest queue), so a group of more than two takes about its agent-minutes over
-// two, not its longest leg; round 1 on comp0 still took about 6.5 min against 9.5
-// in 0.7.8's order.
+// Open from 0.7.9's builds: the Workflow tool runs at most two agent() calls per
+// workflow and queues the rest, so a group of more than two takes about its
+// agent-minutes over two, not its longest leg. Round 1 on comp0 still took about
+// 6.5 to 7 min against 9.5 in 0.7.8's order, on chi about 5.3 against 5.8.
+// Reordering the group doesn't help: with the measured legs every fixed order is
+// within 0.3 to 0.6 min of the best, and the longest leg differs between repos
+// (h4). The lever is round 1's work: e.g. base-side probes written and run in the
+// base checkout while the implementor works (one lane is idle then), or a first
+// check run of the quick checks and the touched tests only. Both need real builds.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
