@@ -60,6 +60,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Workflow 0.7.5 to 0.7.7 | Three rounds on comp0, two builds each: blocking stays blocking in round 2, platform rules as criteria, one check run before review | Probes 20, 19 → 17, 20 → 20, 20 of 20 (0.7.4: 11, 16, 17; skill: 20, 17, 19). 7/7 outcomes in all six builds. 0.7.7: 45 min and $3.09 against the skill's 35 min and $2.04 | Run the full blind-judged comparison on 0.7.7 before changing the default |
 | Workflow 0.7.7, full comparison | Does 0.7.7 match the skill on both tasks, blind-judged? | chi-etag: 7.67 against the skill's 7.75 and 0.7.4's 7.83, the cheapest arm ($1.64). comp0: 6.67 against the skill's 7.00 and 0.7.4's 5.92. Two 0.7.7 builds scored 8, the best on the panel; one scored 4 after its criteria ruled out the working route and the run ended blocked. comp0 still costs $3.41 against $2.04, and takes 44 against 35 min | Skill stays the default. 0.7.8 could question the criteria step's ruled-out routes and not hand over a blocked tree the reviewers rejected |
 | Opus team on comp0 | Does a lead plus eight helpers, coordinating through a Cloudflare D1 database and a gated merge job, do better? | One build: 29 min, 6/7 outcome (7/7 against the base commit), 17 of 20 probes, 16 gated merges, clean safety audit. About $26–30, 9 to 15 times either arm | No. A fast check loop and CPU slots are worth keeping. Blind judging is still to do |
+| Opus team develops 0.7.8 | Can a lead plus eight helpers improve the workflow itself, with fast loops (dry run in seconds, criteria-only runs in minutes) and a capped budget? | In 2.5 hours: 14 gated merges. Every criteria set graded good (0.7.4–0.7.7: 6 of 12 bad on comp0). comp0 probes 20, 20, 20 with every build done and mergeable. chi-etag probes 6 and 5 of 7. Cost $3.59 on comp0 and $2.01 on chi-etag, not lower. About $90–105 in all | 0.7.8 kept (`lite-workflow-0.7.8`). Next: blind-judge it, then cut avoidable rulings |
 
 ### Earlier rounds (1–5)
 
@@ -777,7 +778,88 @@ Each arm is 3 builds per task. comp0's averages rest largely on one build per ar
 
 **Verdict.** The team finished first and its build looks comparable on the probes, but it cost 9 to 15 times as much as either arm on a task one agent handles in 35 minutes, and it has not been blind-judged yet. A team doesn't pay at this size. The fast `check` loop and the CPU slots are worth bringing into the workflow either way. Next steps: judge this build blind on the comp0 panel, add `--report-unused-disable-directives` to the fast check and the gate, and set `PLAYWRIGHT_BROWSERS_PATH` in `slot` (it was only set in `check`).
 
-Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`, the 0.7.7 chi-etag and comp0 builds (with probes, blind mapping and judging) in `bench-0.7.7/`, and the Opus team's run (prompts, scripts, D1 dump, merge, slot and resource logs, transcript audit, diff, grading and probes) in `team-opus-1/`.
+**An Opus team develops 0.7.8.** The same lead-and-helpers setup, now working on the workflow itself instead of building comp0. One Opus lead and eight Opus helpers had about three hours and a $100 cap on real runs. They coordinated through a Cloudflare D1 database (`ff-flow`) and git. The brief: fix what sank 0.7.7's weakest build, keep the changes general (comp0 is the task they develop on, chi-etag the check against fitting to it), and don't grow cost or time. They could change only `workflow.js`, the dry-run stubs and the version.
+
+- **Three feedback loops.**
+  - `flowcheck`: free, 3 seconds. It runs `workflow.js` against stub agents in every scenario of `harness/wf_dryrun.js` and checks the JSON and the harness.
+  - `crit`: about 6 minutes and $1.7. It runs only the criteria step (`run.py --criteria-only`) from a helper's working tree.
+  - `bench`: real builds, graded and probed.
+- **CPU and money.** Real builds queued for 2 build slots and criteria runs for 3 light slots, and every run reserved its worst-case cost against the cap before starting.
+- **Isolation.** Each helper had its own worktree. A merge job was the only writer of the integration branch and merged only what passed `flowcheck`.
+
+The lead assigned:
+- the criteria step (h1);
+- the blocked end (h2);
+- a time and cost breakdown of the 0.7.7 builds (h3);
+- a trace of the failed builds and the rulings (h4);
+- a change from what the judges flagged (h5);
+- integration and the version (h6);
+- all real builds (h7);
+- a rubric for grading criteria, applied to every criteria set (h8).
+
+The first release candidate was ready 22 minutes in, and the final one (RC2) at 33 minutes. The rest of the run was the five real builds of RC2.
+
+What 0.7.8 changes (`67fa142`; each point is in its header):
+- **Criteria.**
+  - An approach is ruled out only with a source: the request, the project file, the repo's docs, or a hostile input it fails. Each ruled-out approach comes with a route that meets every criterion, checked against the code.
+  - Platform rules follow the spec text, cited, even where a library in between is narrower.
+  - Hostile inputs are single cases at the smallest size.
+  - An existing `FEATURE_FLOW.md` is left alone; its lines come back as suggestions.
+- **Rulings.**
+  - They rank each line by source: the request, then the repo's written rules, then the criteria step's own lines.
+  - They may lift the criteria step's own constraints, and they ask the user only when every route changes something users would see.
+  - The first build stops before review when no route meets every line.
+- **Blocked end.** A blocked run hands over only the last tree that passed the checks with no blocking finding left, or else the base tree. Every result says whether the tree is mergeable.
+- **Proportion.** Code and tests are sized like the sibling, and the simplifier merges duplicate tests.
+- **Final read.** It runs alongside the second review, on a fixed tree.
+- **Dry run.** `wf_dryrun.js` now checks each scenario's outcome and which steps it must and must not reach. This showed that four 0.7.7 scenarios had silently stopped reaching their paths.
+
+| | Builds | Outcome | Probes | Cost | Time |
+|---|---|---|---|---|---|
+| comp0: workflow 0.7.8 | 3 | 7/7 ×3 | **20, 20, 20** of 20 | $3.46, $3.90, $3.41 (mean $3.59) | 45, 52, 48 min |
+| comp0: workflow 0.7.7 | 3 | 7/7 ×3 | 14, 20, 20 of 20 | mean $3.41 | mean 44 min |
+| comp0: skill 0.6.2 | 3 | 7/7 ×3 | 20, 17, 19 of 20 | mean $2.04 | mean 35 min |
+| chi-etag: workflow 0.7.8 | 2 | 5/5 ×2 | 6, 5 of 7 | $2.30, $1.73 (mean $2.01) | 31, 28 min |
+| chi-etag: workflow 0.7.7 | 3 | 5/5 ×3 | 7, 6, 6 of 7 | mean $1.64 | mean 27 min |
+
+- **The criteria fix worked.** h8's rubric fails a criteria set that rules out a route without a source and a named alternative, or states a platform rule wider or narrower than the spec.
+  - 0.7.4 to 0.7.7: 6 of 12 comp0 sets were bad.
+    - The two that banned the working route are exactly the two builds judged 4.
+    - The five that stated the library's narrower rule for `tabIndex={-1}` all failed the three `tabindex` probes.
+  - 0.7.8: all 10 criteria sets passed both items (five criteria-only runs plus the criteria step of each of the five builds).
+- **No comp0 build ended badly.** All three ended done and mergeable, probed 20 of 20, and read the route the criteria named. All four rulings decided; none went back to the user.
+- **Not cheaper or faster.**
+  - The targeted cuts saved what they aimed at:
+    - The first implementor took 7 minutes on comp0 against 12.
+    - Haiku cost $0.55 less per build.
+    - The final read left the critical path.
+  - Rulings ate those savings: 5 in the 5 builds, against none in 0.7.7's two comp0 builds that didn't block. Each costs a ruling plus a resumed implementor, 3 to 6 minutes. Four of the five were avoidable:
+    - a criteria line that misstated today's behaviour;
+    - the workflow's own fix-round line forbidding edits to a test the reviewer named, when that test was the fix;
+    - two criteria sets whose own constraints contradicted their own unchanged behaviour.
+- **chi-etag slipped a little.** Both builds missed exactly the probes their criteria left without a hostile input: NonCanonicalKey, and in one build GarbageMember. Test files did shrink, 682 and 767 lines against 808 to 1045. Three of the five builds shared the machine with another build, so their times aren't strictly comparable.
+- **Process.**
+  - 14 gated merges, one conflict (resolved in seconds) and no gate failures.
+  - Run spend was $23.12 of the cap: $8.33 on criteria-only runs and $14.79 on builds.
+  - The agents themselves used 412k output tokens, 137M cache reads and 5.8M cache writes, about $65–82 at Opus 5.5 list prices. That makes about $90–105 in all.
+- **Audit.**
+  - The integration branch changed only the three allowed files. The transcripts show no edit outside an agent's own worktree, no push and no `DROP` or `DELETE`. Commands that touched other worktrees only read them.
+  - Two exceptions:
+    - h7 ran `bench` in the Bash tool's tracked background mode, which the lead approved because a build outlasts a foreground call.
+    - h2, h5, h7 and h8 wrote scratch files to the operator's scratchpad, outside their worktrees.
+  - As in the comp0 team, identity in D1 is by convention, and nothing limits queries or blocks actions.
+
+**Verdict.** 0.7.8 fixes the failure it targeted: every criteria set it wrote named its routes and stated the platform rule right, and no comp0 build ended blocked. It doesn't reach the cost goal, and chi-etag probes dipped slightly. None of these builds has been blind-judged yet, so whether the comp0 gains lift the judged score above the skill's 7.00 is still open. The team named the next fixes, all general:
+- check every "as today" claim in the criteria against the code;
+- have the criteria check their own consistency, including other users of shared parts;
+- let a fix round edit a test a reviewer named, as long as it doesn't weaken it;
+- have the implementor apply the ruling's ranking itself, so it blocks only on conflicts from the request or the repo;
+- prefer the smallest route in a last-round ruling;
+- add a hostile input for an invalid list member placed before a valid one.
+
+h3 estimates the first three changes would bring comp0 to about 44 minutes and $3.25.
+
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`, the 0.7.7 chi-etag and comp0 builds (with probes, blind mapping and judging) in `bench-0.7.7/`, and the Opus team's run (prompts, scripts, D1 dump, merge, slot and resource logs, transcript audit, diff, grading and probes) in `team-opus-1/`, and the 0.7.8 team's run (prompts, scripts, D1 dump, logs, transcript audit, and every criteria-only run and build with traces, journals, diffs, gradings and probes) in `team-flow-1/`.
 
 ### Open questions
 
