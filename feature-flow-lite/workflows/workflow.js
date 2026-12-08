@@ -244,7 +244,20 @@ const SETUP = {
         'At most about 25 lines for the later Opus steps, so they need not re-read the repo: the sibling and what it does that the change shares, ' +
         'the files that matter and their roles, the conventions, and the risky inputs. Facts only, with paths.',
     },
-    checks_catalog: {
+    triggered: { type: 'array', items: { type: 'string' }, description: 'Titles of the checks whose trigger the request or the criteria already match.' },
+  },
+  required: [
+    'plugin_root', 'git_dir', 'project_file', 'existing_codebase', 'base_tree', 'goal', 'files', 'constraints', 'acceptance_criteria',
+    'unchanged_behaviors', 'approved_differences', 'targeted_check', 'full_checks', 'quick_checks', 'run_it', 'project_checklist', 'brief',
+    'triggered',
+  ],
+}
+// references/checks.md, copied by a runner (see the criteria step). A setup passed back in carries it as checks_catalog.
+const CATALOG = {
+  type: 'object',
+  properties: {
+    plugin_root: { type: 'string', description: 'Absolute path of the feature-flow-lite folder you read references/checks.md from.' },
+    sections: {
       type: 'array',
       description: 'Every "## " section of references/checks.md, in file order.',
       items: {
@@ -256,14 +269,18 @@ const SETUP = {
         required: ['title', 'text'],
       },
     },
-    triggered: { type: 'array', items: { type: 'string' }, description: 'Titles of the checks whose trigger the request or the criteria already match.' },
   },
-  required: [
-    'plugin_root', 'git_dir', 'project_file', 'existing_codebase', 'base_tree', 'goal', 'files', 'constraints', 'acceptance_criteria',
-    'unchanged_behaviors', 'approved_differences', 'targeted_check', 'full_checks', 'quick_checks', 'run_it', 'project_checklist', 'brief',
-    'checks_catalog', 'triggered',
-  ],
+  required: ['plugin_root', 'sections'],
 }
+// Finding the plugin folder: shared by the criteria step and the catalog runner.
+const FIND_PLUGIN =
+  'Find the feature-flow-lite folder.' +
+  (pluginRootHint ? ` It is ${pluginRootHint}.` : '') +
+  ' Otherwise find references/checks.md: first ' +
+  "`find ~/.claude \"$PWD\" -path '*feature-flow-lite*/references/checks.md' -not -path '*/evals/*' 2>/dev/null`, " +
+  "and if that finds nothing (a plugin loaded with --plugin-dir), `find / -xdev \\( -name node_modules -o -name .git -o -path /proc \\) " +
+  "-prune -o -path '*feature-flow-lite*/references/checks.md' -not -path '*/evals/*' -print -quit 2>/dev/null`. Prefer a folder that also has workflows/workflow.js, and the " +
+  'highest version among several.'
 const CHECK_RUN = {
   type: 'object',
   properties: {
@@ -361,26 +378,23 @@ let setup
 if (opts.setup !== undefined) {
   // A build from criteria a 'criteria' run returned, maybe edited by the user.
   setup = opts.setup
-  const missing = SETUP.required.filter(k => setup === null || typeof setup !== 'object' || !(k in setup))
+  const missing = [...SETUP.required, 'checks_catalog'].filter(k => setup === null || typeof setup !== 'object' || !(k in setup))
   if (missing.length) throw new Error(`feature-flow-lite:workflow: args.setup is missing ${missing.join(', ')}; pass the setup a 'criteria' run returned.`)
   log('Building from the criteria passed in.')
 } else {
   // ---- Criteria ----------------------------------------------------------
 
   phase('Criteria')
-  setup = await agent(
+  // references/checks.md is copied by a Haiku runner alongside the criteria step: copied by
+  // Opus it was about a quarter of the criteria step's output (6.6k of 25-29k characters).
+  const [written, copied] = await parallel([
+    () => agent(
     [
       'You are the orchestrator of a feature-flow-lite run. You write the acceptance criteria; you never edit code or tests.',
       '',
       `REQUEST:\n${request.trim()}`,
       '',
-      '1. Find the feature-flow-lite folder.' +
-        (pluginRootHint ? ` It is ${pluginRootHint}.` : '') +
-        ' Otherwise find references/checks.md: first ' +
-        "`find ~/.claude \"$PWD\" -path '*feature-flow-lite*/references/checks.md' -not -path '*/evals/*' 2>/dev/null`, " +
-        "and if that finds nothing (a plugin loaded with --plugin-dir), `find / -xdev \\( -name node_modules -o -name .git -o -path /proc \\) " +
-        "-prune -o -path '*feature-flow-lite*/references/checks.md' -not -path '*/evals/*' -print -quit 2>/dev/null`. Prefer a folder that also has workflows/workflow.js, and the " +
-        'highest version among several.',
+      `1. ${FIND_PLUGIN}`,
       '2. Read its SKILL.md: the "Project file" section, and step 1 of "Flow" (acceptance criteria, the sibling, hostile inputs). ' +
         'Do what they say, here, yourself: read FEATURE_FLOW.md at the repo root, or write it from templates/project-criteria.md if it is missing. ' +
         "If it already exists, leave it as it is (it is the user's file, and any edit lands in the change): list the lines it should gain " +
@@ -396,28 +410,59 @@ if (opts.setup !== undefined) {
         'including ones rarely written or not reachable by default), say so in the criterion, citing the section, and make a hostile input ' +
         'of a case outside the usual set. Take each rule from what the specification says, no wider and no narrower; add no rule it does not state. ' +
         'A library or framework in between that handles the feature more narrowly (on one platform, for a few element types, for the common ' +
-        "form) is a fact about that library for files, not the rule: the criterion is the specification's rule unless the request asks for the library's.",
+        "form) is a fact about that library for files, not the rule: the criterion is the specification's rule unless the request asks for the library's. " +
+        'Where the specification says what happens to an invalid or malformed part of an input (that part skipped and the rest still used, ' +
+        'or the whole input rejected), say which in the criterion and give a hostile input with the invalid part placed before a valid one. ' +
+        'Where it lets one thing be written in several equivalent forms (letter case, spelling, encoding, order) and the code may receive ' +
+        'a form other than the usual one, give a hostile input in that other form.',
       "2a. Routes. Rule out a way of building it (an API, a dependency, reading a library's private state, patching shared or global code, " +
         "a new public option) only where the request, the project file or the repo's own docs rule it out, or where a criterion's hostile " +
         'input shows it fails, and give that source; that it seems fragile or unusual is not a source. For every approach you rule out, name under constraints a route that meets every criterion, ' +
         'checked against the code: the functions and data it relies on exist, are reachable from where the change runs, and hold what ' +
         'it needs at the moment it needs it. If you cannot name such a route, do not rule the approach out: leave it open, and write ' +
         'what it must not break as criteria a test can check. Never leave the build with no allowed route.',
+      '2b. Today\'s behavior. Every line that says what the code does now (a criterion, a hostile input or an unchanged behavior that says ' +
+        '"as today", "stays", "falls back to", or gives a current result) is checked against the code you read, or a one-line probe on the ' +
+        'base tree, before you write it. Leave out a claim you could not check.',
       '3. If the current folder is not inside a git repository, run `git init` and say so in constraints.',
       `4. After FEATURE_FLOW.md is final, run this and return its output as base_tree:\n${SNAPSHOT}`,
-      '5. Read references/checks.md and return every "## " section in checks_catalog, copied exactly: same words, same line breaks. ' +
-        'Under triggered, list the titles of the sections whose trigger the request or your criteria already match. Usually 0 to 3.',
+      '5. Read references/checks.md. Under triggered, list the titles (the text after "## ") of the sections whose trigger the request or ' +
+        'your criteria already match. Usually 0 to 3. (Another step copies the sections; don\'t.)',
       '6. full_checks are every command under Checks: Full in the project file, even ones the request did not name. ' +
         'quick_checks are those of them that do not run the whole test suite (lint, format, type check).',
       '7. Under unchanged_behaviors, list what must behave exactly as on the base commit, each as something a probe can observe ' +
         "(\"run without the new option, the command prints exactly what it printed before\"). Under brief, write the short brief the final read " +
         'will work from instead of the repo.',
+      '8. Before you return, check the set holds together, and fix it here rather than leave it to the build. (a) Every criterion and ' +
+        'hostile input can hold at the same time as every constraint and unchanged behavior, along a route you named or left open; ' +
+        'where two of your own lines conflict, narrow or drop yours, never what the request asks. (b) For each shared part the change ' +
+        'will edit (a function, component, module or type that other code uses), find its other users (search for its callers) and ' +
+        'check that your scope lines leave a route that keeps each of them as it is today; list them under unchanged_behaviors, and ' +
+        'widen a scope line that would force a change to one of them.',
+      'Write each fact once: the goal in one or two sentences; files as one line per path with its role; criteria and hostile inputs as ' +
+        'short lines, without restating the request\'s prose; the brief without repeating files or criteria.',
     ]
       .filter(Boolean)
       .join('\n'),
     { label: 'criteria', phase: 'Criteria', schema: SETUP },
-  )
+    ),
+    () => agent(
+      [
+        FIND_PLUGIN,
+        'Then read its references/checks.md and return every "## " section of it, in file order: title is the heading text after "## ", ' +
+          'and text is the section exactly as in the file, "## <title>", a blank line, then its body, byte for byte: same words, same line breaks. ' +
+          'Edit no file. Return plugin_root, the folder\'s absolute path, too.',
+      ].join('\n'),
+      { ...RUNNER, label: 'checks catalog', phase: 'Criteria', schema: CATALOG },
+    ),
+  ])
+  setup = written
   if (!setup) throw new Error('feature-flow-lite:workflow: the criteria step returned nothing.')
+  if (copied && typeof copied === 'object' && Array.isArray(copied.sections) && copied.sections.length) setup.checks_catalog = copied.sections
+  else {
+    setup.checks_catalog = []
+    log('The checks catalog step returned nothing: TRIGGERED CHECKS will be empty.')
+  }
   ran.push('criteria')
 
   if (MODE === 'criteria') {
@@ -503,7 +548,7 @@ const proportion = () =>
   'keep code and tests in the repo\'s style and of about the size its neighbours have; where yours grows past about twice that, ' +
   'cut what no criterion, hostile input, triggered check or finding asks for. One test per criterion and hostile input, unless one test ' +
   'covers several. A triggered check gets one test of the kind it names, kept small: dozens of generated cases or iterations, not ' +
-  'thousands, and no multi-megabyte inputs or stress loops unless a criterion asks for them.'
+  'thousands, and no multi-megabyte inputs or stress loops unless a criterion asks for them, whatever size or count the check\'s own text suggests.'
 
 // The first build's implementor, finding no allowed route, stops for a ruling instead of
 // building a route the criteria or constraints rule out (0.7.7: one did, and the run paid
