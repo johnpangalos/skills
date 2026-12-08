@@ -319,6 +319,16 @@ export const meta = {
 //   in the 0.7.9 release candidate's comp0 build it sent 7, among them a
 //   lint-comment request lint rejects; under this bar 5. Expected: under a minute
 //   of Haiku per build, and no fix round started by a cosmetic or lint item.
+// - Implementors read every failure from one run's own output and fix them
+//   together before the next run, instead of re-running only to see why, and run
+//   new tests against the old code with a short per-test timeout. Across 21 comp0
+//   first implementors in the history, writing the tests took the same 160 to 340
+//   s in fast and slow builds; the slow ones (10.6 to 14.0 min against 6.4 to 7.4)
+//   ran 13 to 17 test runs against 6 or 7, 4 to 8 of them only to inspect a
+//   failure. The first 0.7.9 final-eval comp0 build took 17.2 min because about 20
+//   expected failures each waited out a 15 s timeout (a 475 s red run, then about
+//   9 min of waiting and re-running). Expected: about 1 to 3 min in slow builds
+//   and up to 9 in one like that, about 0 in fast ones. Needs a real build.
 // - (to be filled in as changes are taken)
 //
 // Open from 0.7.9's builds: the Workflow tool runs at most two agent() calls per
