@@ -264,7 +264,12 @@ export const meta = {
 //   after the rounds are used up: the final round and the serial review path (no
 //   base checkout), which 0.7.9 left without it. Expected: no time on builds whose
 //   checks pass; on the serial path it keeps a lint-only slip from costing the
-//   last round, as on the first 0.7.9 comp0 build.
+//   last round, as on the first 0.7.9 comp0 build. The repair call runs at low
+//   effort: it only fixes what lint, format or type checks name, and the checks
+//   run again after it. Fix rounds take about 2.5 min and 25 tool calls even for
+//   two findings (9 builds of 0.7.8 and 0.7.9), so effort, not handoff size, sets
+//   their floor; a low-effort first fix round (always re-reviewed) is a lead for a
+//   real build.
 // - The base checkout is removed alongside the last fix round's implementor (no
 //   reviewer uses it after that; the checks after it take the change out of the
 //   main checkout as in 0.7.8), not after the final checks. Expected: 0.1 to 0.2
