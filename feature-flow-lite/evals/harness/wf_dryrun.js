@@ -49,6 +49,7 @@ async function agent(prompt, o = {}) {
   if (baseMade && (l === 'base comparison' || l === 'reviewer' || l.startsWith('reviewer round')) && !prompt.includes('/t/base')) throw new Error(`${l} is not told about the base checkout`)
   if (!baseMade && l === 'base comparison' && !prompt.includes('git apply -R')) throw new Error('base comparison without a base checkout lacks the base-tree route')
   if (baseMade && l.startsWith('checks') && !prompt.includes('zz_*')) throw new Error(`${l} runs beside reviewers but isn't told their zz_* probe files aren't the change`)
+  if (l === 'snapshot after simplifier') return { tree: 'T' + (checkN + 1), did: 'ok' }
   if (l === 'snapshot for review round') return { tree: 'T' + (checkN + 1), did: 'ok' }
   if (l === 'remove base checkout') { if (!prompt.includes('/t/base')) throw new Error('removes the wrong checkout'); return 'done' }
   if (l === 'parallel checkouts') return scenario === 'noworktree' ? { ok: false, dirs: [], error: 'boom' } : { ok: true, dirs: ['/t/a/build-1', '/t/b/build-2'], error: '' }
@@ -123,35 +124,38 @@ async function parallel(ts) { return Promise.all(ts.map(t => t().catch(e => { co
 // A scenario not listed here is only run. When you change a path on purpose, update its line here.
 const EXPECT = {
   // With a base checkout: base comparison alongside the first reviewer; checks, review round 2 and the final read at once on one snapshot.
-  happy: { outcome: 'done', result: { mergeable: true }, has: ['project_file_suggested'], calls: ['implementor', 'base checkout', 'simplifier', 'checks 1', 'triggered checks', 'reviewer', 'base comparison', 'implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'final read', 'implementor fix 2', 'checks 3', 'remove base checkout'], never: ['project file lines'] },
+  // With a base checkout: the reviewer, base comparison and final read all run alongside checks 1 on one snapshot, fix round 1 gets every
+  // finding, and checks 2 run alongside review round 2; a clean round 2 ends the run after one fix round.
+  happy: { outcome: 'done', result: { mergeable: true, fix_rounds: 1 }, has: ['project_file_suggested'], calls: ['implementor', 'base checkout', 'simplifier', 'snapshot after simplifier', 'checks 1', 'triggered checks', 'final read', 'reviewer', 'base comparison', 'implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'remove base checkout'], never: ['project file lines', 'implementor fix 2'] },
   // Without one (it couldn't be made) the review steps run one after another, as in 0.7.8.
   nobase: { outcome: 'done', result: { mergeable: true }, calls: ['implementor', 'base checkout', 'simplifier', 'checks 1', 'reviewer', 'base comparison', 'implementor fix 1', 'checks 2', 'reviewer round 2', 'final read', 'implementor fix 2'], never: ['snapshot for review round', 'remove base checkout'] },
   nobaserevert: { calls: ['implementor fix 1', 'checks 2', 'implementor fix 2', 'checks 3', 'back to last passing tree', 'final read'] },
   // The overlapped round's checks fail while its review passes: the failures go to the last fix round with the final read's findings.
-  r2fail: { outcome: 'done', result: { mergeable: true }, calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'final read', 'implementor fix 2', 'checks 3'], never: ['back to last passing tree'] },
+  r2fail: { outcome: 'done', result: { mergeable: true }, calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'implementor fix 2', 'checks 3'], never: ['back to last passing tree'] },
   criteria: { outcome: 'criteria ready', never: ['investigator', 'implementor'] },
   parallel: { outcome: 'done', calls: ['parallel checkouts', 'implementor 1 of 2', 'reviewer, build 1', 'apply build 2', 'remove checkouts'] },
   noworktree: { outcome: 'done', calls: ['parallel checkouts', 'implementor', 'simplifier'] },
   // A blocked end hands over only the last clean tree (checks passed, review left nothing blocking) or the base tree.
   blockedfirst: { outcome: 'blocked', calls: ['implementor', 'ruling 1', 'snapshot after blocked'], never: ['simplifier', 'reviewer', 'checks 1', 'back to base tree'], result: { mergeable: false }, lacks: ['rejected_change'] },
-  blockedfix: { outcome: 'blocked', calls: ['implementor fix 1', 'ruling 1', 'snapshot after blocked', 'back to base tree'], never: ['checks 2', 'final read'], result: { mergeable: false }, has: ['rejected_change'] },
+  blockedfix: { outcome: 'blocked', calls: ['implementor fix 1', 'ruling 1', 'snapshot after blocked', 'back to base tree'], never: ['checks 2'], result: { mergeable: false }, has: ['rejected_change'] },
   blockedred: { outcome: 'blocked', calls: ['implementor fix 1', 'ruling 1', 'snapshot after blocked', 'back to base tree'], never: ['checks 2'], has: ['rejected_change'] },
-  blockedclean: { outcome: 'blocked', calls: ['reviewer', 'final read', 'implementor fix 1', 'ruling 1', 'snapshot after blocked', 'back to last clean tree'], never: ['back to base tree'], result: { mergeable: false, checks_passed: true }, has: ['rejected_change', 'open_final_read'] },
+  blockedclean: { outcome: 'blocked', calls: ['final read', 'reviewer', 'implementor fix 1', 'ruling 1', 'snapshot after blocked', 'back to last clean tree'], never: ['back to base tree'], result: { mergeable: false, checks_passed: true }, has: ['rejected_change', 'open_final_read'] },
   blockednoop: { outcome: 'blocked', calls: ['final read', 'implementor fix 1', 'snapshot after blocked'], never: ['back to last clean tree', 'back to base tree'], result: { checks_passed: true }, lacks: ['rejected_change'] },
   // The overlapped round's checks fail and the last fix round doesn't fix them: back to the tree before fix round 1, its findings open again.
-  revert: { outcome: 'open findings', result: { mergeable: false, checks_passed: true }, has: ['open_blocking'], calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'final read', 'implementor fix 2', 'checks 3', 'back to last passing tree'] },
+  revert: { outcome: 'open findings', result: { mergeable: false, checks_passed: true }, has: ['open_blocking'], calls: ['final read', 'implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'implementor fix 2', 'checks 3', 'back to last passing tree'] },
   // The first review runs alongside checks 1 and is set aside when they fail; it runs again once they pass.
   buildfail: { calls: ['simplifier', 'checks 1', 'reviewer', 'base comparison', 'revert simplifier', 'checks 2', 'implementor fix 1', 'checks 3', 'reviewer', 'base comparison', 'final read'] },
-  stillopen: { calls: ['reviewer round 2', 'final read', 'implementor fix 2'] },
+  // Review round 2 still blocks: the last fix round, unreviewed, then the checks.
+  stillopen: { outcome: 'done', result: { fix_rounds: 2 }, calls: ['final read', 'implementor fix 1', 'reviewer round 2', 'implementor fix 2', 'checks 3'] },
   steer: { outcome: 'stopped by the user', never: ['implementor fix 2'] },
-  pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 2'] },
+  pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 1', 'checks 2'] },
   // An implementor that sets a criteria-step line aside under RANKING doesn't stop for a ruling; the line reaches the reviewers and the report.
   setaside: { outcome: 'done', has: ['set_aside'], calls: ['implementor', 'simplifier', 'reviewer'], never: ['ruling 1'] },
   // A ruling that needs no edit: the resume checks and returns; no second ask for an empty files_touched.
   noedit: { outcome: 'done', calls: ['implementor', 'ruling 1', 'implementor after ruling', 'simplifier'], never: ['implementor after ruling, again'] },
   // A resume that returns pass touching no file after a ruling that asked for edits is asked once more.
   emptyresume: { outcome: 'done', calls: ['implementor', 'ruling 1', 'implementor after ruling', 'implementor after ruling, again', 'simplifier'] },
-  ruled: { outcome: 'done', calls: ['implementor fix 1', 'ruling 1', 'implementor fix 1 after ruling', 'checks 2', 'reviewer round 2', 'final read'] },
+  ruled: { outcome: 'done', calls: ['final read', 'implementor fix 1', 'ruling 1', 'implementor fix 1 after ruling', 'checks 2', 'reviewer round 2'] },
 }
 function expectFailures(r) {
   const e = EXPECT[scenario]
