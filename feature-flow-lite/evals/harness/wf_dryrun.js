@@ -41,7 +41,8 @@ async function agent(prompt, o = {}) {
   if (l === 'criteria') return scenario === 'pfwritten' ? { ...SETUP, project_file: { written: true, lines_added: ['Kind: k'] } } : SETUP
   // The base checkout (made alongside the first implementor); without it the review steps run one after another.
   const NOBASE = scenario.startsWith('nobase')
-  if (l === 'base checkout') return NOBASE ? { ok: false, dirs: [], error: 'no space' } : { ok: true, dirs: ['/t/base'], error: '' }
+  if (l === 'base checkout' && !(prompt.includes('never from the network') && prompt.includes('du -sh'))) throw new Error('base checkout may install from the network or reports no size')
+  if (l === 'base checkout') return NOBASE ? { ok: false, path: '', size: '', error: 'no offline cache' } : { ok: true, path: '/t/base', size: '1.2G', error: '' }
   const baseMade = calls.includes('base checkout') && !NOBASE
   // With a base checkout nobody takes the change out of the main checkout: agents running alongside each other rely on it.
   if (baseMade && (l === 'base comparison' || l.startsWith('reviewer') || l.startsWith('checks')) && prompt.includes('git apply -R')) throw new Error(`${l} takes the change out of the shared checkout`)
