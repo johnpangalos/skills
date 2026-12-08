@@ -9,7 +9,7 @@ export const meta = {
     { title: 'Build', detail: 'implementors (haiku), tests first; with candidates > 1, side by side in separate checkouts and the best passing one is kept' },
     { title: 'Simplify', detail: 'simplifier (haiku), then the first check run; its edits are undone if the checks fail' },
     { title: 'Review', detail: 'red-team reviewer and a base-behavior comparison (haiku); blocking findings back to the implementor; a blocked end keeps only a clean tree or the base' },
-    { title: 'Final read', detail: 'the whole diff against the sibling and hostile inputs, alongside the second review when there is one' },
+    { title: 'Final read', detail: 'the whole diff against the sibling and hostile inputs, alongside the first review when there is a base checkout' },
   ],
 }
 
@@ -162,18 +162,28 @@ export const meta = {
 //   first implementor works (dependencies installed offline from the local cache
 //   only, never the network; at most about 4 min; its size is in the run summary;
 //   removed in finish() on every exit). With it nothing takes the change out of the
-//   main checkout: the first review (reviewer and base comparison at once, the base
-//   side probed in that checkout) starts alongside the first check run and counts
-//   only if those checks pass, and the last review round runs its checks, reviewer
-//   and final read at once on one snapshot; failing checks join the last fix
-//   round's findings, and back-to-green goes to the tree before that round with its
-//   findings open again. The triggered-check picker runs alongside the first check
-//   run. Reviewers name in-repo probe files zz_*; snapshots leave them out and the
-//   checks runner doesn't count their failures. Without a base checkout (it fails,
-//   parallel builds, a new project) the order is 0.7.8's. In 0.7.8 the base
-//   comparison (3.1 min on comp0), the first and second check runs (2.4 to 3.0 min
-//   each) and the triggered-check pick all sat on the critical path; every full
-//   check run in the 11 builds of 0.7.7 and 0.7.8 passed first time.
+//   main checkout, so steps that used to wait for each other run at once on one
+//   snapshot read by its hash: after the simplifier, the first check run, the
+//   triggered-check pick and then the reviewer and the base comparison (its base
+//   side probed in the base checkout), and the final read. They count only if those
+//   checks pass; otherwise they are set aside and 0.7.8's order runs. Review round 2
+//   runs its checks and reviewer at once on the fixed tree. Reviewers name in-repo
+//   probe files zz_*; snapshots leave them out and the checks runner doesn't count
+//   their failures. Without a base checkout (it fails, parallel builds, a new
+//   project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1 min on comp0),
+//   the first and second check runs (2.4 to 3.0 min each) and the triggered-check
+//   pick all sat on the critical path; every full check run in the 11 builds of
+//   0.7.7 and 0.7.8 passed first time.
+// - The final read runs with the first review, not the second, so fix round 1 gets
+//   every finding (reviewer, base comparison, final read) at once and review round
+//   2 checks the final read's items too (one not done is blocking). A round 2 with
+//   nothing blocking and passing checks ends the run done after one fix round; only
+//   otherwise does the last fix round run, on round 2's blocking findings and failing
+//   checks, and back-to-green then goes to the tree before fix round 1 with all of
+//   its items open again. In every 0.7.7 and 0.7.8 build the final read sent back 2
+//   to 6 items after the second review, so a second fix round that no reviewer saw
+//   (about 5 to 8 min plus a check run on comp0) ran every time. This replaces
+//   0.7.8's final read alongside the second review.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
