@@ -1,5 +1,5 @@
 // Dry-run workflow.js with stub agents, in seconds and for free. Usage: node wf_dryrun.js <workflow.js> [scenario]
-// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume nobase nobaserevert r2fail probes lintrepair
+// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume nobase nobaserevert r2fail probes lintrepair nobaselint
 const fs = require('fs')
 const src = fs.readFileSync(process.argv[2], 'utf8').replace(/^export const meta/m, 'const meta')
 const scenario = process.argv[3] || 'happy'
@@ -49,7 +49,8 @@ async function agent(prompt, o = {}) {
   const NOBASE = scenario.startsWith('nobase')
   if (l === 'base checkout' && !(prompt.includes('never from the network') && prompt.includes('du -sh'))) throw new Error('base checkout may install from the network or reports no size')
   if (l === 'base checkout') return NOBASE ? { ok: false, path: '', size: '', error: 'no offline cache' } : { ok: true, path: '/t/base', size: '1.2G', error: '' }
-  const baseMade = calls.includes('base checkout') && !NOBASE
+  // Made, and not yet removed by an earlier call (it goes alongside the last fix round).
+  const baseMade = calls.includes('base checkout') && !NOBASE && !calls.slice(0, -1).includes('remove base checkout')
   // With a base checkout nobody takes the change out of the main checkout: agents running alongside each other rely on it.
   if (baseMade && (l === 'base comparison' || l.startsWith('reviewer') || l.startsWith('checks')) && prompt.includes('git apply -R')) throw new Error(`${l} takes the change out of the shared checkout`)
   if (baseMade && (l === 'base comparison' || l === 'reviewer' || l.startsWith('reviewer round')) && !prompt.includes('/t/base')) throw new Error(`${l} is not told about the base checkout`)
@@ -88,7 +89,7 @@ async function agent(prompt, o = {}) {
     const n = checkN + Number(process.env.CHK_SHIFT || 0)
     const fail = (scenario === 'revert' && n >= 2) || (scenario === 'buildfail' && n <= 2) || (scenario === 'blockedfirst' && checkN === 1) || (scenario === 'blockedred' && n === 2) || (scenario === 'nobaserevert' && n >= 2) || (scenario === 'r2fail' && n === 2)
     return {
-      results: scenario === 'lintrepair' && checkN === 3
+      results: (scenario === 'lintrepair' && checkN === 3) || (scenario === 'nobaselint' && (checkN === 2 || checkN === 3))
         ? [{ command: 'test', passed: true, failing_lines: '', not_the_change: '' }, { command: 'lint', passed: false, failing_lines: 'warning: unused x', not_the_change: '' }]
         : [{ command: 'test', passed: !fail, failing_lines: fail ? 'x failed' : '', not_the_change: '' }],
       tree: fail ? 'BAD' : (l.includes('build-1') ? 'T1' : l.includes('build-2') ? 'T2' : 'T' + checkN), changed_lines: l.includes('build-1') ? 50 : 40,
@@ -144,6 +145,8 @@ const EXPECT = {
   probes: { outcome: 'done', result: { mergeable: true, fix_rounds: 1 }, calls: ['checks 1', 'reviewer', 'base comparison', 'checks 2', 'implementor fix 1', 'snapshot for review round', 'checks 3', 'reviewer round 2', 'checks 4'] },
   // Only a quick check (lint) fails after the last round: one narrow repair outside the round count, not back-to-green.
   lintrepair: { outcome: 'done', result: { mergeable: true, fix_rounds: 2 }, calls: ['implementor fix 2', 'checks 3', 'implementor check repair', 'checks 4'], never: ['back to last passing tree'] },
+  // The serial path (no base checkout): fix 1 and fix 2 leave only a quick check failing; the repair runs before back-to-green.
+  nobaselint: { calls: ['implementor fix 1', 'checks 2', 'implementor fix 2', 'checks 3', 'implementor check repair', 'checks 4', 'reviewer round 3', 'final read'], never: ['back to last passing tree'] },
   r2fail: { outcome: 'done', result: { mergeable: true }, calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'implementor fix 2', 'checks 3'], never: ['back to last passing tree'] },
   criteria: { outcome: 'criteria ready', calls: ['criteria', 'checks catalog'], never: ['investigator', 'implementor'] },
   parallel: { outcome: 'done', calls: ['parallel checkouts', 'implementor 1 of 2', 'reviewer, build 1', 'apply build 2', 'remove checkouts'] },
@@ -159,7 +162,7 @@ const EXPECT = {
   // The first review runs alongside checks 1 and is set aside when they fail; it runs again once they pass.
   buildfail: { calls: ['simplifier', 'checks 1', 'reviewer', 'base comparison', 'revert simplifier', 'checks 2', 'implementor fix 1', 'checks 3', 'reviewer', 'base comparison', 'final read'] },
   // Review round 2 still blocks: the last fix round, unreviewed, then the checks.
-  stillopen: { outcome: 'done', result: { fix_rounds: 2 }, calls: ['final read', 'implementor fix 1', 'reviewer round 2', 'implementor fix 2', 'checks 3'] },
+  stillopen: { outcome: 'done', result: { fix_rounds: 2 }, calls: ['final read', 'implementor fix 1', 'reviewer round 2', 'implementor fix 2', 'remove base checkout', 'checks 3'] },
   steer: { outcome: 'stopped by the user', never: ['implementor fix 2'] },
   pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 1', 'checks 2'] },
   // An implementor that sets a criteria-step line aside under RANKING doesn't stop for a ruling; the line reaches the reviewers and the report.
