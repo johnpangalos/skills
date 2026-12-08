@@ -490,8 +490,9 @@ if (opts.setup !== undefined) {
         'says where it says, and where it is silent, each part is read on its own (a bad part is skipped and later valid parts still count) ' +
         'unless the repo already rejects such input. Give a hostile input with the invalid part placed before a valid one, so a parser that ' +
         'stops at the first bad part fails it; and where a special value (a wildcard, a keyword) has a meaning, one where it is only the start of a longer, invalid value. ' +
-        'Where it lets one thing be written in several equivalent forms (letter case, spelling, encoding, order) and the code may receive ' +
-        'a form other than the usual one, give a hostile input in that other form.',
+        'For each value the change reads from what other code or the caller wrote (a field, key, option or name), where the platform ' +
+        'treats several spellings of it as the same (letter case, normalization) and a caller can write one the usual accessor would ' +
+        'not produce, a hostile input writes it that way and the change must still see it.',
       "2a. Routes. Rule out a way of building it (an API, a dependency, reading a library's private state, patching shared or global code, " +
         "a new public option) only where the request, the project file or the repo's own docs rule it out, or where a criterion's hostile " +
         'input shows it fails, and give that source; that it seems fragile or unusual is not a source. For every approach you rule out, name under constraints a route that meets every criterion, ' +
