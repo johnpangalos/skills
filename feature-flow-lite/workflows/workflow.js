@@ -172,13 +172,20 @@ export const meta = {
 //   the criteria don't ask for; (2) rules the repo writes down; (3) every other
 //   line, which the criteria step added on its own judgment. A rank-3 line that
 //   conflicts with a higher one, or misstates what the code does today, is set
-//   aside without stopping and listed in set_aside; set-aside lines ride with the
-//   user's notes into every later step (a reviewer marks a wrong one blocking),
-//   the result and the run summary. An implementor blocks only on lines of the
-//   same rank or no route. Three of 0.7.8's five rulings (a wrong "as today"
-//   claim, a scope line against an unchanged user of a shared part, a criteria
-//   constraint against a criterion) were decided by exactly this ranking, each a
-//   ruling plus a resume of 3 to 6 min.
+//   aside without stopping and listed in set_aside, quoted as written; set-aside
+//   lines ride with the user's notes into every later step (a reviewer marks a
+//   wrong one blocking), the result and the run summary. An implementor blocks
+//   only on lines of the same rank or no route. Three of 0.7.8's five rulings (a
+//   wrong "as today" claim, a scope line against an unchanged user of a shared
+//   part, a criteria constraint against a criterion) were decided by exactly this
+//   ranking, each a ruling plus a resume of 3 to 6 min; the first 0.7.9 chi build
+//   set a wrong "as today" line aside the same way and paid no ruling. Only a
+//   criteria or constraint line can be set aside, never a finding from a reviewer,
+//   the base comparison or the final read: the script checks each set_aside entry
+//   against the current lists, and one that quotes neither goes to
+//   declined_findings (a note, the result, and a run-summary section) instead.
+//   That first chi build's last, unreviewed fix round had set aside a reviewer's
+//   reproduced base difference and the run ended done.
 // - Fix rounds may edit a test a reviewer named where that finding asks; they must
 //   not weaken or delete it. 0.7.8's "don't edit a test the reviewer named"
 //   stopped a fix round whose finding asked for that edit (a ruling and a 2.7 min
