@@ -118,6 +118,15 @@ export const meta = {
 // - The dry run (evals/harness/wf_dryrun.js) checks each scenario's outcome and the
 //   steps it must and must not reach, so a path that stops being reached fails
 //   flowcheck; 0.7.7's check-run cut had moved four scenarios off their paths unseen.
+//
+// What changed in 0.7.9. 0.7.8 fixed the criteria (every set named its routes and
+// stated platform rules right; comp0 probes 20, 20, 20) but cost more than 0.7.7:
+// $3.59 and 48 min a comp0 build, $2.01 and 29 min on chi-etag, against the skill's
+// $2.04 and 35 min on comp0. Most of the extra was 5 rulings in 5 builds, each a
+// ruling plus a resumed implementor (3 to 6 min), four of them avoidable, and Opus
+// volume (about $2.70 of the $3.59). 0.7.9 aims at time and cost with the quality
+// floors held. Each change below is general, not tied to a task:
+// - (to be filled in as changes land)
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
