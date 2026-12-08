@@ -70,6 +70,9 @@ async function agent(prompt, o = {}) {
   // With a base checkout nobody takes the change out of the main checkout: agents running alongside each other rely on it.
   if (baseMade && (l === 'base comparison' || l.startsWith('reviewer') || l.startsWith('checks')) && prompt.includes('git apply -R')) throw new Error(`${l} takes the change out of the shared checkout`)
   if (baseMade && (l === 'base comparison' || l === 'reviewer' || l.startsWith('reviewer round')) && !prompt.includes('/t/base')) throw new Error(`${l} is not told about the base checkout`)
+  // Whatever an agent copies into the base checkout (a probe, or a new test run against the old code) leaves with it: the base comparison
+  // that runs there at the same time must see the base tree as it was.
+  if (baseMade && (l === 'reviewer' || l.startsWith('reviewer round')) && !prompt.includes('delete every file you added there')) throw new Error(`${l} is not told to leave the base checkout as it was`)
   if (!baseMade && l === 'base comparison' && !prompt.includes('git apply -R')) throw new Error('base comparison without a base checkout lacks the base-tree route')
   if (baseMade && l.startsWith('checks') && !prompt.includes('zz_*')) throw new Error(`${l} runs beside reviewers but isn't told their zz_* probe files aren't the change`)
   if (l === 'snapshot after simplifier') return { tree: 'T' + (checkN + 1), did: 'ok' }

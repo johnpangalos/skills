@@ -1611,7 +1611,9 @@ const shared = () =>
       'it, or edit its files (to break the code, edit a copy); name any probe file you put in the repo zz_<something> and delete it ' +
       `before you finish. The code as it was before the change is checked out at ${baseDir}, its dependencies installed: to see how ` +
       'something behaved before, or whether a test fails without the change, copy the probe or test to the same path there and run it ' +
-      `there; when done, delete your zz_ files there and put back any file you overwrote (\`git -C "${baseDir}" checkout -- <path>\`).`
+      `there. Copy in only probes and tests, never a source file of the change. When done, delete every file you added there (zz_ ` +
+      `probes and any test you copied in) and put back any file you overwrote (\`git -C "${baseDir}" checkout -- <path>\`): the next ` +
+      'agent there must find the base tree as it was.'
     : ''
 const firstReviewer = () =>
   agent(handoff('reviewer', [`THE CHANGE: \`${diffSince(base)}\``, shared()]), {
