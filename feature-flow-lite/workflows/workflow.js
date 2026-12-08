@@ -1524,6 +1524,12 @@ const shared = () =>
       'something behaved before, or whether a test fails without the change, copy the probe or test to the same path there and run it ' +
       `there; when done, delete your zz_ files there and put back any file you overwrote (\`git -C "${baseDir}" checkout -- <path>\`).`
     : ''
+// Round-2 reviewers in RC0/RC1 comp0 redid round 1's sweep (12-16 probe runs, 5.8 and 8.7 min against
+// 3.3-4.2 in 0.7.8), on the critical path. Round 1 already covered the code the round didn't touch.
+const ROUND2_SCOPE =
+  'ROUND 2 SCOPE: the first review already probed every criterion, hostile input, triggered check and checklist item on this ' +
+  'change. In this round: for each item below, re-run the probe behind it, or check it by reading the round\'s hunks where it has ' +
+  'none; then red-team only what those hunks change. Don\'t redo the full sweep for code the round didn\'t touch.'
 const firstReviewer = () =>
   agent(handoff('reviewer', [`THE CHANGE: \`${diffSince(base)}\``, shared()]), {
     ...ROLES.reviewer,
@@ -1757,6 +1763,7 @@ while ((blocking.length > 0 || sendBack.length > 0) && !blocked && !stopRequeste
   const reviewRound = () => agent(
     handoff('reviewer', [
       `ROUND 2: review only the hunks that changed: \`${diffSince(before)}\`. The whole change: \`${diffSince(base)}\`.`,
+      ROUND2_SCOPE,
       sent.length ? `YOUR EARLIER BLOCKING FINDINGS: (re-run the probe behind each, on the base tree too for a base comparison one${baseDir ? ', in the base checkout' : ''}; say which now pass)\n${sent.map(b => `- ${b}`).join('\n')}` : '',
       sentFinal.length ? `ALSO SENT TO FIX ROUND 1, from a maintainer's read of the whole change: (check each was done; one that wasn't is [blocking])\n${sentFinal.map(b => `- ${b}`).join('\n')}` : '',
       'One that still reproduces stays [blocking], however defensible the new behavior looks: only the acceptance criteria and the ' +
