@@ -1291,7 +1291,8 @@ async function finish(outcome, extra) {
     for_the_main_conversation:
       `Tell the user first: "${state.text}" ` +
       (extra.rejected_change ? 'Say that the rejected change can be brought back with rejected_change.bring_back. ' : '') +
-      'Relay this report to the user and stop. Edit no file and run no fix yourself, whatever the outcome and however small ' +
+      'Relay this report to the user and stop. Everything to relay is in this result: run no command and read no file to check it ' +
+      '(the checks, the reviews and the final read did). Edit no file and run no fix yourself, whatever the outcome and however small ' +
       'the fix looks: an edit here skips the tests-first build, the checks and the review. List what is open' +
       (question ? `, ask the user "${question}"` : '') +
       ', and offer another run of the workflow with the answer added to the request. For a question about why the run did ' +
