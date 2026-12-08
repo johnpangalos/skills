@@ -106,6 +106,13 @@ def command(scenario, arm, prompt):
     prefix = {"plugin": f"/{name}:{name} ", "project": f"/{name} "}.get(arm["skill"], "")
     if arm.get("command"):  # another of the plugin's commands, e.g. its named workflow
         prefix = f"/{name}:{arm['command']} "
+    if arm.get("criteria_only"):  # the workflow's criteria step alone: seconds of Haiku, one Opus call
+        prefix = ""
+        prompt = (
+            f"Run the workflow `{name}:workflow` with the Workflow tool, passing args as the JSON object "
+            '{"request": <the request below, verbatim>, "mode": "criteria"}. Don\'t edit any file. '
+            "When it returns, print its result object as JSON and stop.\n\nRequest:\n\n" + prompt
+        )
     plugin = ["--plugin-dir", str(arm["source"])] if arm["skill"] == "plugin" else []
     for other in arm.get("also_sources", ()):  # plugins the arm's skill hands off to
         plugin += ["--plugin-dir", str(other)]
@@ -163,10 +170,27 @@ def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
     }, indent=2))
     if "Background tasks still running" in (run_dir / "stderr.txt").read_text(errors="replace"):
         print(f"WARNING {scenario['id']} {arm_name} rep {rep}: background agents were stopped before they finished", flush=True)
+    if arm.get("criteria_only"):
+        return criteria_result(run_dir, scenario, arm_name, rep)
     result = grade.grade(run_dir, scenario, arm)
     summary = result["summary"]
     print(f"{scenario['id']:<22} {arm_name:<12} rep {rep}: {summary['passed']}/{summary['total']} checks, ${result['metrics']['cost_usd']}", flush=True)
     return scenario["id"], arm_name, result
+
+
+def criteria_result(run_dir, scenario, arm_name, rep):
+    """A criteria-only run: keep the criteria the workflow returned and the run's cost; nothing to grade."""
+    cost, text = None, ""
+    for line in (run_dir / "trace.jsonl").read_text(errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") == "result":
+            cost, text = event.get("total_cost_usd"), event.get("result") or ""
+    (run_dir / "criteria.md").write_text(text)
+    print(f"{scenario['id']:<22} {arm_name:<12} rep {rep}: criteria only, ${cost}", flush=True)
+    return None
 
 
 def summarize(out, results):
@@ -211,6 +235,9 @@ def main():
     parser.add_argument("-j", "--jobs", type=int, default=1, help="runs in parallel (they share one rate limit)")
     parser.add_argument("-o", "--out", type=pathlib.Path, default=HERE / "results" / time.strftime("%Y%m%d-%H%M%S"))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--local-arm", metavar="NAME=BASE", action="append", default=[],
+                        help="add arm NAME: a copy of arm BASE that loads the skill from this working tree (no ref)")
+    parser.add_argument("--criteria-only", action="store_true", help="run only the workflow's criteria step (workflow arms)")
     parser.add_argument("--regrade", type=pathlib.Path, metavar="DIR", help="re-grade every run under a results dir and rewrite its summary")
     args = parser.parse_args()
     args.out = args.out.resolve()
@@ -224,6 +251,12 @@ def main():
         summarize(args.regrade, results)
         return
 
+    for spec in args.local_arm:
+        name, base = spec.split("=", 1)
+        config["arms"][name] = {k: v for k, v in config["arms"][base].items() if k != "ref"}
+    if args.criteria_only:
+        for name in args.arms.split(","):
+            config["arms"][name]["criteria_only"] = True
     for name in args.arms.split(","):
         arm = config["arms"][name]
         if arm["skill"]:
@@ -247,7 +280,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [pool.submit(run_one, args.out, s, an, a, rep, p, args.dry_run) for s, an, a, rep, p in jobs]
         results = [f.result() for f in futures]
-    if not args.dry_run:
+    if not args.dry_run and not args.criteria_only:
         summarize(args.out, [r for r in results if r])
 
 
