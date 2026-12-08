@@ -328,8 +328,16 @@ const RULING = {
         'False when the tree as the implementor left it already meets this ruling (it keeps that code and only a criteria or constraint line is ' +
         'rewritten); true when the implementor must change a file.',
     },
-    acceptance_criteria: { type: 'string', description: 'The full list again, any losing line rewritten; every other line unchanged.' },
-    constraints: { type: 'string', description: 'The full constraints again, any line this ruling lifts or narrows rewritten or removed; every other line unchanged.' },
+    // Empty when unchanged: re-emitting both lists cost each ruling ~2.5k Opus output tokens (~25 s) even when no line changed.
+    acceptance_criteria: {
+      type: 'string',
+      description: 'Empty if this ruling rewrites no criterion (the current list stays). Otherwise the full list again, any losing line rewritten; every other line unchanged.',
+    },
+    constraints: {
+      type: 'string',
+      description:
+        'Empty if this ruling lifts or narrows no constraint (the current ones stay). Otherwise the full constraints again, any line it lifts or narrows rewritten or removed; every other line unchanged.',
+    },
     question: { type: 'string', description: 'When not decided: the one question for the user. Empty otherwise.' },
   },
   required: ['decided', 'ruling', 'edits_needed', 'acceptance_criteria', 'constraints', 'question'],

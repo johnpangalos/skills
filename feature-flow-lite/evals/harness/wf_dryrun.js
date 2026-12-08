@@ -46,7 +46,8 @@ async function agent(prompt, o = {}) {
   if (l.startsWith('ruling') && scenario === 'ruled') {
     // The ruling sees the constraints and what the implementor was sent, and may lift a constraint.
     if (!prompt.includes('CONSTRAINTS:\nc') || !prompt.includes('r-bug')) throw new Error('ruling prompt lacks the constraints or the findings sent')
-    return { decided: true, ruling: 'take route R', acceptance_criteria: '- a', constraints: 'c-lifted', question: '' }
+    // A ruling that rewrites no criterion returns them empty; the current list stays.
+    return { decided: true, ruling: 'take route R', acceptance_criteria: '', constraints: 'c-lifted', question: '' }
   }
   if (l.startsWith('ruling') && (scenario === 'noedit' || scenario === 'emptyresume')) {
     return { decided: true, ruling: 'take route R', edits_needed: scenario === 'emptyresume', acceptance_criteria: '- a', constraints: 'c-lifted', question: '' }
@@ -54,6 +55,7 @@ async function agent(prompt, o = {}) {
   if (l.startsWith('ruling')) return { decided: false, ruling: '', acceptance_criteria: '', constraints: '', question: 'which?' }
   if (l === 'implementor fix 1' && scenario === 'ruled') return res('blocked')
   if (l.endsWith('after ruling') && !(prompt.includes('CONSTRAINTS: c-lifted') && prompt.includes('take route R'))) throw new Error('resumed implementor lacks the ruling or its constraints')
+  if (l.endsWith('after ruling') && !prompt.includes('ACCEPTANCE CRITERIA:\n- a')) throw new Error('resumed implementor lost the criteria an empty ruling list should keep')
   if (l === 'implementor after ruling' && scenario === 'noedit') {
     // The ruling kept the tree as it was: the resume is told to check and return at once.
     if (!prompt.includes('change nothing and return status pass at once')) throw new Error('no-edit resume lacks the return-at-once line')
