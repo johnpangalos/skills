@@ -244,7 +244,7 @@ const RUNNER = { model: 'haiku', effort: 'low' }
 // and the final read, and a probe must never land in a tree the run hands on.
 const SNAPSHOT =
   't=$(mktemp) && { cp "$(git rev-parse --git-path index)" "$t" 2>/dev/null || rm -f "$t"; } && ' +
-  `GIT_INDEX_FILE="$t" git add -A -- . ':(exclude,glob)**/zz_*' && GIT_INDEX_FILE="$t" git write-tree; rm -f "$t"`
+  `GIT_INDEX_FILE="$t" git add -A -- . ':(exclude,glob)**/zz_*' ':(exclude,glob)**/zz_*/**' && GIT_INDEX_FILE="$t" git write-tree; rm -f "$t"`
 const diffSince = tree => `git diff ${tree} "$(${SNAPSHOT})"`
 
 // ---- Schemas -------------------------------------------------------------
@@ -415,6 +415,10 @@ const CHECK_RUN = {
     changed_lines: { type: 'number', description: 'Insertions plus deletions from the shortstat command; 0 if none.' },
     steer_text: { type: 'string', description: 'The steer file\'s whole text, word for word; empty if there was none.' },
     steer_stop: { type: 'boolean', description: 'True only if the steer file asks the run to stop.' },
+    probes_in_the_way: {
+      type: 'boolean',
+      description: "True if a reviewer's zz_* probe file stopped a package or suite from building or running, so tests of its own did not run.",
+    },
   },
   required: ['results', 'tree', 'changed_lines', 'steer_text', 'steer_stop'],
 }
@@ -994,7 +998,8 @@ async function runChecks(phaseName, dir) {
       'For a failing command, quote only the failing lines, at most about 20.',
       baseDir && !dir
         ? "Reviewers run probes in this checkout while you work; their files are named zz_*. They are not this change: a failure that " +
-          'names only zz_* files does not count (list it under not_the_change), and never edit, move or delete them.'
+          'names only zz_* files does not count (list it under not_the_change), and never edit, move or delete them. But if a zz_* file ' +
+          'stopped a whole package or suite from building or running, so its other tests did not run, set probes_in_the_way to true.'
         : '',
       'A test run can fail for reasons that are not this change: a machine under load, a test killed for memory, a failure already on the base commit. ' +
         'So for a failing test command, re-run only its failing test files, alone, once. For any that still fail, run them again on the base tree: ' +
@@ -1032,7 +1037,7 @@ async function runChecks(phaseName, dir) {
     .map(r => `${r.command}\n${r.failing_lines}`)
     .join('\n\n')
   history.push(`checks ${checkRuns}${dir ? ` in ${dir}` : ''}: ${failing === '' ? 'pass' : `fail: ${failing.slice(0, 300)}`}`)
-  return { passed: failing === '', failing, tree: result.tree.trim(), changed: result.changed_lines }
+  return { passed: failing === '', failing, tree: result.tree.trim(), changed: result.changed_lines, probesInTheWay: result.probes_in_the_way === true }
 }
 
 // Checks, and failing checks back to the implementor while fix rounds are left.
@@ -1364,7 +1369,8 @@ const shared = () =>
     ? 'SHARED CHECKOUT: another agent runs probes or checks in this checkout at the same time. Never take the change out of it, stash ' +
       'it, or edit its files (to break the code, edit a copy); name any probe file you put in the repo zz_<something> and delete it ' +
       `before you finish. The code as it was before the change is checked out at ${baseDir}, its dependencies installed: to see how ` +
-      'something behaved before, or whether a test fails without the change, copy the probe or test to the same path there and run it there.'
+      'something behaved before, or whether a test fails without the change, copy the probe or test to the same path there and run it ' +
+      `there; when done, delete your zz_ files there and put back any file you overwrote (\`git -C "${baseDir}" checkout -- <path>\`).`
     : ''
 const firstReviewer = () =>
   agent(handoff('reviewer', [`THE CHANGE: \`${diffSince(base)}\``, shared()]), {
@@ -1456,6 +1462,11 @@ if (unchecked) {
     async () => (tree1 ? await finalRead(tree1, FIRST_ROUND_LINE) : undefined),
   ])
   checks = ran1 || { ...NO_CHECKS }
+  // A reviewer's probe kept part of the suite from running: run the checks again now that the reviewers are done.
+  if (checks.probesInTheWay && !stopRequested) {
+    note(`A reviewer's probe file kept part of checks ${checkRuns} from running, so they ran again after the review.`)
+    checks = await runChecks('Simplify')
+  }
   if (tree1 && checks.passed) {
     if (checks.tree && checks.tree !== tree1) note(`The tree moved while checks ${checkRuns} ran (${tree1} before, ${checks.tree} after); the run goes on from ${tree1}.`)
     checks = { ...checks, tree: tree1 }
@@ -1598,7 +1609,9 @@ while ((blocking.length > 0 || sendBack.length > 0) && !blocked && !stopRequeste
   // checks, review and final read all run at once on one snapshot. Failing checks join the findings
   // for the last fix round, and back-to-green then goes to the tree before this round.
   if (baseDir && fixRounds >= MAX_FIX_ROUNDS - 1 && !stopRequested) {
-    const snap = await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, {
+    const snap = await agent(
+      `Edit no file here. First put the base checkout back as it was, for the next reviewer: \`git -C "${baseDir}" checkout -- . && ` +
+        `git -C "${baseDir}" clean -fdq\` (installed dependencies stay: they are ignored). Then run this here and return its output as tree:\n${SNAPSHOT}`, {
       ...RUNNER,
       label: 'snapshot for review round',
       phase: 'Review',
@@ -1611,7 +1624,11 @@ while ((blocking.length > 0 || sendBack.length > 0) && !blocked && !stopRequeste
         reviewRound,
         ...(finalEarly ? [] : [() => finalRead(tree, sentLine)]),
       ])
-      const c = ran3 || { ...NO_CHECKS }
+      let c = ran3 || { ...NO_CHECKS }
+      if (c.probesInTheWay && !stopRequested) {
+        note(`A reviewer's probe file kept part of checks ${checkRuns} from running, so they ran again after the review.`)
+        c = await runChecks('Review')
+      }
       if (c.tree && c.tree !== tree) note(`The tree moved while checks ${checkRuns} ran (${tree} before, ${c.tree} after); the run goes on from ${tree}.`)
       checks = { ...c, tree }
       review = r
