@@ -1,5 +1,5 @@
 // Dry-run workflow.js with stub agents, in seconds and for free. Usage: node wf_dryrun.js <workflow.js> [scenario]
-// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten
+// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume
 const fs = require('fs')
 const src = fs.readFileSync(process.argv[2], 'utf8').replace(/^export const meta/m, 'const meta')
 const scenario = process.argv[3] || 'happy'
@@ -27,19 +27,39 @@ async function agent(prompt, o = {}) {
   if (firstBuildCall && !prompt.includes('stop with status blocked')) throw new Error(`${l} lacks the no-route line`)
   if (!firstBuildCall && prompt.includes('stop with status blocked')) throw new Error(`${l} got the first build's no-route line`)
   if (l === 'simplifier' && !prompt.includes('Tests count too')) throw new Error('simplifier lacks the tests line')
+  // Every implementor call gets the request and the ranking, so it settles a criteria-step line against the request itself; reviewers don't.
+  if (l.startsWith('implementor') && !(prompt.includes('RANKING:') && prompt.includes('REQUEST:'))) throw new Error(`${l} lacks the RANKING line or the request`)
+  if (l.startsWith('reviewer') && prompt.includes('RANKING:')) throw new Error(`${l} got the implementor's RANKING line`)
+  // A fix round may edit a test a reviewer named where the finding asks; it must not weaken or delete it.
+  if (/^implementor fix \d+$/.test(l) && !firstFixFromChecks(prompt) && !prompt.includes("Don't weaken or delete a test a reviewer named")) throw new Error(`${l} lacks the named-test line`)
+  if (prompt.includes('or a test the reviewer named') || prompt.includes('or a test a reviewer named')) throw new Error(`${l} still forbids editing a named test`)
+  // A ruling in the last fix round (nothing reviews after it) prefers the smallest route; earlier ones don't get that line.
+  if (l.startsWith('ruling') && (o.phase === 'Final read') !== prompt.includes('This is the last fix round')) throw new Error(`${l} in phase ${o.phase}: last-round line wrong`)
+  // Lines an implementor set aside reach every later reviewer.
+  if (scenario === 'setaside' && l.startsWith('reviewer') && !prompt.includes('LINES THE IMPLEMENTOR SET ASIDE')) throw new Error(`${l} lacks the set-aside lines`)
   if (l === 'investigator') return { ...res(), conventions: ['conv'] }
   if (l === 'criteria') return scenario === 'pfwritten' ? { ...SETUP, project_file: { written: true, lines_added: ['Kind: k'] } } : SETUP
   if (l === 'parallel checkouts') return scenario === 'noworktree' ? { ok: false, dirs: [], error: 'boom' } : { ok: true, dirs: ['/t/a/build-1', '/t/b/build-2'], error: '' }
-  if (l === 'implementor' && scenario === 'blockedfirst') return res('blocked')
+  if (l === 'implementor' && (scenario === 'blockedfirst' || scenario === 'noedit' || scenario === 'emptyresume')) return res('blocked')
+  if (l === 'implementor' && scenario === 'setaside') return { ...res(), set_aside: ['c | gave way to: do x | why: w'] }
   if (l === 'implementor fix 1' && (scenario === 'blockedfix' || scenario === 'blockedred' || CLEAN)) return res('blocked')
   if (l.startsWith('ruling') && scenario === 'ruled') {
     // The ruling sees the constraints and what the implementor was sent, and may lift a constraint.
     if (!prompt.includes('CONSTRAINTS:\nc') || !prompt.includes('r-bug')) throw new Error('ruling prompt lacks the constraints or the findings sent')
     return { decided: true, ruling: 'take route R', acceptance_criteria: '- a', constraints: 'c-lifted', question: '' }
   }
+  if (l.startsWith('ruling') && (scenario === 'noedit' || scenario === 'emptyresume')) {
+    return { decided: true, ruling: 'take route R', edits_needed: scenario === 'emptyresume', acceptance_criteria: '- a', constraints: 'c-lifted', question: '' }
+  }
   if (l.startsWith('ruling')) return { decided: false, ruling: '', acceptance_criteria: '', constraints: '', question: 'which?' }
   if (l === 'implementor fix 1' && scenario === 'ruled') return res('blocked')
   if (l.endsWith('after ruling') && !(prompt.includes('CONSTRAINTS: c-lifted') && prompt.includes('take route R'))) throw new Error('resumed implementor lacks the ruling or its constraints')
+  if (l === 'implementor after ruling' && scenario === 'noedit') {
+    // The ruling kept the tree as it was: the resume is told to check and return at once.
+    if (!prompt.includes('change nothing and return status pass at once')) throw new Error('no-edit resume lacks the return-at-once line')
+    return { ...res(), files_touched: [] }
+  }
+  if (l === 'implementor after ruling' && scenario === 'emptyresume') return { ...res(), files_touched: ['none'] }
   if (l.startsWith('implementor')) return res()
   if (l.startsWith('checks')) {
     checkN++
@@ -79,6 +99,8 @@ async function agent(prompt, o = {}) {
   if (l.startsWith('revert') || l.startsWith('back to')) return { tree: prompt.match(/back to tree (\S+),/)[1], did: 'ok' }
   return 'done'
 }
+// A fix round sent only failing checks (no review findings) need not carry the named-test line.
+function firstFixFromChecks(prompt) { return prompt.includes('FAILING CHECKS:') && !prompt.includes('BLOCKING FINDINGS') }
 async function parallel(ts) { return Promise.all(ts.map(t => t().catch(e => { console.error('thunk', e); return null }))) }
 // What each scenario must do, so a path that stops being reached fails flowcheck instead of passing quietly
 // (0.7.7's one-check-run cut had left revert, steer and blockedred off their paths). outcome: the result's
@@ -101,6 +123,12 @@ const EXPECT = {
   stillopen: { calls: ['reviewer round 2', 'final read', 'implementor fix 2'] },
   steer: { outcome: 'stopped by the user', never: ['final read'] },
   pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 2'] },
+  // An implementor that sets a criteria-step line aside under RANKING doesn't stop for a ruling; the line reaches the reviewers and the report.
+  setaside: { outcome: 'done', has: ['set_aside'], calls: ['implementor', 'simplifier', 'reviewer'], never: ['ruling 1'] },
+  // A ruling that needs no edit: the resume checks and returns; no second ask for an empty files_touched.
+  noedit: { outcome: 'done', calls: ['implementor', 'ruling 1', 'implementor after ruling', 'simplifier'], never: ['implementor after ruling, again'] },
+  // A resume that returns pass touching no file after a ruling that asked for edits is asked once more.
+  emptyresume: { outcome: 'done', calls: ['implementor', 'ruling 1', 'implementor after ruling', 'implementor after ruling, again', 'simplifier'] },
   ruled: { outcome: 'done', calls: ['implementor fix 1', 'ruling 1', 'implementor fix 1 after ruling', 'checks 2', 'reviewer round 2', 'final read'] },
 }
 function expectFailures(r) {
