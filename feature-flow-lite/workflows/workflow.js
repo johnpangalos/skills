@@ -411,8 +411,10 @@ if (opts.setup !== undefined) {
         'of a case outside the usual set. Take each rule from what the specification says, no wider and no narrower; add no rule it does not state. ' +
         'A library or framework in between that handles the feature more narrowly (on one platform, for a few element types, for the common ' +
         "form) is a fact about that library for files, not the rule: the criterion is the specification's rule unless the request asks for the library's. " +
-        'Where the specification says what happens to an invalid or malformed part of an input (that part skipped and the rest still used, ' +
-        'or the whole input rejected), say which in the criterion and give a hostile input with the invalid part placed before a valid one. ' +
+        'Where an input is a list or another compound value, say what an invalid or malformed part does to the rest: what the specification ' +
+        'says where it says, and where it is silent, each part is read on its own (a bad part is skipped and later valid parts still count) ' +
+        'unless the repo already rejects such input. Give a hostile input with the invalid part placed before a valid one, so a parser that ' +
+        'stops at the first bad part fails it; and where a special value (a wildcard, a keyword) has a meaning, one where it is only the start of a longer, invalid value. ' +
         'Where it lets one thing be written in several equivalent forms (letter case, spelling, encoding, order) and the code may receive ' +
         'a form other than the usual one, give a hostile input in that other form.',
       "2a. Routes. Rule out a way of building it (an API, a dependency, reading a library's private state, patching shared or global code, " +
