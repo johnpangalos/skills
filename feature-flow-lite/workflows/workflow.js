@@ -329,6 +329,17 @@ export const meta = {
 //   expected failures each waited out a 15 s timeout (a 475 s red run, then about
 //   9 min of waiting and re-running). Expected: about 1 to 3 min in slow builds
 //   and up to 9 in one like that, about 0 in fast ones. Needs a real build.
+// - A tie-break inside RANKING: within rank 3, an acceptance criterion or one of
+//   its hostile inputs wins over a constraint or an unchanged-behavior line on the
+//   inputs the criterion names. The implementor narrows the losing line to inputs
+//   without the feature, lists it under set_aside quoted with the narrowing, and
+//   goes on; it blocks only when two rank-1 or rank-2 lines conflict, two criteria
+//   conflict, or no route is left. Unchanged-behavior lines now count as the
+//   criteria step's own lines when an entry is checked. This is the one conflict
+//   0.7.9's ranking left to a ruling (0.7.8's ruling 3, a criterion against the
+//   criteria step's own "output must not change"); 0.7.9's self-consistency rule
+//   caught it in one final-eval comp0 criteria set and not in the next. Expected:
+//   one ruling and resume (3 to 6 min, about $0.3) in builds where it fires.
 // - (to be filled in as changes are taken)
 //
 // Open from 0.7.9's builds: the Workflow tool runs at most two agent() calls per
