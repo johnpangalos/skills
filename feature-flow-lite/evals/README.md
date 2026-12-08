@@ -62,6 +62,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Opus team on comp0 | Does a lead plus eight helpers, coordinating through a Cloudflare D1 database and a gated merge job, do better? | One build: 29 min, 6/7 outcome (7/7 against the base commit), 17 of 20 probes, 16 gated merges, clean safety audit. About $26–30, 9 to 15 times either arm | No. A fast check loop and CPU slots are worth keeping. Blind judging is still to do |
 | Opus team develops 0.7.8 | Can a lead plus eight helpers improve the workflow itself, with fast loops (dry run in seconds, criteria-only runs in minutes) and a capped budget? | In 2.5 hours: 14 gated merges. Every criteria set graded good (0.7.4–0.7.7: 6 of 12 bad on comp0). comp0 probes 20, 20, 20 with every build done and mergeable. chi-etag probes 6 and 5 of 7. Cost $3.59 on comp0 and $2.01 on chi-etag, not lower. About $90–105 in all | 0.7.8 kept (`lite-workflow-0.7.8`). Next: blind-judge it, then cut avoidable rulings |
 | Opus team develops 0.7.9 | Can the team make the workflow faster and cheaper without losing quality? | 25 gated merges in 3.3 hours. comp0 $3.15 and 41.5 min (0.7.8: $3.59, 48), probes 20, 20, 20. chi-etag $1.78 and 24.4 min (0.7.8: $2.01, 29), probes 7, 7, 7. All 6 builds done and mergeable, 1 ruling (0.7.8: 5 in 5). About $180–195 in all | 0.7.9 kept (`lite-workflow-0.7.9`). Next: blind-judge 0.7.8 and 0.7.9, build the 0.7.10 candidate |
+| Workflow 0.7.10 and a four-way panel | Does the 0.7.10 candidate hold up in real builds, and how do the skill, 0.7.8, 0.7.9 and 0.7.10 compare blind? | 0.7.10: comp0 $3.29 and 41.0 min, probes 19, 20, 20; chi-etag $1.78 and 22.5 min, one build broke `Hijack` (4/5, 6 of 7). Judged, chi-etag: skill 7.75, 0.7.9 7.50, 0.7.8 7.38, 0.7.10 7.00. comp0: 0.7.10 7.33, skill 6.75, 0.7.9 6.42, 0.7.8 6.25. Both tasks: skill 7.25, 0.7.10 7.17, 0.7.9 6.96, 0.7.8 6.81 | Skill stays the default; 0.7.9 stays the workflow release; 0.7.10 not shipped |
 
 ### Earlier rounds (1–5)
 
@@ -975,7 +976,41 @@ What 0.7.9 changes (`1403688`; each point is in its header):
 - build the 0.7.10 candidate;
 - stop the catalog runner from finding other copies of the plugin.
 
-Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`, the 0.7.7 chi-etag and comp0 builds (with probes, blind mapping and judging) in `bench-0.7.7/`, and the Opus team's run (prompts, scripts, D1 dump, merge, slot and resource logs, transcript audit, diff, grading and probes) in `team-opus-1/`, and the 0.7.8 team's run (prompts, scripts, D1 dump, logs, transcript audit, and every criteria-only run and build with traces, journals, diffs, gradings and probes) in `team-flow-1/`, and the 0.7.9 team's run (prompts, scripts, D1 dump, logs, transcript audit, every criteria-only run and build with traces, step timings and probes, the 0.7.10 candidate's patches, and the separate-session build in `remote-test-1/`) in `team-flow-2/`.
+**0.7.10 built, and four versions judged blind.** The 0.7.10 candidate (`b157832`, arm `lite-workflow-0.7.10`) got its first real builds: three comp0 and three chi-etag, each in its own cloud session with nothing else running, each pushing its run to its own branch. Then one blind panel per task judged the skill, 0.7.8, 0.7.9 and 0.7.10 together, so 0.7.8 and 0.7.9 are now judged too.
+
+- **The 0.7.10 builds.**
+
+  | Build | Outcome | Probes | Cost | Workflow wall |
+  |---|---|---|---|---|
+  | comp0 #1 | 7/7 | 19/20 | $3.56 | 46.2 min |
+  | comp0 #2 | 7/7 | 20/20 | $3.31 | 35.9 min |
+  | comp0 #3 | 7/7 | 20/20 | $3.00 | 40.8 min |
+  | chi-etag #1 | 5/5 | 7/7 | $2.00 | 23.8 min |
+  | chi-etag #2 | 4/5 | 6/7 | $1.65 | 20.9 min |
+  | chi-etag #3 | 5/5 | 7/7 | $1.68 | 22.9 min |
+
+  Means: comp0 $3.29 and 41.0 min (0.7.9: $3.15, 41.5), chi-etag $1.78 and 22.5 min (0.7.9: $1.78, 24.4). No rulings in any build. So 0.7.10 is no cheaper than 0.7.9 and only 1 to 2 minutes faster, and it lost a quality floor: 0.7.9 had every outcome and probe.
+- **What broke chi-etag #2.** The criteria said wrappers should "forward or deliberately handle" `Hijack`. The round-1 red-team reviewer reported "Hijack passes through the buffering writer to the real connection" as a blocking bug, and fix 1 made `Hijack` return an error instead. That breaks WebSocket upgrades behind ETag, and the hidden `TestHijackPassesThrough` fails. 0.7.10's final read runs no tests and sends back only what would block, so nothing questioned the fix. One build can't say whether the candidate caused this or it was chance.
+- **The panels.** The builds were rebuilt from their diffs on a fresh base checkout (`rebuild.py`); probes on the rebuilt trees match the recorded ones. chi-etag had 11 builds (0.7.8 has two), comp0 12. Two judges each, mean judged score per version:
+
+  | Version | chi-etag | comp0 | Both | comp0 cost |
+  |---|---|---|---|---|
+  | Skill | **7.75** (8.25, 7.75, 7.25) | 6.75 (7.0, 6.75, 6.5) | **7.25** | $2.04 |
+  | 0.7.8 | 7.38 (7.5, 7.25) | 6.25 (7.0, 6.75, 5.0) | 6.81 | $3.59 |
+  | 0.7.9 | 7.50 (8.0, 7.5, 7.0) | 6.42 (7.0, 6.5, 5.75) | 6.96 | $3.14 |
+  | 0.7.10 | 7.00 (7.5, 7.5, 6.0) | **7.33** (7.5, 7.5, 7.0) | 7.17 | $3.29 |
+
+  - **chi-etag.** The judges agreed closely: the same order, never more than 0.5 apart on a build. All 11 builds pass vet, gofmt and the tests, and all share the bodiless-HEAD trade-off. 0.7.10 #2 is last for disabling `Hijack`; its other two builds tie 0.7.9's middle build. The cleanest builds were a skill build and a 0.7.9 build.
+  - **comp0.** Every build, the skill's included, finds the autoFocus control by reading React's private `__reactProps$` key, and every build passes the main Chromium paths, so neither separates them. What does: 0.7.8 #1 and 0.7.9 #3 call `checkVisibility()` with no feature check, so opening an overlay with an autoFocus control throws in jsdom (and in Safari before 17.4). Those two are the panel's bottom two. One judge also failed the three skill builds and 0.7.8 #1 on a FloatingPanel that mounts open inside a busy `BusyRegion` (the other judge passed one of them there). 0.7.10 #2 and #3 were in the top four with both judges: small, centralized diffs with tests next to each family. 0.7.10 #1 is the only build that fires no spurious focus and blur on the dialog's first control.
+  - **Noise.** Each version's mean moves on one build: 0.7.10's chi-etag mean on #2, 0.7.8's and 0.7.9's comp0 means on the `checkVisibility` builds. With 2 or 3 builds a version, the four are level within the noise; only those single-build failures are real.
+- **Cost of the panels.** The comp0 panel ran 14 agents (12 inspectors, 2 judges) for 62 minutes and 1.77M subagent tokens.
+
+**Verdict.** No workflow version beats the skill. Over both tasks the skill averages 7.25, 0.7.10 7.17, 0.7.9 6.96 and 0.7.8 6.81, and on comp0 the skill still costs about $1.10 to $1.25 less per build. 0.7.10 had the best comp0 builds on this panel, but it saved almost nothing over 0.7.9 and shipped one build with a broken interface. Keep 0.7.9 as the workflow release, keep the skill as the default, and don't ship 0.7.10 as it is. Worth carrying into a next version:
+- the final read should run the tests once more when the last fix round removed or disabled a standard interface (`Hijack`, `Flush`, `Push`), or the reviewer's finding should go to a ruling instead of a fix;
+- a criteria line that newer platform APIs (`checkVisibility`) are feature-checked, since that one miss cost 0.7.8 and 0.7.9 their worst comp0 builds;
+- 0.7.10's smaller, centralized comp0 diffs, if they hold up over more builds.
+
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`, the 0.7.7 chi-etag and comp0 builds (with probes, blind mapping and judging) in `bench-0.7.7/`, and the Opus team's run (prompts, scripts, D1 dump, merge, slot and resource logs, transcript audit, diff, grading and probes) in `team-opus-1/`, and the 0.7.8 team's run (prompts, scripts, D1 dump, logs, transcript audit, and every criteria-only run and build with traces, journals, diffs, gradings and probes) in `team-flow-1/`, and the 0.7.9 team's run (prompts, scripts, D1 dump, logs, transcript audit, every criteria-only run and build with traces, step timings and probes, the 0.7.10 candidate's patches, and the separate-session build in `remote-test-1/`) in `team-flow-2/`, and the six 0.7.10 builds (logs, step timings, probes, diffs, gradings, traces) with the four-way panels (blind mappings, inspector reports and judging, the rebuild script and the probes on the rebuilt trees) in `bench-0.7.10/`.
 
 ### Open questions
 
