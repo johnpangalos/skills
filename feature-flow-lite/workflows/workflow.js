@@ -577,7 +577,7 @@ if (opts.setup !== undefined) {
         '"as today", "stays", "falls back to", or gives a current result) is checked by reading the code before you write it; run no probe ' +
         'for it. Leave out a claim reading cannot settle. Where the platform or a library already acts on the feature by itself at some ' +
         'moment (at mount, on load, on first read), say for each path whether that happens before or after the new code runs, and give a ' +
-        'hostile input for a path where it happens first.',
+        'hostile input for a path where it happens first, above all where the request says that nothing may happen.',
       '3. If the current folder is not inside a git repository, run `git init` and say so in constraints.',
       `4. After FEATURE_FLOW.md is final, run this and return its output as base_tree:\n${SNAPSHOT}`,
       '5. Read references/checks.md. Under triggered, list the titles (the text after "## ") of the sections whose trigger the request or ' +
