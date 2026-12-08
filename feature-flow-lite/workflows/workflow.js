@@ -4,7 +4,7 @@ export const meta = {
   whenToUse:
     'A feature, a small project or a multi-file bug fix, when you want the feature-flow-lite pipeline run as a fixed script instead of by the main conversation. Pass the request as args: a string, or { request, pluginRoot, mode, setup, candidates }.',
   phases: [
-    { title: 'Criteria', detail: 'project file, acceptance criteria, sibling, hostile inputs, a brief for later steps' },
+    { title: 'Criteria', detail: 'project file, acceptance criteria, sibling, hostile inputs, files with what later steps need to know' },
     { title: 'Investigate', detail: 'investigator (haiku): files, callers and conventions for the build' },
     { title: 'Build', detail: 'implementors (haiku), tests first; with candidates > 1, side by side in separate checkouts and the best passing one is kept' },
     { title: 'Simplify', detail: 'simplifier (haiku), then the first check run; its edits are undone if the checks fail' },
@@ -373,7 +373,13 @@ const SETUP = {
     existing_codebase: { type: 'boolean', description: 'False only for a new project in an empty repo.' },
     base_tree: { type: 'string', description: 'The output of the snapshot command.' },
     goal: { type: 'string' },
-    files: { type: 'string', description: 'Paths to read or change and what you know about them, the sibling path included.' },
+    files: {
+      type: 'string',
+      description:
+        'One line per path to read or change, the sibling first: its role and the facts about it the change relies on (what the sibling ' +
+        'does that the change shares, how a library or the platform behaves there, a name already taken). The later Opus steps work from ' +
+        'this instead of re-reading the repo. Facts only; what the constraints or criteria already say is not repeated here.',
+    },
     constraints: {
       type: 'string',
       description: 'Scope and rules for the build, one per line; each approach ruled out with its source and the route that meets every criterion.',
@@ -399,17 +405,11 @@ const SETUP = {
     },
     run_it: { type: 'string', description: "The project file's Run it line." },
     project_checklist: { type: 'string', description: "The project file's Reviewer checklist, word for word." },
-    brief: {
-      type: 'string',
-      description:
-        'At most about 25 lines for the later Opus steps, so they need not re-read the repo: the sibling and what it does that the change shares, ' +
-        'the files that matter and their roles, the conventions, and the risky inputs. Facts only, with paths.',
-    },
     triggered: { type: 'array', items: { type: 'string' }, description: 'Titles of the checks whose trigger the request or the criteria already match.' },
   },
   required: [
     'plugin_root', 'git_dir', 'project_file', 'existing_codebase', 'base_tree', 'goal', 'files', 'constraints', 'acceptance_criteria',
-    'unchanged_behaviors', 'approved_differences', 'targeted_check', 'full_checks', 'quick_checks', 'run_it', 'project_checklist', 'brief',
+    'unchanged_behaviors', 'approved_differences', 'targeted_check', 'full_checks', 'quick_checks', 'run_it', 'project_checklist',
     'triggered',
   ],
 }
@@ -626,8 +626,7 @@ if (opts.setup !== undefined) {
       '6. full_checks are every command under Checks: Full in the project file, even ones the request did not name. ' +
         'quick_checks are those of them that do not run the whole test suite (lint, format, type check).',
       '7. Under unchanged_behaviors, list what must behave exactly as on the base commit, each as something a probe can observe ' +
-        "(\"run without the new option, the command prints exactly what it printed before\"). Under brief, write the short brief the final read " +
-        'will work from instead of the repo.',
+        "(\"run without the new option, the command prints exactly what it printed before\").",
       '8. Before you return, check the set holds together, and fix it here rather than leave it to the build. (a) Every criterion and ' +
         'hostile input can hold at the same time as every constraint and unchanged behavior, along a route you named or left open; check ' +
         'each unchanged behavior against every criterion on the same inputs (the same path, the same moment). An unchanged behavior or a ' +
@@ -637,7 +636,7 @@ if (opts.setup !== undefined) {
         'call it. No deep reads. List them under unchanged_behaviors, and make sure your scope lines leave a route that keeps each of them as it ' +
         'is today; widen a scope line that would force a change to one of them.',
       'Write each fact once: the goal in one or two sentences; files as one line per path with its role; criteria and hostile inputs as ' +
-        'short lines, without restating the request\'s prose; the brief without repeating files or criteria.',
+        'short lines, without restating the request\'s prose; files without repeating the constraints or criteria.',
     ]
       .filter(Boolean)
       .join('\n'),
@@ -757,7 +756,9 @@ const proportion = () =>
   'keep code and tests in the repo\'s style and of about the size its neighbours have; where yours grows past about twice that, ' +
   'cut what no criterion, hostile input, triggered check or finding asks for. One test per criterion and hostile input, unless one test ' +
   'covers several. A triggered check gets one test of the kind it names, kept small: dozens of generated cases or iterations, not ' +
-  'thousands, and no multi-megabyte inputs or stress loops unless a criterion asks for them, whatever size or count the check\'s own text suggests.'
+  'thousands, and no multi-megabyte inputs or stress loops unless a criterion asks for them, whatever size or count the check\'s own text suggests. ' +
+  'Tests go where the request or the repo\'s docs say; otherwise next to the existing tests of the code they cover, as the sibling\'s are. ' +
+  'A shared test file only for cases that span several parts, never for all of them.'
 
 // The first build's implementor, finding no allowed route, stops for a ruling instead of
 // building a route the criteria or constraints rule out (0.7.7: one did, and the run paid
@@ -872,7 +873,7 @@ async function rule(phaseName, stopped, sent) {
       'You are the orchestrator of a feature-flow-lite run. The implementor stopped: it found the acceptance criteria and constraints ' +
         'contradicting each other or a test, or leaving no route that meets them all. Deciding what gives way is your job, not its. Edit no code or test.',
       `REQUEST:\n${request.trim()}`,
-      `BRIEF: (what the criteria step learned about this repo; read code only where it leaves the question open)\n${setup.brief}`,
+      `FILES: (what the criteria step learned about this repo; read code only where it leaves the question open)\n${files}`,
       `CONSTRAINTS:\n${constraints}`,
       `ACCEPTANCE CRITERIA:\n${criteria}`,
       notesBlock(),
@@ -1639,10 +1640,10 @@ function finalRead(tree, open) {
   return agent(
     [
       'You are the orchestrator of a feature-flow-lite run, doing its final read. Edit no file.',
-      `BRIEF: (what the criteria step learned about this repo; read code beyond the diff only where the diff needs it)\n${setup.brief}`,
       `Read the whole change as a maintainer reviewing it would: \`git diff ${base} ${tree}\`. Read any file as it is in the change with ` +
         `\`git show ${tree}:<path>\`, not from the working tree: another agent may be using it.`,
-      `FILES (the sibling is named here): ${files}`,
+      `FILES: (the sibling first; what the criteria step learned about this repo; read code beyond the diff only where the diff needs it)\n${files}`,
+      `CONSTRAINTS: ${constraints}`,
       `ACCEPTANCE CRITERIA:\n${criteria}`,
       notesBlock(),
       open,

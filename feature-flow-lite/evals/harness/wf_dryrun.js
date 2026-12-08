@@ -41,6 +41,10 @@ async function agent(prompt, o = {}) {
   // Lines an implementor set aside reach every later reviewer.
   if (scenario === 'setaside' && l.startsWith('reviewer') && !prompt.includes('LINES THE IMPLEMENTOR SET ASIDE')) throw new Error(`${l} lacks the set-aside lines`)
   if (l === 'investigator') return { ...res(), conventions: ['conv'] }
+  // The criteria step writes no separate brief: FILES carries what later steps need, and the rulings and the final read get it.
+  if (l === 'criteria' && /\bbrief\b/i.test(prompt)) throw new Error('the criteria step is still asked for a brief')
+  if ((l.startsWith('ruling') || l === 'final read') && !(prompt.includes('FILES: (') && prompt.includes('CONSTRAINTS'))) throw new Error(`${l} lacks FILES or CONSTRAINTS`)
+  if (l.startsWith('implementor') && !prompt.includes('Tests go where the request')) throw new Error(`${l} lacks the test placement line`)
   if (l === 'criteria' && /checks_catalog|copied exactly/.test(prompt)) throw new Error('the criteria step is asked to copy references/checks.md (the catalog runner does)')
   if (l === 'checks catalog') return { plugin_root: '/p', sections: [{ title: 'Races', text: '## Races\n\nTrigger: x' }] }
   if (l === 'criteria' && scenario === 'setaside') return { ...SETUP, acceptance_criteria: '- criteria line a' }
