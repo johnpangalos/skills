@@ -971,7 +971,9 @@ async function rule(phaseName, stopped, sent) {
 }
 
 async function implementorCall(label, phaseName, extra, dir, firstBuild = false) {
-  const result = await agent(handoff('implementor', extra, dir, firstBuild), { ...ROLES.implementor, label, phase: phaseName, schema: IMPL_RESULT })
+  // A check repair fixes only what lint, format or type checks name: mechanical, so low effort.
+  const effort = label === 'implementor check repair' ? { effort: 'low' } : {}
+  const result = await agent(handoff('implementor', extra, dir, firstBuild), { ...ROLES.implementor, ...effort, label, phase: phaseName, schema: IMPL_RESULT })
   ran.push(label)
   if (!result) note(`${label} returned nothing.`)
   else {
