@@ -9,7 +9,7 @@ export const meta = {
     { title: 'Build', detail: 'implementors (haiku), tests first; with candidates > 1, side by side in separate checkouts and the best passing one is kept' },
     { title: 'Simplify', detail: 'simplifier (haiku), then the first check run; its edits are undone if the checks fail' },
     { title: 'Review', detail: 'red-team reviewer and a base-behavior comparison (haiku); blocking findings back to the implementor; a blocked end keeps only a clean tree or the base' },
-    { title: 'Final read', detail: 'the whole diff against the sibling and hostile inputs, alongside the second review when there is one' },
+    { title: 'Final read', detail: 'the whole diff against the sibling and hostile inputs, alongside the first review when there is a base checkout' },
   ],
 }
 
@@ -154,6 +154,36 @@ export const meta = {
 //   not ask for that case) over code reaching into another component's internals;
 //   0.7.8's one last-round ruling coupled the change to another component's private
 //   fields, the over-scoped kind of code judges docked.
+// - A ruling returns the criteria and constraints empty when it rewrites none of
+//   them (the run keeps the current lists). Every 0.7.8 ruling re-emitted both full
+//   lists, about 2.5k Opus output tokens and 20 to 30 s each, even when one line
+//   changed or none did.
+// - Parallel review. A Haiku runner makes a checkout of the base commit while the
+//   first implementor works (dependencies installed offline from the local cache
+//   only, never the network; at most about 4 min; its size is in the run summary;
+//   removed in finish() on every exit). With it nothing takes the change out of the
+//   main checkout, so steps that used to wait for each other run at once on one
+//   snapshot read by its hash: after the simplifier, the first check run, the
+//   triggered-check pick and then the reviewer and the base comparison (its base
+//   side probed in the base checkout), and the final read. They count only if those
+//   checks pass; otherwise they are set aside and 0.7.8's order runs. Review round 2
+//   runs its checks and reviewer at once on the fixed tree. Reviewers name in-repo
+//   probe files zz_*; snapshots leave them out and the checks runner doesn't count
+//   their failures. Without a base checkout (it fails, parallel builds, a new
+//   project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1 min on comp0),
+//   the first and second check runs (2.4 to 3.0 min each) and the triggered-check
+//   pick all sat on the critical path; every full check run in the 11 builds of
+//   0.7.7 and 0.7.8 passed first time.
+// - The final read runs with the first review, not the second, so fix round 1 gets
+//   every finding (reviewer, base comparison, final read) at once and review round
+//   2 checks the final read's items too (one not done is blocking). A round 2 with
+//   nothing blocking and passing checks ends the run done after one fix round; only
+//   otherwise does the last fix round run, on round 2's blocking findings and failing
+//   checks, and back-to-green then goes to the tree before fix round 1 with all of
+//   its items open again. In every 0.7.7 and 0.7.8 build the final read sent back 2
+//   to 6 items after the second review, so a second fix round that no reviewer saw
+//   (about 5 to 8 min plus a check run on comp0) ran every time. This replaces
+//   0.7.8's final read alongside the second review.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
@@ -1348,6 +1378,9 @@ const baseComparison = () => agent(
 phase('Simplify')
 let beforeSimplify = checks && checks.tree
 let earlyReview // [review, base comparison], when they ran alongside the first check run
+let finalEarly // the final read, when it ran alongside the first review
+const FIRST_ROUND_LINE =
+  'The reviewers are reviewing this same tree now, and every finding, theirs and yours, goes to the next fix round; a reviewer re-checks yours after it.'
 if (unchecked) {
   const snap = await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, {
     ...RUNNER,
@@ -1376,18 +1409,29 @@ if (simplified) history.push(`simplifier: ${simplified.summary}`)
 const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0)
 if (unchecked) {
   // Picking the triggered checks only reads the diff, so it runs alongside the first check run. With a
-  // base checkout the first review starts there too (nothing takes the change out of the main checkout);
-  // it counts only if the checks pass, since a failing tree gets fixed and reviewed afresh.
-  const [ran1, both1] = await parallel([
+  // base checkout the whole first review starts there too, on a snapshot of the simplified tree
+  // (nothing takes the change out of the main checkout): reviewer, base comparison and the final read,
+  // so fix round 1 gets every finding at once. It counts only if the checks pass, since a failing
+  // tree gets fixed and reviewed afresh.
+  const snap1 = baseDir && !stopRequested
+    ? await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, { ...RUNNER, label: 'snapshot after simplifier', phase: 'Simplify', schema: TREE })
+    : undefined
+  const tree1 = snap1 ? snap1.tree.trim() : ''
+  const [ran1, both1, read1] = await parallel([
     () => runChecks('Simplify'),
     async () => {
       await pickTriggered()
-      return baseDir && !stopRequested ? await parallel([firstReviewer, baseComparison]) : undefined
+      return tree1 ? await parallel([firstReviewer, baseComparison]) : undefined
     },
+    async () => (tree1 ? await finalRead(tree1, FIRST_ROUND_LINE) : undefined),
   ])
   checks = ran1 || { ...NO_CHECKS }
-  if (both1 && checks.passed) earlyReview = both1
-  else if (both1) note('The first review ran alongside a check run that failed, so it was set aside; the review runs again once the checks pass.')
+  if (tree1 && checks.passed) {
+    if (checks.tree && checks.tree !== tree1) note(`The tree moved while checks ${checkRuns} ran (${tree1} before, ${checks.tree} after); the run goes on from ${tree1}.`)
+    checks = { ...checks, tree: tree1 }
+    earlyReview = both1 || [undefined, undefined]
+    finalEarly = read1 || undefined
+  } else if (tree1) note('The first review and final read ran alongside a check run that failed, so they were set aside; they run again once the checks pass.')
   if (!checks.passed && simplerTouched && beforeSimplify && !stopRequested) {
     note("The checks failed after the simplifier, so its edits were undone and the checks run again on the implementor's tree.")
     await restoreTree(beforeSimplify, 'revert simplifier', 'Simplify')
@@ -1482,22 +1526,37 @@ function finalRead(tree, open) {
 let early // the final read, when it ran alongside the second review
 let lastGreen // with the overlapped round: the last tree that passed, when the round's checks fail
 let reopened = [] // findings sent to fix round 1, open again if the tree goes back to before it
+let reopenedFinal = []
+// The final read's findings still to fix. When it ran alongside the first review they go to fix
+// round 1 with the reviewers', and the second reviewer checks they were done; a second round with
+// nothing blocking and passing checks then ends the run after one fix round.
+let sendBack = []
+let projectLinesWritten = false
+if (finalEarly) {
+  await writeProjectLines(finalEarly)
+  sendBack = finalEarly.send_back
+  history.push(`final read (alongside the first review): ${sendBack.length} to send back${sendBack.length ? `: ${sendBack.join(' | ').slice(0, 600)}` : ''}`)
+}
 
-// The last fix round is kept for the final read: what the review loop leaves
+// Without an early final read, the last fix round is kept for it: what the review loop leaves
 // open goes to it together with the final read's findings.
-while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_ROUNDS - 1) {
+while ((blocking.length > 0 || sendBack.length > 0) && !blocked && !stopRequested && fixRounds < MAX_FIX_ROUNDS - 1) {
   const before = checks.tree
   const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Review', [
-    `REVIEWER'S BLOCKING FINDINGS: (the reviewers' own words; fix each one. A path under a temporary build-N checkout means the same file here.)\n${blocking.map(b => `- ${b}`).join('\n')}`,
+    blocking.length ? `REVIEWER'S BLOCKING FINDINGS: (the reviewers' own words; fix each one. A path under a temporary build-N checkout means the same file here.)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
+    sendBack.length ? `FINAL READ FINDINGS: (a maintainer's read of the whole change; fix each one)\n${sendBack.map(b => `- ${b}`).join('\n')}` : '',
     NAMED_TESTS,
-  ])
+  ].filter(Boolean))
   if (fixed === undefined) break
   if (blocked) break
   const sent = blocking
+  const sentFinal = sendBack
+  sendBack = []
   const reviewRound = () => agent(
     handoff('reviewer', [
       `ROUND 2: review only the hunks that changed: \`${diffSince(before)}\`. The whole change: \`${diffSince(base)}\`.`,
-      `YOUR EARLIER BLOCKING FINDINGS: (re-run the probe behind each, on the base tree too for a base comparison one${baseDir ? ', in the base checkout' : ''}; say which now pass)\n${blocking.map(b => `- ${b}`).join('\n')}`,
+      sent.length ? `YOUR EARLIER BLOCKING FINDINGS: (re-run the probe behind each, on the base tree too for a base comparison one${baseDir ? ', in the base checkout' : ''}; say which now pass)\n${sent.map(b => `- ${b}`).join('\n')}` : '',
+      sentFinal.length ? `ALSO SENT TO FIX ROUND 1, from a maintainer's read of the whole change: (check each was done; one that wasn't is [blocking])\n${sentFinal.map(b => `- ${b}`).join('\n')}` : '',
       'One that still reproduces stays [blocking], however defensible the new behavior looks: only the acceptance criteria and the ' +
         'approved differences approve a difference from the base tree, and you are not the one to approve it.',
       shared(),
@@ -1517,17 +1576,22 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
     })
     const tree = snap ? snap.tree.trim() : ''
     if (tree) {
-      const [ran3, r, f] = await parallel([() => runChecks('Review'), reviewRound, () => finalRead(tree, sentLine)])
+      const [ran3, r, f] = await parallel([
+        () => runChecks('Review'),
+        reviewRound,
+        ...(finalEarly ? [] : [() => finalRead(tree, sentLine)]),
+      ])
       const c = ran3 || { ...NO_CHECKS }
       if (c.tree && c.tree !== tree) note(`The tree moved while checks ${checkRuns} ran (${tree} before, ${c.tree} after); the run goes on from ${tree}.`)
       checks = { ...c, tree }
       review = r
-      early = { result: f }
+      if (!finalEarly) early = { result: f }
       ran.push('reviewer')
       blocking = blockingOf(review)
       if (!checks.passed) {
         lastGreen = before
         reopened = sent
+        reopenedFinal = sentFinal
       } else if (review && blocking.length === 0) clean = tree
       if (review) history.push(`review round ${fixRounds + 1}: ${blocking.length} blocking: ${blocking.join(' | ').slice(0, 600)}`)
       continue
@@ -1539,13 +1603,14 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
     note(`The fix rounds left the checks failing and none is left, so their edits were undone; the findings they were sent stay open. What failed: ${checks.failing.slice(0, 400)}`)
     await restoreTree(before, 'back to last passing tree', 'Review')
     checks = { passed: true, failing: '', tree: before, changed: 0 }
+    sendBack = sentFinal
     break
   }
   if (stopRequested) break
   // The loop ends after this review, and the final read comes next whatever it finds, so the
   // final read reads the same tree at the same time. It skips what fix round 1 was sent, which
   // this review re-checks.
-  if (fixRounds >= MAX_FIX_ROUNDS - 1) {
+  if (fixRounds >= MAX_FIX_ROUNDS - 1 && !finalEarly) {
     const both = await parallel([
       reviewRound,
       () => finalRead(checks.tree, sentLine),
@@ -1558,19 +1623,25 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
   if (review && blocking.length === 0) clean = checks.tree
   if (review) history.push(`review round ${fixRounds + 1}: ${blocking.length} blocking: ${blocking.join(' | ').slice(0, 600)}`)
 }
-if (blocked) return await finishBlocked('Review', { open_blocking: blocking, minor: minor() })
+if (blocked) return await finishBlocked('Review', { open_blocking: blocking, open_final_read: sendBack, minor: minor() })
 if (stopRequested) return await finish('stopped by the user', { open_blocking: blocking, minor: minor(), checks_passed: checks.passed })
 
 // ---- Final read ----------------------------------------------------------
 
 phase('Final read')
-const final = early
+// Already read alongside the first review, or read now (alongside the second review, or alone).
+const final = finalEarly || (early
   ? early.result
   : await finalRead(
       checks.tree,
       blocking.length ? `OPEN BLOCKING FINDINGS: (they go to the last fix round with yours; don't repeat them)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
-    )
-if (final && runWroteProjectFile && final.project_file_lines_added.length) {
+    ))
+await writeProjectLines(final)
+// Lines for a FEATURE_FLOW.md this run created, written once, before the fix round that follows the
+// final read, so the checks after it see them.
+async function writeProjectLines(final) {
+  if (projectLinesWritten || !final || !runWroteProjectFile || !final.project_file_lines_added.length) return
+  projectLinesWritten = true
   await agent(
     [
       'Add each line below to FEATURE_FLOW.md at the repo root, under the section it starts with (the text before the first colon); ' +
@@ -1581,8 +1652,10 @@ if (final && runWroteProjectFile && final.project_file_lines_added.length) {
     { ...RUNNER, label: 'project file lines', phase: 'Final read' },
   )
 }
-let sendBack = final ? final.send_back : []
-if (final) history.push(`final read: ${sendBack.length} to send back${sendBack.length ? `: ${sendBack.join(' | ').slice(0, 600)}` : ''}`)
+if (!finalEarly) {
+  sendBack = final ? final.send_back : []
+  if (final) history.push(`final read: ${sendBack.length} to send back${sendBack.length ? `: ${sendBack.join(' | ').slice(0, 600)}` : ''}`)
+}
 if ((sendBack.length > 0 || blocking.length > 0 || !checks.passed) && !stopRequested) {
   const before = checks.passed ? checks.tree : lastGreen
   const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Final read', [
@@ -1604,7 +1677,10 @@ if ((sendBack.length > 0 || blocking.length > 0 || !checks.passed) && !stopReque
     note(`The last fix round left the checks failing, so the tree went back to the last one that passed; the findings stay open. What failed: ${checks.failing.slice(0, 400)}`)
     await restoreTree(before, 'back to last passing tree', 'Final read')
     checks = { passed: true, failing: '', tree: before, changed: 0 }
-    if (before === lastGreen) blocking = [...new Set([...reopened, ...blocking])]
+    if (before === lastGreen) {
+      blocking = [...new Set([...reopened, ...blocking])]
+      sendBack = [...new Set([...reopenedFinal, ...sendBack])]
+    }
   }
 }
 
