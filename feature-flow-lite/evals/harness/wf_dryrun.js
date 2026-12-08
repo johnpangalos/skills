@@ -48,6 +48,7 @@ async function agent(prompt, o = {}) {
   if (baseMade && (l === 'base comparison' || l.startsWith('reviewer') || l.startsWith('checks')) && prompt.includes('git apply -R')) throw new Error(`${l} takes the change out of the shared checkout`)
   if (baseMade && (l === 'base comparison' || l === 'reviewer' || l.startsWith('reviewer round')) && !prompt.includes('/t/base')) throw new Error(`${l} is not told about the base checkout`)
   if (!baseMade && l === 'base comparison' && !prompt.includes('git apply -R')) throw new Error('base comparison without a base checkout lacks the base-tree route')
+  if (baseMade && l.startsWith('checks') && !prompt.includes('zz_*')) throw new Error(`${l} runs beside reviewers but isn't told their zz_* probe files aren't the change`)
   if (l === 'snapshot for review round') return { tree: 'T' + (checkN + 1), did: 'ok' }
   if (l === 'remove base checkout') { if (!prompt.includes('/t/base')) throw new Error('removes the wrong checkout'); return 'done' }
   if (l === 'parallel checkouts') return scenario === 'noworktree' ? { ok: false, dirs: [], error: 'boom' } : { ok: true, dirs: ['/t/a/build-1', '/t/b/build-2'], error: '' }
@@ -139,7 +140,8 @@ const EXPECT = {
   blockednoop: { outcome: 'blocked', calls: ['final read', 'implementor fix 1', 'snapshot after blocked'], never: ['back to last clean tree', 'back to base tree'], result: { checks_passed: true }, lacks: ['rejected_change'] },
   // The overlapped round's checks fail and the last fix round doesn't fix them: back to the tree before fix round 1, its findings open again.
   revert: { outcome: 'open findings', result: { mergeable: false, checks_passed: true }, has: ['open_blocking'], calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'final read', 'implementor fix 2', 'checks 3', 'back to last passing tree'] },
-  buildfail: { calls: ['simplifier', 'checks 1', 'revert simplifier', 'checks 2', 'implementor fix 1', 'checks 3'] },
+  // The first review runs alongside checks 1 and is set aside when they fail; it runs again once they pass.
+  buildfail: { calls: ['simplifier', 'checks 1', 'reviewer', 'base comparison', 'revert simplifier', 'checks 2', 'implementor fix 1', 'checks 3', 'reviewer', 'base comparison', 'final read'] },
   stillopen: { calls: ['reviewer round 2', 'final read', 'implementor fix 2'] },
   steer: { outcome: 'stopped by the user', never: ['implementor fix 2'] },
   pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 2'] },

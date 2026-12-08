@@ -883,6 +883,10 @@ async function runChecks(phaseName, dir) {
       `From the ${dir ? 'checkout' : 'repo'} root, run each command below once, in order, and report each result. Edit no file.`,
       ...setup.full_checks.map(c => `- ${c}`),
       'For a failing command, quote only the failing lines, at most about 20.',
+      baseDir && !dir
+        ? "Reviewers run probes in this checkout while you work; their files are named zz_*. They are not this change: a failure that " +
+          'names only zz_* files does not count (list it under not_the_change), and never edit, move or delete them.'
+        : '',
       'A test run can fail for reasons that are not this change: a machine under load, a test killed for memory, a failure already on the base commit. ' +
         'So for a failing test command, re-run only its failing test files, alone, once. For any that still fail, run them again on the base tree: ' +
         (baseDir && !dir
@@ -1244,64 +1248,6 @@ if (!unchecked) {
 
 // ---- Simplify ------------------------------------------------------------
 
-phase('Simplify')
-let beforeSimplify = checks && checks.tree
-if (unchecked) {
-  const snap = await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, {
-    ...RUNNER,
-    label: 'snapshot before simplifier',
-    phase: 'Simplify',
-    schema: TREE,
-  })
-  beforeSimplify = snap ? snap.tree.trim() : undefined
-}
-const simplified = await agent(
-  [
-    `GOAL: ${setup.goal}`,
-    `ACCEPTANCE CRITERIA:\n${criteria}`,
-    notesBlock(),
-    `The change is: ${diffSince(base)}`,
-    `Targeted tests: ${setup.targeted_check}`,
-    'Tests count too: merge new tests that check the same thing, and cut stress loops, multi-megabyte inputs and thousands of ' +
-      'generated cases down to what still fails on a regression. Every criterion and hostile input keeps a test that fails if it breaks.',
-  ]
-    .filter(Boolean)
-    .join('\n'),
-  { ...ROLES.simplifier, label: 'simplifier', phase: 'Simplify', schema: RESULT },
-)
-ran.push('simplifier')
-if (simplified) history.push(`simplifier: ${simplified.summary}`)
-const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0)
-if (unchecked) {
-  // Picking the triggered checks only reads the diff, so it runs alongside the first check run.
-  checks = (await parallel([() => runChecks('Simplify'), () => pickTriggered()]))[0] || { ...NO_CHECKS }
-  if (!checks.passed && simplerTouched && beforeSimplify && !stopRequested) {
-    note("The checks failed after the simplifier, so its edits were undone and the checks run again on the implementor's tree.")
-    await restoreTree(beforeSimplify, 'revert simplifier', 'Simplify')
-    checks = await runChecks('Simplify')
-  }
-  if (!checks.passed && !stopRequested) checks = await checkAndFix('Build', checks)
-  if (blocked) return await finishBlocked('Build', {})
-  if (stopRequested) return await finish('stopped by the user', { checks_passed: checks.passed })
-  if (!checks.passed) return await finish('checks failing', { failing_checks: checks.failing })
-} else if (simplerTouched) {
-  checks = await runChecks('Simplify')
-  if (!checks.passed) {
-    note('The simplifier broke the checks; its edits were reverted.')
-    await restoreTree(beforeSimplify, 'revert simplifier', 'Simplify')
-    checks = { passed: true, failing: '', tree: beforeSimplify, changed: checks.changed }
-  }
-}
-if (stopRequested) return await finish('stopped by the user', { checks_passed: checks.passed })
-
-// ---- Review --------------------------------------------------------------
-
-phase('Review')
-if (!triggerPicked) await pickTriggered()
-// From here on TRIGGERED CHECKS is fixed too.
-
-// The first review: the kept parallel build's (made before the simplifier, which
-// changes no behavior), or a fresh one.
 // With a base checkout, the reviewer and the base comparison run at the same time in
 // the main checkout, and neither takes the change out of it.
 const shared = () =>
@@ -1349,9 +1295,83 @@ const baseComparison = () => agent(
     .join('\n'),
   { ...ROLES.reviewer, label: 'base comparison', phase: 'Review', schema: RESULT },
 )
+
+phase('Simplify')
+let beforeSimplify = checks && checks.tree
+let earlyReview // [review, base comparison], when they ran alongside the first check run
+if (unchecked) {
+  const snap = await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, {
+    ...RUNNER,
+    label: 'snapshot before simplifier',
+    phase: 'Simplify',
+    schema: TREE,
+  })
+  beforeSimplify = snap ? snap.tree.trim() : undefined
+}
+const simplified = await agent(
+  [
+    `GOAL: ${setup.goal}`,
+    `ACCEPTANCE CRITERIA:\n${criteria}`,
+    notesBlock(),
+    `The change is: ${diffSince(base)}`,
+    `Targeted tests: ${setup.targeted_check}`,
+    'Tests count too: merge new tests that check the same thing, and cut stress loops, multi-megabyte inputs and thousands of ' +
+      'generated cases down to what still fails on a regression. Every criterion and hostile input keeps a test that fails if it breaks.',
+  ]
+    .filter(Boolean)
+    .join('\n'),
+  { ...ROLES.simplifier, label: 'simplifier', phase: 'Simplify', schema: RESULT },
+)
+ran.push('simplifier')
+if (simplified) history.push(`simplifier: ${simplified.summary}`)
+const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0)
+if (unchecked) {
+  // Picking the triggered checks only reads the diff, so it runs alongside the first check run. With a
+  // base checkout the first review starts there too (nothing takes the change out of the main checkout);
+  // it counts only if the checks pass, since a failing tree gets fixed and reviewed afresh.
+  const [ran1, both1] = await parallel([
+    () => runChecks('Simplify'),
+    async () => {
+      await pickTriggered()
+      return baseDir && !stopRequested ? await parallel([firstReviewer, baseComparison]) : undefined
+    },
+  ])
+  checks = ran1 || { ...NO_CHECKS }
+  if (both1 && checks.passed) earlyReview = both1
+  else if (both1) note('The first review ran alongside a check run that failed, so it was set aside; the review runs again once the checks pass.')
+  if (!checks.passed && simplerTouched && beforeSimplify && !stopRequested) {
+    note("The checks failed after the simplifier, so its edits were undone and the checks run again on the implementor's tree.")
+    await restoreTree(beforeSimplify, 'revert simplifier', 'Simplify')
+    checks = await runChecks('Simplify')
+  }
+  if (!checks.passed && !stopRequested) checks = await checkAndFix('Build', checks)
+  if (blocked) return await finishBlocked('Build', {})
+  if (stopRequested) return await finish('stopped by the user', { checks_passed: checks.passed })
+  if (!checks.passed) return await finish('checks failing', { failing_checks: checks.failing })
+} else if (simplerTouched) {
+  checks = await runChecks('Simplify')
+  if (!checks.passed) {
+    note('The simplifier broke the checks; its edits were reverted.')
+    await restoreTree(beforeSimplify, 'revert simplifier', 'Simplify')
+    checks = { passed: true, failing: '', tree: beforeSimplify, changed: checks.changed }
+  }
+}
+if (stopRequested) return await finish('stopped by the user', { checks_passed: checks.passed })
+
+// ---- Review --------------------------------------------------------------
+
+phase('Review')
+if (!triggerPicked) await pickTriggered()
+// From here on TRIGGERED CHECKS is fixed too.
+
+// The first review: the kept parallel build's (made before the simplifier, which
+// changes no behavior), or a fresh one.
 let review = firstReview
 let compared
-if (!review && baseDir) {
+if (earlyReview) {
+  ;[review, compared] = earlyReview
+  ran.push('reviewer')
+} else if (!review && baseDir) {
   ;[review, compared] = await parallel([firstReviewer, baseComparison])
   ran.push('reviewer')
 } else {
