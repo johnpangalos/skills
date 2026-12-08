@@ -888,10 +888,13 @@ const RANKING =
 
 // The slow first implementors on comp0 (10.6-14.0 min against 6.4-7.4) ran 13-17 test runs against 6-7, 4-8 of
 // them only to see why something failed (show failure reasons, details, an assertion diff, instrument and re-run);
-// each such cycle is a run plus two or three ~7-second turns.
+// each such cycle is a run plus two or three ~7-second turns. RC2 comp0 #1 (17.2 min) ran its new tests against the
+// old code at the default timeout: about 20 failing cases each waited out 15 s, the run took 475 s, and waiting on it
+// and re-running it took ~9 min where every earlier build's red run took 3-22 s.
 const ONE_RUN_FAILURES =
   'When a run fails, read every failure from that run\'s own output (have the runner print each failing assertion with its message ' +
-  'and diff) and fix them together before the next run; don\'t re-run only to see why.'
+  'and diff) and fix them together before the next run; don\'t re-run only to see why. Run new tests against the old code with a ' +
+  'short per-test timeout (a few seconds), so the expected failures come back in seconds instead of each waiting out the default timeout.'
 
 function handoff(role, extra, dir, firstBuild = false) {
   const checks =

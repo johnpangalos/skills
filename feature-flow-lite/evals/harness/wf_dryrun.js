@@ -40,7 +40,7 @@ async function agent(prompt, o = {}) {
   // A ruling in the last fix round (nothing reviews after it) prefers the smallest route; earlier ones don't get that line.
   if (l.startsWith('ruling') && (o.phase === 'Final read') !== prompt.includes('This is the last fix round')) throw new Error(`${l} in phase ${o.phase}: last-round line wrong`)
   // Implementors read all failures from one run before re-running; reviewers don't get the line.
-  if (l.startsWith('implementor') !== prompt.includes("don't re-run only to see why") && (l.startsWith('implementor') || l.startsWith('reviewer'))) throw new Error(`${l}: one-run-failures line wrong`)
+  if (l.startsWith('implementor') !== (prompt.includes("don't re-run only to see why") && prompt.includes('short per-test timeout')) && (l.startsWith('implementor') || l.startsWith('reviewer'))) throw new Error(`${l}: one-run-failures line wrong`)
   // Lines an implementor set aside reach every later reviewer.
   if (scenario === 'setaside' && l.startsWith('reviewer') && !prompt.includes('LINES THE IMPLEMENTOR SET ASIDE')) throw new Error(`${l} lacks the set-aside lines`)
   if (l === 'investigator') return { ...res(), conventions: ['conv'] }
