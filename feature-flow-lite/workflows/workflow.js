@@ -726,6 +726,11 @@ const NO_ROUTE =
   'you have looked and every route you found breaks a line RANKING doesn\'t let you set aside, build none: stop with status blocked, name ' +
   'each route and the line it breaks, and the orchestrator rules on them.'
 
+// A fix round gets the first build's whole handoff, so it read and planned as if building anew
+// (0.7.8: fix rounds 10.2 agent-min a comp0 build, fix 2 up to 43 tool calls at ~9-10 s each).
+const FIX_ROUND =
+  'FIX ROUND: the change and its tests are already in the tree. Read and change only what the findings and failing checks below name, ' +
+  'add or change a test only where a finding asks for one or where your fix changes behavior no existing test covers, and don\'t redo the PROPORTION sizing unless you add a test file.'
 // 0.7.8: "don't edit a test the reviewer named" stopped a fix round whose finding asked for exactly that edit.
 const NAMED_TESTS =
   "Don't edit the acceptance criteria or the triggered checks. Don't weaken or delete a test a reviewer named; edit it where that " +
@@ -828,7 +833,7 @@ async function rule(phaseName, stopped, sent) {
       `ACCEPTANCE CRITERIA:\n${criteria}`,
       notesBlock(),
       setup.approved_differences.trim() ? `APPROVED DIFFERENCES: ${setup.approved_differences.trim()}` : '',
-      sent.filter(Boolean).length ? `WHAT THE IMPLEMENTOR WAS SENT THIS ROUND:\n${sent.filter(Boolean).join('\n')}` : '',
+      sent.filter(x => x && x !== FIX_ROUND).length ? `WHAT THE IMPLEMENTOR WAS SENT THIS ROUND:\n${sent.filter(x => x && x !== FIX_ROUND).join('\n')}` : '',
       `WHAT STOPPED IT:\n${stopped.summary}\n${stopped.findings.map(f => `- [${f.tag}] ${f.text}`).join('\n')}\n${stopped.open_questions}`,
       '',
       'The lines above do not weigh the same. Rank each by where it comes from: (1) the request and notes from the user; (2) rules the repo ' +
@@ -938,7 +943,7 @@ async function implement(label, phaseName, extra) {
   }
   const firstBuild = implementorCalls === 0
   implementorCalls += 1
-  const result = await implementOnce(label, phaseName, extra, undefined, firstBuild)
+  const result = await implementOnce(label, phaseName, firstBuild ? extra : [FIX_ROUND, ...extra], undefined, firstBuild)
   if (!result) return null
   if (result.status === 'blocked') {
     blocked = `${label}: ${result.summary} ${result.open_questions}`
