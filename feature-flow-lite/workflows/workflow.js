@@ -306,6 +306,19 @@ export const meta = {
 //   $0.34 a build in 4 to 5 Opus turns, and in 2 of 3 0.7.9 builds one turn
 //   re-checked the work itself (a git diff, a grep of the test file). Expected:
 //   about $0.03 and 5 to 10 s where it fires.
+// - The final read sends back only what a maintainer would block the merge on: a
+//   wrong behavior or edge case, anything that throws, crashes or corrupts state
+//   where the repo or its users plausibly run it, a capability the sibling has, a
+//   missing or weak test that lets a criterion or hostile input break, duplicate
+//   tests or code or tests well past the sibling's size, a docs sentence the code
+//   doesn't back, an over-scoped part or unrelated edit; one item per problem with
+//   its hunk and fix. Naming, style, structure and cosmetic rare-setup items go
+//   under remarks, which become run notes and never reach a fix round; what lint,
+//   format or type checks decide is left to them. Since 0.7.9 runs the final read
+//   in round 1, its items fill fix round 1 and are re-checked by review round 2:
+//   in the 0.7.9 release candidate's comp0 build it sent 7, among them a
+//   lint-comment request lint rejects; under this bar 5. Expected: under a minute
+//   of Haiku per build, and no fix round started by a cosmetic or lint item.
 // - (to be filled in as changes are taken)
 //
 // Open from 0.7.9's builds: the Workflow tool runs at most two agent() calls per
