@@ -154,6 +154,26 @@ export const meta = {
 //   not ask for that case) over code reaching into another component's internals;
 //   0.7.8's one last-round ruling coupled the change to another component's private
 //   fields, the over-scoped kind of code judges docked.
+// - A ruling returns the criteria and constraints empty when it rewrites none of
+//   them (the run keeps the current lists). Every 0.7.8 ruling re-emitted both full
+//   lists, about 2.5k Opus output tokens and 20 to 30 s each, even when one line
+//   changed or none did.
+// - Parallel review. A Haiku runner makes a checkout of the base commit while the
+//   first implementor works (dependencies installed offline from the local cache
+//   only, never the network; at most about 4 min; its size is in the run summary;
+//   removed in finish() on every exit). With it nothing takes the change out of the
+//   main checkout: the first review (reviewer and base comparison at once, the base
+//   side probed in that checkout) starts alongside the first check run and counts
+//   only if those checks pass, and the last review round runs its checks, reviewer
+//   and final read at once on one snapshot; failing checks join the last fix
+//   round's findings, and back-to-green goes to the tree before that round with its
+//   findings open again. The triggered-check picker runs alongside the first check
+//   run. Reviewers name in-repo probe files zz_*; snapshots leave them out and the
+//   checks runner doesn't count their failures. Without a base checkout (it fails,
+//   parallel builds, a new project) the order is 0.7.8's. In 0.7.8 the base
+//   comparison (3.1 min on comp0), the first and second check runs (2.4 to 3.0 min
+//   each) and the triggered-check pick all sat on the critical path; every full
+//   check run in the 11 builds of 0.7.7 and 0.7.8 passed first time.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
