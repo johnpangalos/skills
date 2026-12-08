@@ -1930,11 +1930,11 @@ while ((blocking.length > 0 || sendBack.length > 0) && !blocked && !stopRequeste
     })
     const tree = snap ? snap.tree.trim() : ''
     if (tree) {
-      const [ran3, r, f] = await parallel([
-        () => runChecks('Review'),
-        reviewRound,
-        ...(finalEarly ? [] : [() => finalRead(tree, sentLine)]),
-      ])
+      // The runtime runs two agents at a time, in the order they are asked for. The reviewer and the final
+      // read take longest and vary most, so they start first and the checks take the first free slot.
+      let r, f, ran3
+      if (finalEarly) [r, ran3] = await parallel([reviewRound, () => runChecks('Review')])
+      else [r, f, ran3] = await parallel([reviewRound, () => finalRead(tree, sentLine), () => runChecks('Review')])
       let c = ran3 || { ...NO_CHECKS }
       if (c.probesInTheWay && !stopRequested) {
         note(`A reviewer's probe file kept part of checks ${checkRuns} from running, so they ran again after the review.`)
