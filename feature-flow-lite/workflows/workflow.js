@@ -496,7 +496,8 @@ const BASE_CHECKOUT = {
     ok: { type: 'boolean', description: 'True only if the checkout exists and its targeted test ran.' },
     path: { type: 'string', description: 'Absolute path of the checkout; empty if it was not made or was removed.' },
     size: { type: 'string', description: 'What du -sh printed for it.' },
-    error: { type: 'string', description: 'What failed, if anything; empty otherwise.' },
+    error: { type: 'string', description: 'Only when ok is false: what failed. Empty when ok is true.' },
+    remarks: { type: 'string', description: 'Anything else worth knowing (a test pattern that matched nothing, a step you did differently); empty if none.' },
   },
   required: ['ok', 'path', 'size', 'error'],
 }
@@ -1346,6 +1347,8 @@ async function pickTriggered() {
   if (picked) triggered = titles.filter(t => triggered.includes(t) || picked.titles.includes(t))
 }
 
+// From here a base checkout may exist; it is removed on every way out (finish() removes it too).
+try {
 phase('Build')
 let checks
 let firstReview
@@ -1751,3 +1754,6 @@ return await finish(blocked ? 'blocked' : checks.passed && blocking.length === 0
   project_file_lines_added: final ? final.project_file_lines_added : [],
   checks_passed: checks.passed,
 })
+} finally {
+  await removeBaseCheckout()
+}
