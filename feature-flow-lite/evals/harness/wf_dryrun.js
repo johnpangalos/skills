@@ -31,6 +31,8 @@ async function agent(prompt, o = {}) {
   // Every implementor call gets the request and the ranking, so it settles a criteria-step line against the request itself; reviewers don't.
   if (l.startsWith('implementor') && !(prompt.includes('RANKING:') && prompt.includes('REQUEST:'))) throw new Error(`${l} lacks the RANKING line or the request`)
   if (l.startsWith('reviewer') && prompt.includes('RANKING:')) throw new Error(`${l} got the implementor's RANKING line`)
+  // Fix rounds (and their resumes) are told the change is already there; the first build isn't.
+  if (l.startsWith('implementor') && /^implementor fix \d+/.test(l) !== prompt.includes('FIX ROUND:')) throw new Error(`${l}: FIX ROUND line wrong`)
   // A fix round may edit a test a reviewer named where the finding asks; it must not weaken or delete it.
   if (/^implementor fix \d+$/.test(l) && !firstFixFromChecks(prompt) && !prompt.includes("Don't weaken or delete a test a reviewer named")) throw new Error(`${l} lacks the named-test line`)
   if (prompt.includes('or a test the reviewer named') || prompt.includes('or a test a reviewer named')) throw new Error(`${l} still forbids editing a named test`)
