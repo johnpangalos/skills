@@ -189,6 +189,19 @@ const RESULT = {
   },
   required: ['status', 'summary', 'files_touched', 'findings', 'checks', 'open_questions'],
 }
+// The implementor's result: RESULT plus the lines it set aside under RANKING.
+const IMPL_RESULT = {
+  ...RESULT,
+  properties: {
+    ...RESULT.properties,
+    set_aside: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Each line you set aside under RANKING, as "<the line> | gave way to: <the higher-ranked line, quoted> | why: <one sentence>"; empty for none.',
+    },
+  },
+  required: [...RESULT.required, 'set_aside'],
+}
 const INVESTIGATION = {
   ...RESULT,
   properties: {
@@ -309,11 +322,17 @@ const RULING = {
         'What the implementor does now, in a few sentences: the route to take (concrete enough to follow: which mechanism, in which files), ' +
         'which criterion or constraint gave way and why, each test to change because it encodes the one that lost, and any earlier attempt in the tree to remove.',
     },
+    edits_needed: {
+      type: 'boolean',
+      description:
+        'False when the tree as the implementor left it already meets this ruling (it keeps that code and only a criteria or constraint line is ' +
+        'rewritten); true when the implementor must change a file.',
+    },
     acceptance_criteria: { type: 'string', description: 'The full list again, any losing line rewritten; every other line unchanged.' },
     constraints: { type: 'string', description: 'The full constraints again, any line this ruling lifts or narrows rewritten or removed; every other line unchanged.' },
     question: { type: 'string', description: 'When not decided: the one question for the user. Empty otherwise.' },
   },
-  required: ['decided', 'ruling', 'acceptance_criteria', 'constraints', 'question'],
+  required: ['decided', 'ruling', 'edits_needed', 'acceptance_criteria', 'constraints', 'question'],
 }
 const FINAL_READ = {
   type: 'object',
@@ -494,8 +513,20 @@ if (setup.existing_codebase) {
 
 const triggeredBlock = () =>
   triggered.length ? `TRIGGERED CHECKS:\n\n${triggered.map(t => catalog.get(t)).join('\n\n')}` : 'TRIGGERED CHECKS: none'
+// Lines an implementor set aside under RANKING ride along with the user's notes, so every
+// later step (reviewers, base comparison, rulings, final read, simplifier) sees them.
+const setAside = []
 const notesBlock = () =>
-  steering.length ? `NOTES FROM THE USER, SENT DURING THE RUN: (where one conflicts with the criteria, the note wins)\n${steering.map(s => `- ${s}`).join('\n')}` : ''
+  [
+    steering.length ? `NOTES FROM THE USER, SENT DURING THE RUN: (where one conflicts with the criteria, the note wins)\n${steering.map(s => `- ${s}`).join('\n')}` : '',
+    setAside.length
+      ? 'LINES THE IMPLEMENTOR SET ASIDE: (each one a line the criteria step added on its own judgment, giving way to the request, the ' +
+        "user's notes or a rule the repo writes down; a reviewer who finds the higher line doesn't say that, or that the line set aside came " +
+        `from the request or the repo, marks it [blocking])\n${setAside.map(s => `- ${s}`).join('\n')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
 // Where a parallel build works: its own checkout, never the main one.
 const workIn = dir =>
   dir
@@ -520,8 +551,26 @@ const proportion = () =>
 // a ruling don't get it: a blocked fix round can end the run on an earlier tree.
 const NO_ROUTE =
   'Look for a route that meets every acceptance criterion and constraint first; hard or long work on one is still yours to do. Only if ' +
-  'you have looked and every route you found breaks one of them, build none: stop with status blocked, name each route and the line it ' +
-  'breaks, and the orchestrator rules on them.'
+  'you have looked and every route you found breaks a line RANKING doesn\'t let you set aside, build none: stop with status blocked, name ' +
+  'each route and the line it breaks, and the orchestrator rules on them.'
+
+// 0.7.8: "don't edit a test the reviewer named" stopped a fix round whose finding asked for exactly that edit.
+const NAMED_TESTS =
+  "Don't edit the acceptance criteria or the triggered checks. Don't weaken or delete a test a reviewer named; edit it where that " +
+  'reviewer\'s finding asks you to.'
+
+// 0.7.8's rulings mostly settled a line the criteria step added on its own judgment against the
+// request or the code as it is, each a ruling plus a resumed implementor (3 to 6 minutes). The
+// implementor applies the same ranking itself and blocks only on what ranking can't settle.
+const RANKING =
+  'RANKING: the lines above don\'t weigh the same. (1) The request (REQUEST above), notes from the user, and behavior they say stays ' +
+  'the same; a reviewer\'s finding that reproduces a difference from the base tree which the criteria don\'t ask for counts here too. ' +
+  '(2) Rules the repo writes down (contributor docs, agent instructions, FEATURE_FLOW.md, CI config). (3) Every other CONSTRAINTS or ' +
+  'ACCEPTANCE CRITERIA line: the criteria step added it on its own judgment (a scope limit, a route it ruled out, a stricter reading, an ' +
+  'extra hostile case, a claim about what the code does today). When a rank-3 line conflicts with a rank-1 or rank-2 line, or states ' +
+  'what the code does today and the code does otherwise, follow the higher one or the code without stopping: set the rank-3 line aside ' +
+  'and list it under set_aside. Never set aside behavior the request asks for or says stays the same. Stop with status blocked only ' +
+  'when lines of the same rank conflict, or no route you can find meets the lines left.'
 
 function handoff(role, extra, dir, firstBuild = false) {
   const checks =
@@ -531,6 +580,7 @@ function handoff(role, extra, dir, firstBuild = false) {
         `The full checks (${setup.full_checks.join(' && ')}) run as their own step right after you; don't run them.`
   return [
     workIn(dir),
+    role === 'reviewer' ? '' : `REQUEST: (the user's words)\n${request.trim()}`,
     `GOAL: ${setup.goal}`,
     `FILES: ${files}`,
     `CONSTRAINTS: ${constraints}`,
@@ -541,6 +591,7 @@ function handoff(role, extra, dir, firstBuild = false) {
     role === 'reviewer' ? `PROJECT CHECKLIST: ${setup.project_checklist}` : '',
     triggeredBlock(),
     role === 'reviewer' ? '' : proportion(),
+    role === 'reviewer' ? '' : RANKING,
     firstBuild ? NO_ROUTE : '',
     ...extra,
   ]
@@ -619,6 +670,16 @@ async function rule(phaseName, stopped, sent) {
         'route whose behavior a reviewer reproduced going wrong (a [blocking] finding with a probe, not only a cited constraint) does not meet ' +
         'the criteria, and neither does a heuristic that guesses what the request asks the code to know. ' +
         'If the tree holds an attempt along a route you reject, say to remove it.',
+      // The last round's tree gets the checks and nothing else: 0.7.8's one last-round ruling chose a route that
+      // reached into another component's internals, which judges mark as over-scoped and no reviewer saw.
+      phaseName === 'Final read'
+        ? 'This is the last fix round: after it only the checks run, no reviewer or final read. Prefer the smallest route that closes what ' +
+          'stopped the implementor, documenting a limit included where the request does not ask for that case, over new code that reaches ' +
+          'into another component\'s internals.'
+        : '',
+      'Name only the edits; the targeted tests and the full checks run after the implementor as their own steps. If the tree as the ' +
+        'implementor left it already meets the ruling (it keeps that code and only a line of the criteria or constraints is rewritten), ' +
+        'set edits_needed to false and say so in the ruling.',
       'Set decided to false only if every route left changes something users would see that the request does not settle, and nothing in ' +
         'the request, the repo or the platform decides between them. A route that exists but costs code you would rather not write is not that.',
     ]
@@ -641,19 +702,27 @@ async function rule(phaseName, stopped, sent) {
     note(`Ruling ${rulings.length} changed the constraints; every later handoff carries the new ones.`)
   }
   note(`Ruling ${rulings.length}: ${ruling.ruling}`)
-  return ruling.ruling
+  return { text: ruling.ruling, editsNeeded: ruling.edits_needed !== false }
 }
 
 async function implementorCall(label, phaseName, extra, dir, firstBuild = false) {
-  const result = await agent(handoff('implementor', extra, dir, firstBuild), { ...ROLES.implementor, label, phase: phaseName, schema: RESULT })
+  const result = await agent(handoff('implementor', extra, dir, firstBuild), { ...ROLES.implementor, label, phase: phaseName, schema: IMPL_RESULT })
   ran.push(label)
   if (!result) note(`${label} returned nothing.`)
   else {
     history.push(`${label} (${result.status}): ${result.summary}`)
     if (result.files_touched.some(isTestFile)) testsTouched = true
+    const fresh = (result.set_aside || []).map(x => String(x).trim()).filter(x => x && !setAside.includes(x))
+    if (fresh.length) {
+      setAside.push(...fresh)
+      note(`${label} set aside ${fresh.length} line(s) of the criteria step's own under RANKING: ${fresh.join(' || ').slice(0, 500)}`)
+    }
   }
   return result
 }
+
+// No file touched: an empty list, or entries that only say none.
+const touchedNothing = r => r.files_touched.every(f => /^\s*(none\b|$)/i.test(String(f)))
 
 // One implementor call and the rulings it needs. A ruling resumes the same call:
 // it was cut short by the criteria, not by the implementor.
@@ -662,10 +731,25 @@ async function implementOnce(label, phaseName, extra, dir, firstBuild = false) {
   while (result && result.status === 'blocked' && rulings.length < MAX_RULINGS) {
     const ruling = await rule(phaseName, result, extra)
     if (ruling === undefined) break
-    result = await implementorCall(`${label} after ruling`, phaseName, [
+    // 0.7.8: a resume after a ruling that kept the code as it was took 4 minutes and changed no file.
+    const resume = [
       ...extra,
-      `ORCHESTRATOR'S RULING: (this settles what stopped you; the criteria and constraints above already say so, and it overrides "don't edit" for the tests it names)\n${ruling}`,
-    ], dir)
+      `ORCHESTRATOR'S RULING: (this settles what stopped you; the criteria and constraints above already say so, and it overrides "don't edit" and "don't weaken" for the tests it names)\n${ruling.text}`,
+      ruling.editsNeeded
+        ? 'Your earlier edits are still in the tree: make only the edits the ruling names, and keep what already meets it.'
+        : 'The ruling says the tree as you left it already meets it. Run only the targeted tests for the lines it rewrote; if they pass, ' +
+          'change nothing and return status pass at once.',
+    ]
+    result = await implementorCall(`${label} after ruling`, phaseName, resume, dir)
+    // 0.7.8: a resume returned pass with no file touched after a ruling that asked for edits, and the run took it.
+    if (result && result.status === 'pass' && ruling.editsNeeded && touchedNothing(result)) {
+      note(`${label} after ruling returned pass without touching a file, though the ruling asks for edits; asked once more.`)
+      result = await implementorCall(`${label} after ruling, again`, phaseName, [
+        ...resume,
+        'You returned without changing a file, but the ruling asks for edits. Make them now, or say in the summary why the tree already meets it.',
+      ], dir)
+      if (result && result.status === 'pass' && touchedNothing(result)) note(`${label} after ruling still changed no file; the ruling's edits may be missing, and the review sees the tree as it is.`)
+    }
   }
   return result
 }
@@ -860,6 +944,7 @@ async function finish(outcome, extra) {
     base_tree: base,
     diff_command: diffSince(base),
     rulings,
+    set_aside: setAside,
     question_for_the_user: question,
     notes,
     ...extra,
@@ -883,6 +968,7 @@ async function finish(outcome, extra) {
     unchanged.length ? `## Unchanged behavior\n\n${unchanged.map(u => `- ${u}`).join('\n')}` : '',
     steering.length ? `## Notes from the user\n\n${steering.map(s => `- ${s}`).join('\n')}` : '',
     rulings.length ? `## Rulings\n\n${rulings.map(r => `- ${r}`).join('\n')}` : '',
+    setAside.length ? `## Lines the implementor set aside (the criteria step's own, giving way to a higher-ranked line)\n\n${setAside.map(r => `- ${r}`).join('\n')}` : '',
     `## What ran\n\n${history.map(h => `- ${h}`).join('\n')}`,
     ...open,
     result.rejected_change
@@ -1201,7 +1287,7 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
   const before = checks.tree
   const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Review', [
     `REVIEWER'S BLOCKING FINDINGS: (the reviewers' own words; fix each one. A path under a temporary build-N checkout means the same file here.)\n${blocking.map(b => `- ${b}`).join('\n')}`,
-    "Don't edit the acceptance criteria, the triggered checks, or a test the reviewer named.",
+    NAMED_TESTS,
   ])
   if (fixed === undefined) break
   if (blocked) break
@@ -1270,7 +1356,7 @@ if ((sendBack.length > 0 || blocking.length > 0) && !stopRequested) {
   const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Final read', [
     blocking.length ? `REVIEWER'S BLOCKING FINDINGS: (still open; the reviewers' own words; fix each one)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
     sendBack.length ? `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}` : '',
-    "Don't edit the acceptance criteria, the triggered checks, or a test a reviewer named.",
+    NAMED_TESTS,
   ].filter(Boolean))
   if (blocked) return await finishBlocked('Final read', { open_blocking: blocking, open_final_read: sendBack, minor: minor() })
   if (fixed !== undefined) {
