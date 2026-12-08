@@ -530,9 +530,10 @@ if (opts.setup !== undefined) {
         'it needs at the moment it needs it. If you cannot name such a route, do not rule the approach out: leave it open, and write ' +
         'what it must not break as criteria a test can check. Never leave the build with no allowed route.',
       '2b. Today\'s behavior. Every line that says what the code does now (a criterion, a hostile input or an unchanged behavior that says ' +
-        '"as today", "stays", "falls back to", or gives a current result) is checked against the code before you write it: by reading it, and ' +
-        'only where reading cannot settle it, by one quick probe on the base tree (an existing test or a few lines, not a new browser or ' +
-        'integration suite). Leave out a claim you could not check.',
+        '"as today", "stays", "falls back to", or gives a current result) is checked by reading the code before you write it; run no probe ' +
+        'for it. Leave out a claim reading cannot settle. Where the platform or a library already acts on the feature by itself at some ' +
+        'moment (at mount, on load, on first read), say for each path whether that happens before or after the new code runs, and give a ' +
+        'hostile input for a path where it happens first.',
       '3. If the current folder is not inside a git repository, run `git init` and say so in constraints.',
       `4. After FEATURE_FLOW.md is final, run this and return its output as base_tree:\n${SNAPSHOT}`,
       '5. Read references/checks.md. Under triggered, list the titles (the text after "## ") of the sections whose trigger the request or ' +
@@ -543,11 +544,12 @@ if (opts.setup !== undefined) {
         "(\"run without the new option, the command prints exactly what it printed before\"). Under brief, write the short brief the final read " +
         'will work from instead of the repo.',
       '8. Before you return, check the set holds together, and fix it here rather than leave it to the build. (a) Every criterion and ' +
-        'hostile input can hold at the same time as every constraint and unchanged behavior, along a route you named or left open; ' +
-        'where two of your own lines conflict, narrow or drop yours, never what the request asks. (b) For each shared part the change ' +
-        'will edit (a function, component, module or type that other code uses), find its other users (search for its callers) and ' +
-        'check that your scope lines leave a route that keeps each of them as it is today; list them under unchanged_behaviors, and ' +
-        'widen a scope line that would force a change to one of them.',
+        'hostile input can hold at the same time as every constraint and unchanged behavior, along a route you named or left open; check ' +
+        'each unchanged behavior against every criterion on the same inputs (the same path, the same moment). Where two of your own lines ' +
+        'conflict, narrow or drop yours, never what the request asks. (b) For each shared part the change will edit (a function, component, ' +
+        'module or type that other code uses), search once for its other users, one level up: its callers, and the users of the parts that ' +
+        'call it. No deep reads. List them under unchanged_behaviors, and make sure your scope lines leave a route that keeps each of them as it ' +
+        'is today; widen a scope line that would force a change to one of them.',
       'Write each fact once: the goal in one or two sentences; files as one line per path with its role; criteria and hostile inputs as ' +
         'short lines, without restating the request\'s prose; the brief without repeating files or criteria.',
     ]
