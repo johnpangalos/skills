@@ -4,7 +4,7 @@ export const meta = {
   whenToUse:
     'A feature, a small project or a multi-file bug fix, when you want the feature-flow-lite pipeline run as a fixed script instead of by the main conversation. Pass the request as args: a string, or { request, pluginRoot, mode, setup, candidates }.',
   phases: [
-    { title: 'Criteria', detail: 'project file, acceptance criteria, sibling, hostile inputs, a brief for later steps' },
+    { title: 'Criteria', detail: 'project file, acceptance criteria, sibling, hostile inputs, files with what later steps need to know' },
     { title: 'Investigate', detail: 'investigator (haiku): files, callers and conventions for the build' },
     { title: 'Build', detail: 'implementors (haiku), tests first; with candidates > 1, side by side in separate checkouts and the best passing one is kept' },
     { title: 'Simplify', detail: 'simplifier (haiku), then the first check run; its edits are undone if the checks fail' },
@@ -218,21 +218,26 @@ export const meta = {
 //   only, never the network; at most about 4 min; its size is in the run summary;
 //   removed on every exit, a thrown error included). With it nothing takes the
 //   change out of the main checkout, so steps that used to wait for each other run
-//   at once on one snapshot read by its hash: after the simplifier, the first
-//   check run, the triggered-check pick and then the reviewer and the base
+//   together on one snapshot read by its hash (two at a time: the Workflow tool
+//   runs at most two agent() calls per workflow and queues the rest, in the order
+//   given): after the simplifier, the first check run, the reviewer and the base
 //   comparison (its base side probed in the base checkout), and the final read.
 //   They count only if those checks pass; otherwise they are set aside and 0.7.8's
-//   order runs. Review round 2 runs its checks and reviewer at once on the fixed
-//   tree. Reviewers name in-repo probe files zz_*; snapshots leave them out (files
-//   and folders), the checks runner doesn't count failures that name only them,
-//   and when a probe kept a whole package or suite from building or running
-//   (probes_in_the_way) the checks run again once the reviewers are done.
-//   Reviewers put back what they overwrote in the base checkout, and the round-2
-//   snapshot resets it. Without a base checkout (it fails, parallel builds, a new
-//   project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1 min on
-//   comp0), the first and second check runs (2.4 to 3.0 min each) and the
-//   triggered-check pick all sat on the critical path; every full check run in the
-//   11 builds of 0.7.7 and 0.7.8 passed first time.
+//   order runs. The triggered-check pick, which only reads the diff, runs
+//   alongside the simplifier, so the first review starts as soon as the simplified
+//   tree is snapshotted. Review round 2 runs its checks and reviewer side by side
+//   on the fixed tree. Reviewers name in-repo probe files zz_*; snapshots leave
+//   them out (files and folders), the checks runner doesn't count failures that
+//   name only them, and when a probe kept a whole package or suite from building
+//   or running (probes_in_the_way) the checks run again once the reviewers are
+//   done. Reviewers put back what they overwrote in the base checkout, and the
+//   round-2 snapshot resets it. Without a base checkout (it fails, parallel
+//   builds, a new project) the order is 0.7.8's. In 0.7.8 the base comparison (3.1
+//   min on comp0), the first and second check runs (2.4 to 3.0 min each) and the
+//   triggered-check pick all sat on the critical path (in the first 0.7.9 chi
+//   build the pick, then beside the first check run, was still the longer leg by
+//   0.2 min); every full check run in the 11 builds of 0.7.7 and 0.7.8 passed
+//   first time.
 // - The final read runs with the first review, not the second, so fix round 1 gets
 //   every finding (reviewer, base comparison, final read) at once and review round
 //   2 checks the final read's items too (one not done is blocking). A round 2 with
@@ -243,6 +248,65 @@ export const meta = {
 //   read sent back 2 to 6 items after the second review, so a second fix round
 //   that no reviewer saw (about 5 to 8 min plus a check run on comp0) ran every
 //   time. This replaces 0.7.8's final read alongside the second review.
+// - After the last fix round, when the only failing commands are quick checks
+//   (lint, format, types), one narrow implementor call outside the round count
+//   fixes exactly what they report, with no behavior or assertion change, and the
+//   checks run again; only if they still fail does back-to-green run. The first
+//   0.7.9 comp0 build (a pre-release) passed every hidden check and probe yet
+//   ended not mergeable: a lint warning in a test line of its last fix round sent
+//   the whole round back and reopened what it had fixed. Without a base checkout,
+//   the serial path's last back-to-green still has no such repair.
+//
+// What changed in 0.7.10 (from 0.7.9's final candidate, 1403688). Same goal:
+// faster and cheaper per build with the quality floors held. Each change below is
+// general, with its expected saving and evidence:
+// - The quick-check repair is one function, applied at both back-to-green points
+//   after the rounds are used up: the final round and the serial review path (no
+//   base checkout), which 0.7.9 left without it. Expected: no time on builds whose
+//   checks pass; on the serial path it keeps a lint-only slip from costing the
+//   last round, as on the first 0.7.9 comp0 build.
+// - The base checkout is removed alongside the last fix round's implementor (no
+//   reviewer uses it after that; the checks after it take the change out of the
+//   main checkout as in 0.7.8), not after the final checks. Expected: 0.1 to 0.2
+//   min off the path on builds that reach the last round (0.7.9 pre-release
+//   builds: 0.1 and 0.2 min at the very end); a run that ends after one round
+//   still removes it at the end.
+// - No separate brief from the criteria step: FILES carries what later steps need
+//   (one line per path, the sibling first, with the facts the change relies on:
+//   what the sibling does that it shares, how a library or the platform behaves
+//   there, a name already taken), and nothing the constraints or criteria say.
+//   Rulings and the final read get FILES instead of BRIEF; the final read also
+//   gets CONSTRAINTS (the brief used to carry the route). In 0.7.9's first builds
+//   files and brief repeated the same paths and roles (comp0: 2.9k plus 2.3k
+//   characters). On criteria-only runs FILES shrank (comp0 4.1k against 5.3k to
+//   5.6k characters, chi 1.9k against 3.3k) and the step took 3.1 min on comp0 and
+//   2.7 on chi against 3.8 to 4.5 and 3.7, with the probe-relevant cases still
+//   pinned. Expected: about 350 Opus output tokens and 0.3 to 0.7 min per build.
+// - Test placement in PROPORTION: tests go where the request or the repo's docs
+//   say, otherwise next to the existing tests of the code they cover, as the
+//   sibling's are; a shared test file only for cases that span several parts. The
+//   first 0.7.9 comp0 build put all 918 test lines in one root file though the
+//   request asked for tests next to the parts they cover. Untested in a real
+//   build.
+// - The final read reads the diff once, opens a whole file only where a hunk needs
+//   more context and the sibling only where FILES leaves the comparison open, and
+//   runs no tests or probes (the reviewers do). Under the two-agent cap about half
+//   its minutes land on round 1's path; in the 0.7.9 release candidate's comp0
+//   build it made 22 tool calls in 2.9 min against 4 to 12 in 0.7.8. Expected:
+//   $0.05 to $0.1 and 0.5 to 1 min of round 1 per comp0 build. Risk: in 0.7.8 its
+//   findings were real and probe-relevant; whether it found them by reading or by
+//   running is not in the traces, so this needs a real build before it ships.
+// - (to be filled in as changes are taken)
+//
+// Open from 0.7.9's builds: the Workflow tool runs at most two agent() calls per
+// workflow and queues the rest, so a group of more than two takes about its
+// agent-minutes over two, not its longest leg. Round 1 on comp0 still took about
+// 6.5 to 7 min against 9.5 in 0.7.8's order, on chi about 5.3 against 5.8.
+// Reordering the group doesn't help: with the measured legs every fixed order is
+// within 0.3 to 0.6 min of the best, and the longest leg differs between repos
+// (h4). The lever is round 1's work: e.g. base-side probes written and run in the
+// base checkout while the implementor works (one lane is idle then), or a first
+// check run of the quick checks and the touched tests only. Both need real builds.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
@@ -352,7 +416,13 @@ const SETUP = {
     existing_codebase: { type: 'boolean', description: 'False only for a new project in an empty repo.' },
     base_tree: { type: 'string', description: 'The output of the snapshot command.' },
     goal: { type: 'string' },
-    files: { type: 'string', description: 'Paths to read or change and what you know about them, the sibling path included.' },
+    files: {
+      type: 'string',
+      description:
+        'One line per path to read or change, the sibling first: its role and the facts about it the change relies on (what the sibling ' +
+        'does that the change shares, how a library or the platform behaves there, a name already taken). The later Opus steps work from ' +
+        'this instead of re-reading the repo. Facts only; what the constraints or criteria already say is not repeated here.',
+    },
     constraints: {
       type: 'string',
       description: 'Scope and rules for the build, one per line; each approach ruled out with its source and the route that meets every criterion.',
@@ -378,17 +448,11 @@ const SETUP = {
     },
     run_it: { type: 'string', description: "The project file's Run it line." },
     project_checklist: { type: 'string', description: "The project file's Reviewer checklist, word for word." },
-    brief: {
-      type: 'string',
-      description:
-        'At most about 25 lines for the later Opus steps, so they need not re-read the repo: the sibling and what it does that the change shares, ' +
-        'the files that matter and their roles, the conventions, and the risky inputs. Facts only, with paths.',
-    },
     triggered: { type: 'array', items: { type: 'string' }, description: 'Titles of the checks whose trigger the request or the criteria already match.' },
   },
   required: [
     'plugin_root', 'git_dir', 'project_file', 'existing_codebase', 'base_tree', 'goal', 'files', 'constraints', 'acceptance_criteria',
-    'unchanged_behaviors', 'approved_differences', 'targeted_check', 'full_checks', 'quick_checks', 'run_it', 'project_checklist', 'brief',
+    'unchanged_behaviors', 'approved_differences', 'targeted_check', 'full_checks', 'quick_checks', 'run_it', 'project_checklist',
     'triggered',
   ],
 }
@@ -605,8 +669,7 @@ if (opts.setup !== undefined) {
       '6. full_checks are every command under Checks: Full in the project file, even ones the request did not name. ' +
         'quick_checks are those of them that do not run the whole test suite (lint, format, type check).',
       '7. Under unchanged_behaviors, list what must behave exactly as on the base commit, each as something a probe can observe ' +
-        "(\"run without the new option, the command prints exactly what it printed before\"). Under brief, write the short brief the final read " +
-        'will work from instead of the repo.',
+        "(\"run without the new option, the command prints exactly what it printed before\").",
       '8. Before you return, check the set holds together, and fix it here rather than leave it to the build. (a) Every criterion and ' +
         'hostile input can hold at the same time as every constraint and unchanged behavior, along a route you named or left open; check ' +
         'each unchanged behavior against every criterion on the same inputs (the same path, the same moment). An unchanged behavior or a ' +
@@ -616,7 +679,7 @@ if (opts.setup !== undefined) {
         'call it. No deep reads. List them under unchanged_behaviors, and make sure your scope lines leave a route that keeps each of them as it ' +
         'is today; widen a scope line that would force a change to one of them.',
       'Write each fact once: the goal in one or two sentences; files as one line per path with its role; criteria and hostile inputs as ' +
-        'short lines, without restating the request\'s prose; the brief without repeating files or criteria.',
+        'short lines, without restating the request\'s prose; files without repeating the constraints or criteria.',
     ]
       .filter(Boolean)
       .join('\n'),
@@ -736,7 +799,9 @@ const proportion = () =>
   'keep code and tests in the repo\'s style and of about the size its neighbours have; where yours grows past about twice that, ' +
   'cut what no criterion, hostile input, triggered check or finding asks for. One test per criterion and hostile input, unless one test ' +
   'covers several. A triggered check gets one test of the kind it names, kept small: dozens of generated cases or iterations, not ' +
-  'thousands, and no multi-megabyte inputs or stress loops unless a criterion asks for them, whatever size or count the check\'s own text suggests.'
+  'thousands, and no multi-megabyte inputs or stress loops unless a criterion asks for them, whatever size or count the check\'s own text suggests. ' +
+  'Tests go where the request or the repo\'s docs say; otherwise next to the existing tests of the code they cover, as the sibling\'s are. ' +
+  'A shared test file only for cases that span several parts, never for all of them.'
 
 // The first build's implementor, finding no allowed route, stops for a ruling instead of
 // building a route the criteria or constraints rule out (0.7.7: one did, and the run paid
@@ -851,7 +916,7 @@ async function rule(phaseName, stopped, sent) {
       'You are the orchestrator of a feature-flow-lite run. The implementor stopped: it found the acceptance criteria and constraints ' +
         'contradicting each other or a test, or leaving no route that meets them all. Deciding what gives way is your job, not its. Edit no code or test.',
       `REQUEST:\n${request.trim()}`,
-      `BRIEF: (what the criteria step learned about this repo; read code only where it leaves the question open)\n${setup.brief}`,
+      `FILES: (what the criteria step learned about this repo; read code only where it leaves the question open)\n${files}`,
       `CONSTRAINTS:\n${constraints}`,
       `ACCEPTANCE CRITERIA:\n${criteria}`,
       notesBlock(),
@@ -1095,7 +1160,31 @@ async function runChecks(phaseName, dir) {
     .map(r => `${r.command}\n${r.failing_lines}`)
     .join('\n\n')
   history.push(`checks ${checkRuns}${dir ? ` in ${dir}` : ''}: ${failing === '' ? 'pass' : `fail: ${failing.slice(0, 300)}`}`)
-  return { passed: failing === '', failing, tree: result.tree.trim(), changed: result.changed_lines, probesInTheWay: result.probes_in_the_way === true }
+  return {
+    passed: failing === '',
+    failing,
+    failingCommands: result.results.filter(r => !r.passed).map(r => r.command.trim()),
+    tree: result.tree.trim(),
+    changed: result.changed_lines,
+    probesInTheWay: result.probes_in_the_way === true,
+  }
+}
+
+// When no fix round is left and the only failing commands are quick checks (lint, format, types),
+// one narrow repair outside the fix-round count, then the checks again, before back-to-green.
+// (RC0 comp0: a lint warning in a new test line sent the whole last round back and the run ended
+// not mergeable.) Test failures go straight to back-to-green.
+async function repairQuickChecks(checks, phaseName) {
+  const quick = new Set(setup.quick_checks.map(c => c.trim()))
+  const failingCommands = checks.failingCommands || []
+  if (checks.passed || stopRequested || blocked || !failingCommands.length || !failingCommands.every(c => quick.has(c))) return checks
+  note(`Only quick checks failed after the last fix round (${failingCommands.join(', ')}); one call fixed just those, then the checks ran again.`)
+  const fixed = await implementorCall(`implementor check repair`, phaseName, [
+    'CHECK REPAIR: no fix round is left and only the checks below fail. Fix exactly what they report, in the lines they name, with the ' +
+      `smallest edit: change no behavior and no test's assertions, and add nothing else. Then run ${failingCommands.join(' && ')} until they pass.\n${checks.failing}`,
+  ])
+  if (!fixed || fixed.status === 'blocked') return checks
+  return await runChecks(phaseName)
 }
 
 // Checks, and failing checks back to the implementor while fix rounds are left.
@@ -1488,7 +1577,14 @@ if (unchecked) {
   })
   beforeSimplify = snap ? snap.tree.trim() : undefined
 }
-const simplified = await agent(
+// Picking the triggered checks only reads the diff (the simplifier changes no behavior), so on a
+// single build it runs alongside the simplifier, off the path.
+const [simplified] = await parallel([
+  () => simplify(),
+  ...(unchecked ? [() => pickTriggered()] : []),
+])
+function simplify() {
+  return agent(
   [
     `GOAL: ${setup.goal}`,
     `ACCEPTANCE CRITERIA:\n${criteria}`,
@@ -1501,7 +1597,8 @@ const simplified = await agent(
     .filter(Boolean)
     .join('\n'),
   { ...ROLES.simplifier, label: 'simplifier', phase: 'Simplify', schema: RESULT },
-)
+  )
+}
 ran.push('simplifier')
 if (simplified) history.push(`simplifier: ${simplified.summary}`)
 const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0)
@@ -1518,7 +1615,7 @@ if (unchecked) {
   const [ran1, both1, read1] = await parallel([
     () => runChecks('Simplify'),
     async () => {
-      await pickTriggered()
+      if (!triggerPicked) await pickTriggered()
       return tree1 ? await parallel([firstReviewer, baseComparison]) : undefined
     },
     async () => (tree1 ? await finalRead(tree1, FIRST_ROUND_LINE) : undefined),
@@ -1603,10 +1700,11 @@ function finalRead(tree, open) {
   return agent(
     [
       'You are the orchestrator of a feature-flow-lite run, doing its final read. Edit no file.',
-      `BRIEF: (what the criteria step learned about this repo; read code beyond the diff only where the diff needs it)\n${setup.brief}`,
       `Read the whole change as a maintainer reviewing it would: \`git diff ${base} ${tree}\`. Read any file as it is in the change with ` +
-        `\`git show ${tree}:<path>\`, not from the working tree: another agent may be using it.`,
-      `FILES (the sibling is named here): ${files}`,
+        `\`git show ${tree}:<path>\`, not from the working tree: another agent may be using it. Read the diff once; open a whole file ` +
+        'only where a hunk needs more context, and the sibling only where FILES leaves the comparison open. Run no tests or probes: the reviewers do.',
+      `FILES: (the sibling first; what the criteria step learned about this repo; read code beyond the diff only where the diff needs it)\n${files}`,
+      `CONSTRAINTS: ${constraints}`,
       `ACCEPTANCE CRITERIA:\n${criteria}`,
       notesBlock(),
       open,
@@ -1707,6 +1805,7 @@ while ((blocking.length > 0 || sendBack.length > 0) && !blocked && !stopRequeste
     }
   }
   checks = await checkAndFix('Review')
+  if (!checks.passed && fixRounds >= MAX_FIX_ROUNDS) checks = await repairQuickChecks(checks, 'Review')
   if (!checks.passed) {
     // Back to green: the last tree that passed, with these findings open.
     note(`The fix rounds left the checks failing and none is left, so their edits were undone; the findings they were sent stay open. What failed: ${checks.failing.slice(0, 400)}`)
@@ -1767,15 +1866,20 @@ if (!finalEarly) {
 }
 if ((sendBack.length > 0 || blocking.length > 0 || !checks.passed) && !stopRequested) {
   const before = checks.passed ? checks.tree : lastGreen
-  const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Final read', [
-    checks.passed ? '' : `FAILING CHECKS: (fix these)\n${checks.failing}`,
-    blocking.length ? `REVIEWER'S BLOCKING FINDINGS: (still open; the reviewers' own words; fix each one)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
-    sendBack.length ? `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}` : '',
-    NAMED_TESTS,
-  ].filter(Boolean))
+  // No reviewer runs after this, so the base checkout goes now, alongside the last round, off the
+  // critical path; the checks after it take the change out of the main checkout as in 0.7.8.
+  const [fixed] = await parallel([
+    () => implement(`implementor fix ${fixRounds + 1}`, 'Final read', [
+      checks.passed ? '' : `FAILING CHECKS: (fix these)\n${checks.failing}`,
+      blocking.length ? `REVIEWER'S BLOCKING FINDINGS: (still open; the reviewers' own words; fix each one)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
+      sendBack.length ? `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}` : '',
+      NAMED_TESTS,
+    ].filter(Boolean)),
+    ...(baseDir ? [() => removeBaseCheckout()] : []),
+  ])
   if (blocked) return await finishBlocked('Final read', { open_blocking: blocking, open_final_read: sendBack, minor: minor() })
   if (fixed !== undefined) {
-    checks = await checkAndFix('Final read')
+    checks = await repairQuickChecks(await checkAndFix('Final read'), 'Final read')
     if (checks.passed) {
       if (blocking.length) note(`Sent to the last fix round and not reviewed again: ${blocking.join(' | ').slice(0, 400)}`)
       sendBack = []
