@@ -1,5 +1,5 @@
 // Dry-run workflow.js with stub agents, in seconds and for free. Usage: node wf_dryrun.js <workflow.js> [scenario]
-// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume nobase nobaserevert r2fail probes
+// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume nobase nobaserevert r2fail probes lintrepair
 const fs = require('fs')
 const src = fs.readFileSync(process.argv[2], 'utf8').replace(/^export const meta/m, 'const meta')
 const scenario = process.argv[3] || 'happy'
@@ -87,7 +87,9 @@ async function agent(prompt, o = {}) {
     const n = checkN + Number(process.env.CHK_SHIFT || 0)
     const fail = (scenario === 'revert' && n >= 2) || (scenario === 'buildfail' && n <= 2) || (scenario === 'blockedfirst' && checkN === 1) || (scenario === 'blockedred' && n === 2) || (scenario === 'nobaserevert' && n >= 2) || (scenario === 'r2fail' && n === 2)
     return {
-      results: [{ command: 'test', passed: !fail, failing_lines: fail ? 'x failed' : '', not_the_change: '' }],
+      results: scenario === 'lintrepair' && checkN === 3
+        ? [{ command: 'test', passed: true, failing_lines: '', not_the_change: '' }, { command: 'lint', passed: false, failing_lines: 'warning: unused x', not_the_change: '' }]
+        : [{ command: 'test', passed: !fail, failing_lines: fail ? 'x failed' : '', not_the_change: '' }],
       tree: fail ? 'BAD' : (l.includes('build-1') ? 'T1' : l.includes('build-2') ? 'T2' : 'T' + checkN), changed_lines: l.includes('build-1') ? 50 : 40,
       steer_text: scenario === 'steer' && n === 2 ? 'stop please' : '', steer_stop: scenario === 'steer' && n === 2,
       probes_in_the_way: scenario === 'probes' && (checkN === 1 || checkN === 3),
@@ -99,7 +101,7 @@ async function agent(prompt, o = {}) {
     return { main_tree: t, build_tree: t, did: 'ok' }
   }
   if (l === 'triggered checks') return { titles: ['Races'] }
-  if (l.startsWith('reviewer')) return res('pass', (l === 'reviewer' && !CLEAN) || (scenario === 'stillopen' && l === 'reviewer round 2') ? [{ tag: 'blocking', text: 'r-bug' }] : [])
+  if (l.startsWith('reviewer')) return res('pass', (l === 'reviewer' && !CLEAN) || ((scenario === 'stillopen' || scenario === 'lintrepair') && l === 'reviewer round 2') ? [{ tag: 'blocking', text: 'r-bug' }] : [])
   if (l === 'base comparison') return CLEAN ? res('pass', [{ tag: 'minor', text: 'eh' }]) : res('pass', [{ tag: 'blocking', text: 'new-only sub-ms rounding' }, { tag: 'blocking', text: 'probe p. Base: 90s. Change: rejected' }, { tag: 'minor', text: 'eh' }])
   if (l === 'snapshot before simplifier') return { tree: 'PRE', did: 'ok' }
   if (l === 'snapshot after blocked') return { tree: scenario === 'blockednoop' ? 'T1' : scenario === 'blockedfirst' ? 'BASE' : 'TB', did: 'ok' }
@@ -139,6 +141,8 @@ const EXPECT = {
   // The overlapped round's checks fail while its review passes: the failures go to the last fix round with the final read's findings.
   // A reviewer's probe kept part of a check run from running: the checks run again once the reviewers are done (rounds 1 and 2).
   probes: { outcome: 'done', result: { mergeable: true, fix_rounds: 1 }, calls: ['checks 1', 'reviewer', 'base comparison', 'checks 2', 'implementor fix 1', 'snapshot for review round', 'checks 3', 'reviewer round 2', 'checks 4'] },
+  // Only a quick check (lint) fails after the last round: one narrow repair outside the round count, not back-to-green.
+  lintrepair: { outcome: 'done', result: { mergeable: true, fix_rounds: 2 }, calls: ['implementor fix 2', 'checks 3', 'implementor check repair', 'checks 4'], never: ['back to last passing tree'] },
   r2fail: { outcome: 'done', result: { mergeable: true }, calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'implementor fix 2', 'checks 3'], never: ['back to last passing tree'] },
   criteria: { outcome: 'criteria ready', calls: ['criteria', 'checks catalog'], never: ['investigator', 'implementor'] },
   parallel: { outcome: 'done', calls: ['parallel checkouts', 'implementor 1 of 2', 'reviewer, build 1', 'apply build 2', 'remove checkouts'] },
