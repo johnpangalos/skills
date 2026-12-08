@@ -9,7 +9,7 @@ const SETUP = {
   plugin_root: '/p', git_dir: '/r/.git', project_file: { written: false, lines_added: [] }, existing_codebase: true, base_tree: 'BASE',
   goal: 'g', files: 'f', constraints: 'c', acceptance_criteria: '- a', unchanged_behaviors: ['u1'], approved_differences: '',
   targeted_check: 't', full_checks: ['test', 'lint'], quick_checks: ['lint'], run_it: 'r', project_checklist: 'pc', brief: 'b',
-  checks_catalog: [{ title: 'Races', text: '## Races\n\nTrigger: x' }], triggered: ['Races', 'Nope'],
+  triggered: ['Races', 'Nope'],
 }
 let checkN = 0
 // The review clears the build, and the final read's fix round blocks.
@@ -26,6 +26,7 @@ async function agent(prompt, o = {}) {
   const firstBuildCall = l === 'implementor' || /^implementor \d+ of \d+$/.test(l)
   if (firstBuildCall && !prompt.includes('stop with status blocked')) throw new Error(`${l} lacks the no-route line`)
   if (!firstBuildCall && prompt.includes('stop with status blocked')) throw new Error(`${l} got the first build's no-route line`)
+  if (l === 'implementor' && !prompt.includes('## Races')) throw new Error('implementor lacks the triggered check copied by the catalog runner')
   if (l === 'simplifier' && !prompt.includes('Tests count too')) throw new Error('simplifier lacks the tests line')
   // Every implementor call gets the request and the ranking, so it settles a criteria-step line against the request itself; reviewers don't.
   if (l.startsWith('implementor') && !(prompt.includes('RANKING:') && prompt.includes('REQUEST:'))) throw new Error(`${l} lacks the RANKING line or the request`)
@@ -38,6 +39,8 @@ async function agent(prompt, o = {}) {
   // Lines an implementor set aside reach every later reviewer.
   if (scenario === 'setaside' && l.startsWith('reviewer') && !prompt.includes('LINES THE IMPLEMENTOR SET ASIDE')) throw new Error(`${l} lacks the set-aside lines`)
   if (l === 'investigator') return { ...res(), conventions: ['conv'] }
+  if (l === 'criteria' && /checks_catalog|copied exactly/.test(prompt)) throw new Error('the criteria step is asked to copy references/checks.md (the catalog runner does)')
+  if (l === 'checks catalog') return { plugin_root: '/p', sections: [{ title: 'Races', text: '## Races\n\nTrigger: x' }] }
   if (l === 'criteria') return scenario === 'pfwritten' ? { ...SETUP, project_file: { written: true, lines_added: ['Kind: k'] } } : SETUP
   // The base checkout (made alongside the first implementor); without it the review steps run one after another.
   const NOBASE = scenario.startsWith('nobase')
@@ -132,7 +135,7 @@ const EXPECT = {
   nobaserevert: { calls: ['implementor fix 1', 'checks 2', 'implementor fix 2', 'checks 3', 'back to last passing tree', 'final read'] },
   // The overlapped round's checks fail while its review passes: the failures go to the last fix round with the final read's findings.
   r2fail: { outcome: 'done', result: { mergeable: true }, calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'implementor fix 2', 'checks 3'], never: ['back to last passing tree'] },
-  criteria: { outcome: 'criteria ready', never: ['investigator', 'implementor'] },
+  criteria: { outcome: 'criteria ready', calls: ['criteria', 'checks catalog'], never: ['investigator', 'implementor'] },
   parallel: { outcome: 'done', calls: ['parallel checkouts', 'implementor 1 of 2', 'reviewer, build 1', 'apply build 2', 'remove checkouts'] },
   noworktree: { outcome: 'done', calls: ['parallel checkouts', 'implementor', 'simplifier'] },
   // A blocked end hands over only the last clean tree (checks passed, review left nothing blocking) or the base tree.
