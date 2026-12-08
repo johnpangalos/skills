@@ -400,6 +400,16 @@ const WORKTREES = {
   },
   required: ['ok', 'dirs', 'error'],
 }
+const BASE_CHECKOUT = {
+  type: 'object',
+  properties: {
+    ok: { type: 'boolean', description: 'True only if the checkout exists and its targeted test ran.' },
+    path: { type: 'string', description: 'Absolute path of the checkout; empty if it was not made or was removed.' },
+    size: { type: 'string', description: 'What du -sh printed for it.' },
+    error: { type: 'string', description: 'What failed, if anything; empty otherwise.' },
+  },
+  required: ['ok', 'path', 'size', 'error'],
+}
 const APPLIED = {
   type: 'object',
   properties: {
@@ -833,16 +843,22 @@ async function makeBaseCheckout() {
       `- Run this as one command; it prints the checkout's path:`,
       `  \`c=$(git commit-tree ${base} $(git rev-parse -q --verify HEAD >/dev/null && echo -p HEAD) -m "feature-flow-lite base") && ` +
         'd=$(mktemp -d)/base && git worktree add -q --detach "$d" "$c" && echo "$d"`',
-      `- Make it runnable the way the main checkout is. ${INSTALL_DEPS}`,
+      '- Make it runnable the way the main checkout is, only from what is already on this machine, never from the network: install its ' +
+        'dependencies offline from the local cache (pnpm install --offline, npm ci --offline, uv sync --offline, bundle install --local, ' +
+        'GOFLAGS=-mod=mod GOPROXY=off go mod download; nothing for a repo with no dependencies). Copy any other ignored file the checks ' +
+        'need (a local env file, a generated config) from the main checkout. If the tool has no offline mode or the offline install fails, stop there.',
       `- In it, run ${setup.targeted_check} on one existing test file to show it runs.`,
-      "Return the checkout's absolute path as the only entry of dirs. ok is false if any step failed, with what failed under error. " +
-        "Don't spend more than about 4 minutes: if it isn't runnable by then, remove it (\`git worktree remove --force <path>\`) and return ok false.",
+      '- Report its size on disk: `du -sh <path>`.',
+      "Return the checkout's absolute path as path. ok is false if any step failed, with what failed under error. Don't spend more than " +
+        'about 4 minutes: if it is not runnable by then, or any step failed, remove it (`git worktree remove --force <path>`) and return ok false.',
     ].join('\n'),
-    { ...RUNNER, label: 'base checkout', phase: 'Build', schema: WORKTREES },
+    { ...RUNNER, label: 'base checkout', phase: 'Build', schema: BASE_CHECKOUT },
   )
-  const d = made && made.ok && made.dirs.length ? made.dirs[0].trim() : ''
-  if (d) baseDir = d
-  else note(`No base checkout (${made ? made.error || 'no path' : 'no answer'}); the review steps run one after another.`)
+  const d = made && made.ok ? made.path.trim() : ''
+  if (d) {
+    baseDir = d
+    history.push(`base checkout: ${d} (${made.size.trim()})`)
+  } else note(`No base checkout (${made ? made.error || 'no path' : 'no answer'}); the review steps ran one after another.`)
 }
 async function removeBaseCheckout() {
   if (!baseDir) return
