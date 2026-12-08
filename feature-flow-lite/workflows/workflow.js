@@ -258,6 +258,17 @@ export const meta = {
 // What changed in 0.7.10 (from 0.7.9's final candidate, 1403688). Same goal:
 // faster and cheaper per build with the quality floors held. Each change below is
 // general, with its expected saving and evidence:
+// - The quick-check repair is one function, applied at both back-to-green points
+//   after the rounds are used up: the final round and the serial review path (no
+//   base checkout), which 0.7.9 left without it. Expected: no time on builds whose
+//   checks pass; on the serial path it keeps a lint-only slip from costing the
+//   last round, as on the first 0.7.9 comp0 build.
+// - The base checkout is removed alongside the last fix round's implementor (no
+//   reviewer uses it after that; the checks after it take the change out of the
+//   main checkout as in 0.7.8), not after the final checks. Expected: 0.1 to 0.2
+//   min off the path on builds that reach the last round (0.7.9 pre-release
+//   builds: 0.1 and 0.2 min at the very end); a run that ends after one round
+//   still removes it at the end.
 // - (to be filled in as changes are taken)
 //
 // Open from 0.7.9's builds: the Workflow runtime ran at most two agents at a time
