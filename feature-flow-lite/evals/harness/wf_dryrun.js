@@ -51,6 +51,8 @@ async function agent(prompt, o = {}) {
   if ((l.startsWith('ruling') || l === 'final read') && !(prompt.includes('FILES: (') && prompt.includes('CONSTRAINTS'))) throw new Error(`${l} lacks FILES or CONSTRAINTS`)
   // The check repair runs at low effort; every other implementor call keeps the role's medium.
   if (l.startsWith('implementor') && (o.effort === 'low') !== (l === 'implementor check repair')) throw new Error(`${l} at effort ${o.effort}`)
+  // The repair formats only the files the failing check names, with the project's own formatter: never the whole repo.
+  if (l === 'implementor check repair' && !(prompt.includes("the project's own") && prompt.includes('never on the whole repo'))) throw new Error('check repair may format beyond the change')
   if (l === 'final read' && !prompt.includes('Read the diff once')) throw new Error('final read lacks the read-once line')
   if (l.startsWith('implementor') && !prompt.includes('Tests go where the request')) throw new Error(`${l} lacks the test placement line`)
   if (l === 'criteria' && /checks_catalog|copied exactly/.test(prompt)) throw new Error('the criteria step is asked to copy references/checks.md (the catalog runner does)')

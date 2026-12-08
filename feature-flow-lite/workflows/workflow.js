@@ -1270,7 +1270,9 @@ async function repairQuickChecks(checks, phaseName) {
   note(`Only quick checks failed after the last fix round (${failingCommands.join(', ')}); one call fixed just those, then the checks ran again.`)
   const fixed = await implementorCall(`implementor check repair`, phaseName, [
     'CHECK REPAIR: no fix round is left and only the checks below fail. Fix exactly what they report, in the lines they name, with the ' +
-      `smallest edit: change no behavior and no test's assertions, and add nothing else. Then run ${failingCommands.join(' && ')} until they pass.\n${checks.failing}`,
+      `smallest edit: change no behavior and no test's assertions, and add nothing else. A formatter or auto-fixer is the project's own ` +
+      `(the one the failing check runs) and runs only on the files it names, never on the whole repo or on lines the change did not touch ` +
+      `(\`git diff --name-only ${base} "$(${SNAPSHOT})"\` lists the change's files). Then run ${failingCommands.join(' && ')} until they pass.\n${checks.failing}`,
   ])
   if (!fixed || fixed.status === 'blocked') return checks
   return await runChecks(phaseName)
