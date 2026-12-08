@@ -1459,7 +1459,14 @@ if (unchecked) {
   })
   beforeSimplify = snap ? snap.tree.trim() : undefined
 }
-const simplified = await agent(
+// Picking the triggered checks only reads the diff (the simplifier changes no behavior), so on a
+// single build it runs alongside the simplifier, off the path.
+const [simplified] = await parallel([
+  () => simplify(),
+  ...(unchecked ? [() => pickTriggered()] : []),
+])
+function simplify() {
+  return agent(
   [
     `GOAL: ${setup.goal}`,
     `ACCEPTANCE CRITERIA:\n${criteria}`,
@@ -1472,7 +1479,8 @@ const simplified = await agent(
     .filter(Boolean)
     .join('\n'),
   { ...ROLES.simplifier, label: 'simplifier', phase: 'Simplify', schema: RESULT },
-)
+  )
+}
 ran.push('simplifier')
 if (simplified) history.push(`simplifier: ${simplified.summary}`)
 const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0)
@@ -1489,7 +1497,7 @@ if (unchecked) {
   const [ran1, both1, read1] = await parallel([
     () => runChecks('Simplify'),
     async () => {
-      await pickTriggered()
+      if (!triggerPicked) await pickTriggered()
       return tree1 ? await parallel([firstReviewer, baseComparison]) : undefined
     },
     async () => (tree1 ? await finalRead(tree1, FIRST_ROUND_LINE) : undefined),
