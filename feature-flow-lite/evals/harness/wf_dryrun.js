@@ -1,5 +1,5 @@
 // Dry-run workflow.js with stub agents, in seconds and for free. Usage: node wf_dryrun.js <workflow.js> [scenario]
-// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume nobase nobaserevert r2fail
+// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume nobase nobaserevert r2fail probes
 const fs = require('fs')
 const src = fs.readFileSync(process.argv[2], 'utf8').replace(/^export const meta/m, 'const meta')
 const scenario = process.argv[3] || 'happy'
@@ -53,6 +53,7 @@ async function agent(prompt, o = {}) {
   if (!baseMade && l === 'base comparison' && !prompt.includes('git apply -R')) throw new Error('base comparison without a base checkout lacks the base-tree route')
   if (baseMade && l.startsWith('checks') && !prompt.includes('zz_*')) throw new Error(`${l} runs beside reviewers but isn't told their zz_* probe files aren't the change`)
   if (l === 'snapshot after simplifier') return { tree: 'T' + (checkN + 1), did: 'ok' }
+  if (l === 'snapshot for review round' && !prompt.includes('clean -fdq')) throw new Error('the base checkout is not put back before review round 2')
   if (l === 'snapshot for review round') return { tree: 'T' + (checkN + 1), did: 'ok' }
   if (l === 'remove base checkout') { if (!prompt.includes('/t/base')) throw new Error('removes the wrong checkout'); return 'done' }
   if (l === 'parallel checkouts') return scenario === 'noworktree' ? { ok: false, dirs: [], error: 'boom' } : { ok: true, dirs: ['/t/a/build-1', '/t/b/build-2'], error: '' }
@@ -87,6 +88,7 @@ async function agent(prompt, o = {}) {
       results: [{ command: 'test', passed: !fail, failing_lines: fail ? 'x failed' : '', not_the_change: '' }],
       tree: fail ? 'BAD' : (l.includes('build-1') ? 'T1' : l.includes('build-2') ? 'T2' : 'T' + checkN), changed_lines: l.includes('build-1') ? 50 : 40,
       steer_text: scenario === 'steer' && n === 2 ? 'stop please' : '', steer_stop: scenario === 'steer' && n === 2,
+      probes_in_the_way: scenario === 'probes' && (checkN === 1 || checkN === 3),
     }
   }
   if (l.startsWith('reviewer, build')) return res('pass', l.endsWith('1') ? [{ tag: 'blocking', text: 'bug' }] : [])
@@ -126,7 +128,6 @@ async function parallel(ts) { return Promise.all(ts.map(t => t().catch(e => { co
 // result: fields of the result that must equal these values; has / lacks: fields that must be (non-empty) / absent or empty.
 // A scenario not listed here is only run. When you change a path on purpose, update its line here.
 const EXPECT = {
-  // With a base checkout: base comparison alongside the first reviewer; checks, review round 2 and the final read at once on one snapshot.
   // With a base checkout: the reviewer, base comparison and final read all run alongside checks 1 on one snapshot, fix round 1 gets every
   // finding, and checks 2 run alongside review round 2; a clean round 2 ends the run after one fix round.
   happy: { outcome: 'done', result: { mergeable: true, fix_rounds: 1 }, has: ['project_file_suggested'], calls: ['implementor', 'base checkout', 'simplifier', 'snapshot after simplifier', 'checks 1', 'triggered checks', 'final read', 'reviewer', 'base comparison', 'implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'remove base checkout'], never: ['project file lines', 'implementor fix 2'] },
@@ -134,6 +135,8 @@ const EXPECT = {
   nobase: { outcome: 'done', result: { mergeable: true }, calls: ['implementor', 'base checkout', 'simplifier', 'checks 1', 'reviewer', 'base comparison', 'implementor fix 1', 'checks 2', 'reviewer round 2', 'final read', 'implementor fix 2'], never: ['snapshot for review round', 'remove base checkout'] },
   nobaserevert: { calls: ['implementor fix 1', 'checks 2', 'implementor fix 2', 'checks 3', 'back to last passing tree', 'final read'] },
   // The overlapped round's checks fail while its review passes: the failures go to the last fix round with the final read's findings.
+  // A reviewer's probe kept part of a check run from running: the checks run again once the reviewers are done (rounds 1 and 2).
+  probes: { outcome: 'done', result: { mergeable: true, fix_rounds: 1 }, calls: ['checks 1', 'reviewer', 'base comparison', 'checks 2', 'implementor fix 1', 'snapshot for review round', 'checks 3', 'reviewer round 2', 'checks 4'] },
   r2fail: { outcome: 'done', result: { mergeable: true }, calls: ['implementor fix 1', 'snapshot for review round', 'checks 2', 'reviewer round 2', 'implementor fix 2', 'checks 3'], never: ['back to last passing tree'] },
   criteria: { outcome: 'criteria ready', calls: ['criteria', 'checks catalog'], never: ['investigator', 'implementor'] },
   parallel: { outcome: 'done', calls: ['parallel checkouts', 'implementor 1 of 2', 'reviewer, build 1', 'apply build 2', 'remove checkouts'] },
