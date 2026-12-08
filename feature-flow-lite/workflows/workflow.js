@@ -1814,12 +1814,17 @@ if (!finalEarly) {
 }
 if ((sendBack.length > 0 || blocking.length > 0 || !checks.passed) && !stopRequested) {
   const before = checks.passed ? checks.tree : lastGreen
-  const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Final read', [
-    checks.passed ? '' : `FAILING CHECKS: (fix these)\n${checks.failing}`,
-    blocking.length ? `REVIEWER'S BLOCKING FINDINGS: (still open; the reviewers' own words; fix each one)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
-    sendBack.length ? `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}` : '',
-    NAMED_TESTS,
-  ].filter(Boolean))
+  // No reviewer runs after this, so the base checkout goes now, alongside the last round, off the
+  // critical path; the checks after it take the change out of the main checkout as in 0.7.8.
+  const [fixed] = await parallel([
+    () => implement(`implementor fix ${fixRounds + 1}`, 'Final read', [
+      checks.passed ? '' : `FAILING CHECKS: (fix these)\n${checks.failing}`,
+      blocking.length ? `REVIEWER'S BLOCKING FINDINGS: (still open; the reviewers' own words; fix each one)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
+      sendBack.length ? `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}` : '',
+      NAMED_TESTS,
+    ].filter(Boolean)),
+    ...(baseDir ? [() => removeBaseCheckout()] : []),
+  ])
   if (blocked) return await finishBlocked('Final read', { open_blocking: blocking, open_final_read: sendBack, minor: minor() })
   if (fixed !== undefined) {
     checks = await repairQuickChecks(await checkAndFix('Final read'), 'Final read')

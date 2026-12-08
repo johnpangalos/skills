@@ -49,7 +49,8 @@ async function agent(prompt, o = {}) {
   const NOBASE = scenario.startsWith('nobase')
   if (l === 'base checkout' && !(prompt.includes('never from the network') && prompt.includes('du -sh'))) throw new Error('base checkout may install from the network or reports no size')
   if (l === 'base checkout') return NOBASE ? { ok: false, path: '', size: '', error: 'no offline cache' } : { ok: true, path: '/t/base', size: '1.2G', error: '' }
-  const baseMade = calls.includes('base checkout') && !NOBASE
+  // Made, and not yet removed by an earlier call (it goes alongside the last fix round).
+  const baseMade = calls.includes('base checkout') && !NOBASE && !calls.slice(0, -1).includes('remove base checkout')
   // With a base checkout nobody takes the change out of the main checkout: agents running alongside each other rely on it.
   if (baseMade && (l === 'base comparison' || l.startsWith('reviewer') || l.startsWith('checks')) && prompt.includes('git apply -R')) throw new Error(`${l} takes the change out of the shared checkout`)
   if (baseMade && (l === 'base comparison' || l === 'reviewer' || l.startsWith('reviewer round')) && !prompt.includes('/t/base')) throw new Error(`${l} is not told about the base checkout`)
@@ -161,7 +162,7 @@ const EXPECT = {
   // The first review runs alongside checks 1 and is set aside when they fail; it runs again once they pass.
   buildfail: { calls: ['simplifier', 'checks 1', 'reviewer', 'base comparison', 'revert simplifier', 'checks 2', 'implementor fix 1', 'checks 3', 'reviewer', 'base comparison', 'final read'] },
   // Review round 2 still blocks: the last fix round, unreviewed, then the checks.
-  stillopen: { outcome: 'done', result: { fix_rounds: 2 }, calls: ['final read', 'implementor fix 1', 'reviewer round 2', 'implementor fix 2', 'checks 3'] },
+  stillopen: { outcome: 'done', result: { fix_rounds: 2 }, calls: ['final read', 'implementor fix 1', 'reviewer round 2', 'implementor fix 2', 'remove base checkout', 'checks 3'] },
   steer: { outcome: 'stopped by the user', never: ['implementor fix 2'] },
   pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 1', 'checks 2'] },
   // An implementor that sets a criteria-step line aside under RANKING doesn't stop for a ruling; the line reaches the reviewers and the report.
