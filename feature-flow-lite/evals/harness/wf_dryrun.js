@@ -85,7 +85,7 @@ async function agent(prompt, o = {}) {
   if (l === 'remove base checkout') { if (!prompt.includes('/t/base')) throw new Error('removes the wrong checkout'); return 'done' }
   if (l === 'parallel checkouts') return scenario === 'noworktree' ? { ok: false, dirs: [], error: 'boom' } : { ok: true, dirs: ['/t/a/build-1', '/t/b/build-2'], error: '' }
   if (l === 'implementor' && (scenario === 'blockedfirst' || scenario === 'noedit' || scenario === 'emptyresume')) return res('blocked')
-  if (l === 'implementor' && scenario === 'setaside') return { ...res(), set_aside: ['- criteria line a | gave way to: do x | why: w', 'Reviewer fix direction: do y | gave way to: c | why: w'] }
+  if (l === 'implementor' && scenario === 'setaside') return { ...res(), set_aside: ['- criteria line a | gave way to: do x | why: w', 'Reviewer fix direction: do y | gave way to: c | why: w', 'The full suites were not re-run.'] }
   if (l === 'implementor fix 1' && (scenario === 'blockedfix' || scenario === 'blockedred' || CLEAN)) return res('blocked')
   if (l.startsWith('ruling') && scenario === 'ruled') {
     // The ruling sees the constraints and what the implementor was sent, and may lift a constraint.
@@ -216,6 +216,8 @@ if (!R1) Object.assign(EXPECT, {
 function expectFailures(r) {
   // Every build result tells the main conversation it has all it needs to relay, so it runs no checking commands of its own.
   if (typeof r.for_the_main_conversation === 'string' && r.outcome !== 'criteria ready' && !r.for_the_main_conversation.includes('run no command')) return ['for_the_main_conversation lacks the no-command line']
+  // A set_aside entry with no "gave way to" is a remark: kept in the notes, never reported as a declined finding.
+  if (scenario === 'setaside' && (JSON.stringify(r.declined_findings || []).includes('not re-run') || !JSON.stringify(r.notes || []).includes('not re-run') || (r.set_aside || []).length !== 1 || (r.declined_findings || []).length !== 1)) return ['setaside: a remark in set_aside was not kept as a note only']
   const e = EXPECT[scenario]
   if (!e) return []
   const bad = []
