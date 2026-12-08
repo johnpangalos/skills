@@ -1112,7 +1112,11 @@ async function implementorCall(label, phaseName, extra, dir, firstBuild = false)
     if (result.files_touched.some(isTestFile)) testsTouched = true
     // Only a line of the criteria or constraints can be set aside. RC0's chi build set aside a reviewer's
     // reproduced finding in the last, unreviewed round; such an entry is kept as a declined finding instead.
-    const fresh = (result.set_aside || []).map(x => String(x).trim()).filter(x => x && !setAside.includes(x) && !declined.includes(x))
+    // An entry without "| gave way to" sets nothing aside (RC2 comp0 #3 put "the full suites were not re-run" there): a note.
+    const all = (result.set_aside || []).map(x => String(x).trim()).filter(x => x && !setAside.includes(x) && !declined.includes(x))
+    const fresh = all.filter(x => GAVE_WAY.test(x))
+    const loose = all.filter(x => !GAVE_WAY.test(x))
+    if (loose.length) note(`${label} (a remark, not a line set aside): ${loose.join(' || ').slice(0, 500)}`)
     const own = fresh.filter(isCriteriaLine)
     const notOwn = fresh.filter(x => !isCriteriaLine(x))
     if (own.length) {
@@ -1129,6 +1133,7 @@ async function implementorCall(label, phaseName, extra, dir, firstBuild = false)
 
 // Whether a set_aside entry quotes a line of the current criteria or constraints (loosely: its
 // first words, ignoring case, spacing, list marks and quotes).
+const GAVE_WAY = /\|\s*gave way to/i
 const squash = t => String(t).toLowerCase().replace(/[`'"*]/g, '').replace(/\s+/g, ' ').trim()
 function isCriteriaLine(entry) {
   const line = squash(String(entry).split(/\s\|\s*gave way to/i)[0].replace(/^\s*[-*]\s*/, ''))
