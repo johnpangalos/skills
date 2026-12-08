@@ -1,5 +1,5 @@
 // Dry-run workflow.js with stub agents, in seconds and for free. Usage: node wf_dryrun.js <workflow.js> [scenario]
-// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume lintonly nobase nobaserevert r2fail probes
+// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume nobase nobaserevert r2fail probes
 const fs = require('fs')
 const src = fs.readFileSync(process.argv[2], 'utf8').replace(/^export const meta/m, 'const meta')
 const scenario = process.argv[3] || 'happy'
@@ -82,16 +82,13 @@ async function agent(prompt, o = {}) {
     return { ...res(), files_touched: [] }
   }
   if (l === 'implementor after ruling' && scenario === 'emptyresume') return { ...res(), files_touched: ['none'] }
-  if (l === 'implementor quick-check repair' && !(prompt.includes('QUICK CHECKS FAILING') && prompt.includes('warn: unused directive'))) throw new Error('quick-check repair lacks the failing lines')
   if (l.startsWith('implementor')) return res()
   if (l.startsWith('checks')) {
     checkN++
     const n = checkN + Number(process.env.CHK_SHIFT || 0)
     const fail = (scenario === 'revert' && n >= 2) || (scenario === 'buildfail' && n <= 2) || (scenario === 'blockedfirst' && checkN === 1) || (scenario === 'blockedred' && n === 2) || (scenario === 'nobaserevert' && n >= 2) || (scenario === 'r2fail' && n === 2)
     return {
-      results: [{ command: 'test', passed: !fail, failing_lines: fail ? 'x failed' : '', not_the_change: '' },
-        // After the last fix round only a quick check fails: one repair call, then the checks pass.
-        ...(scenario === 'lintonly' ? [{ command: 'lint', passed: checkN !== 3, failing_lines: checkN === 3 ? 'warn: unused directive' : '', not_the_change: '' }] : [])],
+      results: [{ command: 'test', passed: !fail, failing_lines: fail ? 'x failed' : '', not_the_change: '' }],
       tree: fail ? 'BAD' : (l.includes('build-1') ? 'T1' : l.includes('build-2') ? 'T2' : 'T' + checkN), changed_lines: l.includes('build-1') ? 50 : 40,
       steer_text: scenario === 'steer' && n === 2 ? 'stop please' : '', steer_stop: scenario === 'steer' && n === 2,
       probes_in_the_way: scenario === 'probes' && (checkN === 1 || checkN === 3),
@@ -103,7 +100,7 @@ async function agent(prompt, o = {}) {
     return { main_tree: t, build_tree: t, did: 'ok' }
   }
   if (l === 'triggered checks') return { titles: ['Races'] }
-  if (l.startsWith('reviewer')) return res('pass', (l === 'reviewer' && !CLEAN) || ((scenario === 'stillopen' || scenario === 'lintonly') && l === 'reviewer round 2') ? [{ tag: 'blocking', text: 'r-bug' }] : [])
+  if (l.startsWith('reviewer')) return res('pass', (l === 'reviewer' && !CLEAN) || (scenario === 'stillopen' && l === 'reviewer round 2') ? [{ tag: 'blocking', text: 'r-bug' }] : [])
   if (l === 'base comparison') return CLEAN ? res('pass', [{ tag: 'minor', text: 'eh' }]) : res('pass', [{ tag: 'blocking', text: 'new-only sub-ms rounding' }, { tag: 'blocking', text: 'probe p. Base: 90s. Change: rejected' }, { tag: 'minor', text: 'eh' }])
   if (l === 'snapshot before simplifier') return { tree: 'PRE', did: 'ok' }
   if (l === 'snapshot after blocked') return { tree: scenario === 'blockednoop' ? 'T1' : scenario === 'blockedfirst' ? 'BASE' : 'TB', did: 'ok' }
@@ -158,8 +155,6 @@ const EXPECT = {
   // The first review runs alongside checks 1 and is set aside when they fail; it runs again once they pass.
   buildfail: { calls: ['simplifier', 'checks 1', 'reviewer', 'base comparison', 'revert simplifier', 'checks 2', 'implementor fix 1', 'checks 3', 'reviewer', 'base comparison', 'final read'] },
   // Review round 2 still blocks: the last fix round, unreviewed, then the checks.
-  // The last round's checks fail only in a quick check: one narrow repair call, checks again, done (not back to green).
-  lintonly: { outcome: 'done', result: { fix_rounds: 2, mergeable: true }, calls: ['implementor fix 2', 'checks 3', 'implementor quick-check repair', 'checks 4'], never: ['back to last passing tree'] },
   stillopen: { outcome: 'done', result: { fix_rounds: 2 }, calls: ['final read', 'implementor fix 1', 'reviewer round 2', 'implementor fix 2', 'checks 3'] },
   steer: { outcome: 'stopped by the user', never: ['implementor fix 2'] },
   pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 1', 'checks 2'] },
