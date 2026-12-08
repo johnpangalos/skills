@@ -1642,7 +1642,7 @@ function finalRead(tree, open) {
       'You are the orchestrator of a feature-flow-lite run, doing its final read. Edit no file.',
       `Read the whole change as a maintainer reviewing it would: \`git diff ${base} ${tree}\`. Read any file as it is in the change with ` +
         `\`git show ${tree}:<path>\`, not from the working tree: another agent may be using it. Read the diff once; open a whole file ` +
-        'only where a hunk needs more context, and the sibling only where FILES leaves the comparison open. Run nothing: the reviewers probe.',
+        'only where a hunk needs more context, and the sibling only where FILES leaves the comparison open. Run no tests or probes: the reviewers do.',
       `FILES: (the sibling first; what the criteria step learned about this repo; read code beyond the diff only where the diff needs it)\n${files}`,
       `CONSTRAINTS: ${constraints}`,
       `ACCEPTANCE CRITERIA:\n${criteria}`,
