@@ -298,10 +298,13 @@ export const meta = {
 //   runs no tests or probes (the reviewers do). Under the two-agent cap about half
 //   its minutes land on the path of the round it runs in; in the 0.7.9 release
 //   candidate's comp0 build it made 22 tool calls in 2.9 min against 4 to 12 in
-//   0.7.8. Expected: $0.05 to $0.1 and 0.5 to 1 min per comp0 build. Risk: in
-//   0.7.8 its findings were real and probe-relevant; whether it found them by
-//   reading or by running is not in the traces, so this needs a real build before
-//   it ships.
+//   0.7.8. Expected: $0.05 to $0.1 and 0.5 to 1 min per comp0 build. In the third
+//   0.7.9 final-eval chi build the final read took 6.9 min, 5.6 of them one
+//   command that exported the tree outside the workspace and built and ran a probe
+//   test there (1.2 to 1.6 min in the other four final-eval builds); its round-1
+//   group waited on it. Risk: in 0.7.8 its findings were real and probe-relevant;
+//   whether it found them by reading or by running is not in the traces, so this
+//   needs a real build before it ships.
 // - The result tells the main conversation that everything to relay is in it: run
 //   no command and read no file to check it. The main conversation cost $0.24 to
 //   $0.34 a build in 4 to 5 Opus turns, and in 2 of 3 0.7.9 builds one turn
