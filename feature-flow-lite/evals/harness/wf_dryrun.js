@@ -44,6 +44,7 @@ async function agent(prompt, o = {}) {
   // The criteria step writes no separate brief: FILES carries what later steps need, and the rulings and the final read get it.
   if (l === 'criteria' && /\bbrief\b/i.test(prompt)) throw new Error('the criteria step is still asked for a brief')
   if ((l.startsWith('ruling') || l === 'final read') && !(prompt.includes('FILES: (') && prompt.includes('CONSTRAINTS'))) throw new Error(`${l} lacks FILES or CONSTRAINTS`)
+  if (l === 'final read' && !prompt.includes('Read the diff once')) throw new Error('final read lacks the read-once line')
   if (l.startsWith('implementor') && !prompt.includes('Tests go where the request')) throw new Error(`${l} lacks the test placement line`)
   if (l === 'criteria' && /checks_catalog|copied exactly/.test(prompt)) throw new Error('the criteria step is asked to copy references/checks.md (the catalog runner does)')
   if (l === 'checks catalog') return { plugin_root: '/p', sections: [{ title: 'Races', text: '## Races\n\nTrigger: x' }] }
