@@ -589,8 +589,9 @@ if (opts.setup !== undefined) {
         'will work from instead of the repo.',
       '8. Before you return, check the set holds together, and fix it here rather than leave it to the build. (a) Every criterion and ' +
         'hostile input can hold at the same time as every constraint and unchanged behavior, along a route you named or left open; check ' +
-        'each unchanged behavior against every criterion on the same inputs (the same path, the same moment). Where two of your own lines ' +
-        'conflict, narrow or drop yours, never what the request asks. (b) For each shared part the change will edit (a function, component, ' +
+        'each unchanged behavior against every criterion on the same inputs (the same path, the same moment). An unchanged behavior or a ' +
+        'constraint of yours never forbids what a criterion or hostile input needs: narrow it to the inputs that do not use the feature ' +
+        '(for example "without the new option"), or drop the hostile input if the request does not name it. (b) For each shared part the change will edit (a function, component, ' +
         'module or type that other code uses), search once for its other users, one level up: its callers, and the users of the parts that ' +
         'call it. No deep reads. List them under unchanged_behaviors, and make sure your scope lines leave a route that keeps each of them as it ' +
         'is today; widen a scope line that would force a change to one of them.',
