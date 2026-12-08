@@ -1,5 +1,5 @@
 // Dry-run workflow.js with stub agents, in seconds and for free. Usage: node wf_dryrun.js <workflow.js> [scenario]
-// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside noedit emptyresume nobase nobaserevert r2fail probes lintrepair nobaselint
+// Scenarios: happy criteria single parallel noworktree blockedfirst blockedfix blockedred blockedclean blockednoop revert buildfail stillopen steer ruled pfwritten setaside tiebreak noedit emptyresume nobase nobaserevert r2fail probes lintrepair nobaselint
 const fs = require('fs')
 const src = fs.readFileSync(process.argv[2], 'utf8').replace(/^export const meta/m, 'const meta')
 const scenario = process.argv[3] || 'happy'
@@ -53,6 +53,10 @@ async function agent(prompt, o = {}) {
   if (l.startsWith('implementor') && !prompt.includes('Tests go where the request')) throw new Error(`${l} lacks the test placement line`)
   if (l === 'criteria' && /checks_catalog|copied exactly/.test(prompt)) throw new Error('the criteria step is asked to copy references/checks.md (the catalog runner does)')
   if (l === 'checks catalog') return { plugin_root: '/p', sections: [{ title: 'Races', text: '## Races\n\nTrigger: x' }] }
+  // A criteria-step constraint against the step's own criterion (0.7.8 ruling 3): the implementor narrows the constraint and goes on.
+  if (l === 'criteria' && scenario === 'tiebreak') return { ...SETUP, constraints: 'Server output must not change for any input.', acceptance_criteria: '- The content root itself takes focus when it has the attribute.' }
+  if (l.startsWith('implementor') && !prompt.includes('Within rank 3, an ACCEPTANCE CRITERIA line')) throw new Error(`${l} lacks the rank-3 tie-break`)
+  if (l === 'implementor' && scenario === 'tiebreak') return { ...res(), set_aside: ['Server output must not change for any input. | gave way to: - The content root itself takes focus when it has the attribute. | why: narrowed to inputs without the attribute'] }
   if (l === 'criteria' && scenario === 'setaside') return { ...SETUP, acceptance_criteria: '- criteria line a' }
   if (l === 'criteria') return scenario === 'pfwritten' ? { ...SETUP, project_file: { written: true, lines_added: ['Kind: k'] } } : SETUP
   // The base checkout (made alongside the first implementor); without it the review steps run one after another.
@@ -179,6 +183,7 @@ const EXPECT = {
   pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 1', 'checks 2'] },
   // An implementor that sets a criteria-step line aside under RANKING doesn't stop for a ruling; the line reaches the reviewers and the report.
   // A set_aside entry that is not a criteria or constraint line (a finding) is kept apart as declined, not passed on as set aside.
+  tiebreak: { outcome: 'done', has: ['set_aside'], lacks: ['declined_findings'], calls: ['implementor', 'simplifier', 'reviewer'], never: ['ruling 1', 'implementor after ruling'] },
   setaside: { outcome: 'done', has: ['set_aside', 'declined_findings'], calls: ['implementor', 'simplifier', 'reviewer'], never: ['ruling 1'] },
   // A ruling that needs no edit: the resume checks and returns; no second ask for an empty files_touched.
   noedit: { outcome: 'done', calls: ['implementor', 'ruling 1', 'implementor after ruling', 'simplifier'], never: ['implementor after ruling, again'] },

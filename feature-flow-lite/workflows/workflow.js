@@ -884,6 +884,9 @@ const NAMED_TESTS =
 // 0.7.8's rulings mostly settled a line the criteria step added on its own judgment against the
 // request or the code as it is, each a ruling plus a resumed implementor (3 to 6 minutes). The
 // implementor applies the same ranking itself and blocks only on what ranking can't settle.
+// Within rank 3 a criterion beats the criteria step's own constraint or unchanged line on the criterion's
+// inputs: 0.7.8's ruling 3 ('server output must not change' vs a criterion) was that pair, and 0.7.9's
+// self-consistency rule in the criteria step catches it in some sets, not all.
 const RANKING =
   'RANKING: the lines above don\'t weigh the same. (1) The request (REQUEST above), notes from the user, and behavior they say stays ' +
   'the same; a reviewer\'s finding that reproduces a difference from the base tree which the criteria don\'t ask for counts here too. ' +
@@ -891,10 +894,13 @@ const RANKING =
   'ACCEPTANCE CRITERIA line: the criteria step added it on its own judgment (a scope limit, a route it ruled out, a stricter reading, an ' +
   'extra hostile case, a claim about what the code does today). When a rank-3 line conflicts with a rank-1 or rank-2 line, or states ' +
   'what the code does today and the code does otherwise, follow the higher one or the code without stopping: set the rank-3 line aside ' +
-  'and list it under set_aside, quoting the line as written above. Only a CONSTRAINTS or ACCEPTANCE CRITERIA line can be set aside: a ' +
+  'and list it under set_aside, quoting the line as written above. Only a line of the criteria step (CONSTRAINTS, ACCEPTANCE CRITERIA, or a behavior it listed as unchanged) can be set aside: a ' +
   'finding from a reviewer, the base comparison or the final read never is; fix it, and if you are sure it is wrong, say why in the ' +
-  'summary. Never set aside behavior the request asks for or says stays the same. Stop with status blocked only ' +
-  'when lines of the same rank conflict, or no route you can find meets the lines left.'
+  'summary. Never set aside behavior the request asks for or says stays the same. Within rank 3, an ACCEPTANCE CRITERIA line (a ' +
+  'criterion or one of its hostile inputs) wins over a CONSTRAINTS line or a behavior listed as unchanged, on the inputs that ' +
+  'criterion names: keep the losing line for every other input (narrow it to inputs without the feature), list it under set_aside ' +
+  'quoted as written, with the narrowing, and go on without stopping. Stop with status blocked only when two rank-1 or rank-2 ' +
+  'lines conflict, two criteria conflict, or no route you can find meets the lines left.'
 
 // The slow first implementors on comp0 (10.6-14.0 min against 6.4-7.4) ran 13-17 test runs against 6-7, 4-8 of
 // them only to see why something failed (show failure reasons, details, an assertion diff, instrument and re-run);
@@ -1072,7 +1078,7 @@ const squash = t => String(t).toLowerCase().replace(/[`'"*]/g, '').replace(/\s+/
 function isCriteriaLine(entry) {
   const line = squash(String(entry).split(/\s\|\s*gave way to/i)[0].replace(/^\s*[-*]\s*/, ''))
   const head = line.slice(0, 40)
-  return head.length >= 8 && squash(`${constraints}\n${criteria}`).includes(head)
+  return head.length >= 8 && squash(`${constraints}\n${criteria}\n${unchanged.join('\n')}`).includes(head)
 }
 const declined = [] // set_aside entries that were not criteria or constraint lines (a finding the implementor didn't fix)
 
