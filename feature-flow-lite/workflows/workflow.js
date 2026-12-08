@@ -760,7 +760,9 @@ const RANKING =
   'ACCEPTANCE CRITERIA line: the criteria step added it on its own judgment (a scope limit, a route it ruled out, a stricter reading, an ' +
   'extra hostile case, a claim about what the code does today). When a rank-3 line conflicts with a rank-1 or rank-2 line, or states ' +
   'what the code does today and the code does otherwise, follow the higher one or the code without stopping: set the rank-3 line aside ' +
-  'and list it under set_aside. Never set aside behavior the request asks for or says stays the same. Stop with status blocked only ' +
+  'and list it under set_aside, quoting the line as written above. Only a CONSTRAINTS or ACCEPTANCE CRITERIA line can be set aside: a ' +
+  'finding from a reviewer, the base comparison or the final read never is; fix it, and if you are sure it is wrong, say why in the ' +
+  'summary. Never set aside behavior the request asks for or says stays the same. Stop with status blocked only ' +
   'when lines of the same rank conflict, or no route you can find meets the lines left.'
 
 function handoff(role, extra, dir, firstBuild = false) {
@@ -903,14 +905,32 @@ async function implementorCall(label, phaseName, extra, dir, firstBuild = false)
   else {
     history.push(`${label} (${result.status}): ${result.summary}`)
     if (result.files_touched.some(isTestFile)) testsTouched = true
-    const fresh = (result.set_aside || []).map(x => String(x).trim()).filter(x => x && !setAside.includes(x))
-    if (fresh.length) {
-      setAside.push(...fresh)
-      note(`${label} set aside ${fresh.length} line(s) of the criteria step's own under RANKING: ${fresh.join(' || ').slice(0, 500)}`)
+    // Only a line of the criteria or constraints can be set aside. RC0's chi build set aside a reviewer's
+    // reproduced finding in the last, unreviewed round; such an entry is kept as a declined finding instead.
+    const fresh = (result.set_aside || []).map(x => String(x).trim()).filter(x => x && !setAside.includes(x) && !declined.includes(x))
+    const own = fresh.filter(isCriteriaLine)
+    const notOwn = fresh.filter(x => !isCriteriaLine(x))
+    if (own.length) {
+      setAside.push(...own)
+      note(`${label} set aside ${own.length} line(s) of the criteria step's own under RANKING: ${own.join(' || ').slice(0, 500)}`)
+    }
+    if (notOwn.length) {
+      declined.push(...notOwn)
+      note(`${label} declined ${notOwn.length} item(s) that are not lines of the criteria or constraints (a finding is fixed, not set aside): ${notOwn.join(' || ').slice(0, 500)}`)
     }
   }
   return result
 }
+
+// Whether a set_aside entry quotes a line of the current criteria or constraints (loosely: its
+// first words, ignoring case, spacing, list marks and quotes).
+const squash = t => String(t).toLowerCase().replace(/[`'"*]/g, '').replace(/\s+/g, ' ').trim()
+function isCriteriaLine(entry) {
+  const line = squash(String(entry).split(/\s\|\s*gave way to/i)[0].replace(/^\s*[-*]\s*/, ''))
+  const head = line.slice(0, 40)
+  return head.length >= 8 && squash(`${constraints}\n${criteria}`).includes(head)
+}
+const declined = [] // set_aside entries that were not criteria or constraint lines (a finding the implementor didn't fix)
 
 // No file touched: an empty list, or entries that only say none.
 const touchedNothing = r => r.files_touched.every(f => /^\s*(none\b|$)/i.test(String(f)))
@@ -1195,6 +1215,7 @@ async function finish(outcome, extra) {
     diff_command: diffSince(base),
     rulings,
     set_aside: setAside,
+    declined_findings: declined,
     question_for_the_user: question,
     notes,
     ...extra,
@@ -1218,6 +1239,7 @@ async function finish(outcome, extra) {
     unchanged.length ? `## Unchanged behavior\n\n${unchanged.map(u => `- ${u}`).join('\n')}` : '',
     steering.length ? `## Notes from the user\n\n${steering.map(s => `- ${s}`).join('\n')}` : '',
     rulings.length ? `## Rulings\n\n${rulings.map(r => `- ${r}`).join('\n')}` : '',
+    declined.length ? `## Findings the implementor declined (not fixed; check them)\n\n${declined.map(r => `- ${r}`).join('\n')}` : '',
     setAside.length ? `## Lines the implementor set aside (the criteria step's own, giving way to a higher-ranked line)\n\n${setAside.map(r => `- ${r}`).join('\n')}` : '',
     `## What ran\n\n${history.map(h => `- ${h}`).join('\n')}`,
     ...open,
