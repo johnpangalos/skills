@@ -254,6 +254,16 @@ export const meta = {
 //   ended not mergeable: a lint warning in a test line of its last fix round sent
 //   the whole round back and reopened what it had fixed. Without a base checkout,
 //   the serial path's last back-to-green still has no such repair.
+//
+// What changed in 0.7.10 (from 0.7.9's final candidate, 1403688). Same goal:
+// faster and cheaper per build with the quality floors held. Each change below is
+// general, with its expected saving and evidence:
+// - (to be filled in as changes are taken)
+//
+// Open from 0.7.9's builds: the Workflow runtime ran at most two agents at a time
+// (the rest queue), so a group of more than two takes about its agent-minutes over
+// two, not its longest leg; round 1 on comp0 still took about 6.5 min against 9.5
+// in 0.7.8's order.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
