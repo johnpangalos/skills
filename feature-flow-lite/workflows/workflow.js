@@ -886,12 +886,20 @@ const RANKING =
   'summary. Never set aside behavior the request asks for or says stays the same. Stop with status blocked only ' +
   'when lines of the same rank conflict, or no route you can find meets the lines left.'
 
+// The slow first implementors on comp0 (10.6-14.0 min against 6.4-7.4) ran 13-17 test runs against 6-7, 4-8 of
+// them only to see why something failed (show failure reasons, details, an assertion diff, instrument and re-run);
+// each such cycle is a run plus two or three ~7-second turns.
+const ONE_RUN_FAILURES =
+  'When a run fails, read every failure from that run\'s own output (have the runner print each failing assertion with its message ' +
+  'and diff) and fix them together before the next run; don\'t re-run only to see why.'
+
 function handoff(role, extra, dir, firstBuild = false) {
   const checks =
     role === 'reviewer'
       ? `CHECKS: run it with: ${setup.run_it}. The orchestrator has run the full checks; don't re-run them.`
       : `CHECKS: while working: ${setup.targeted_check}\nAt the end, once: ${[setup.targeted_check, ...setup.quick_checks].join(' && ')}\n` +
-        `The full checks (${setup.full_checks.join(' && ')}) run as their own step right after you; don't run them.`
+        `The full checks (${setup.full_checks.join(' && ')}) run as their own step right after you; don't run them.\n` +
+        ONE_RUN_FAILURES
   return [
     workIn(dir),
     role === 'reviewer' ? '' : `REQUEST: (the user's words)\n${request.trim()}`,
