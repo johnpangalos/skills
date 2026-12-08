@@ -257,9 +257,9 @@ export const meta = {
 //   the whole round back and reopened what it had fixed. Without a base checkout,
 //   the serial path's last back-to-green still has no such repair.
 //
-// What changed in 0.7.10 (from 0.7.9's final candidate, 1403688). Same goal:
-// faster and cheaper per build with the quality floors held. Each change below is
-// general, with its expected saving and evidence:
+// What changed in 0.7.10 (from 0.7.9's final candidate, 1403688; not yet built).
+// Same goal: faster and cheaper per build with the quality floors held. Each
+// change below is general, with its expected saving and evidence:
 // - The quick-check repair is one function, applied at both back-to-green points
 //   after the rounds are used up: the final round and the serial review path (no
 //   base checkout), which 0.7.9 left without it. Expected: no time on builds whose
@@ -368,7 +368,14 @@ export const meta = {
 //   it, done and mergeable where the first pre-release build had ended not
 //   mergeable), but it also reformatted two unrelated existing files, the kind of
 //   unrelated edit judges dock.
-// - (to be filled in as changes are taken)
+// - Fix rounds run the project's formatter on the files they touched (only those)
+//   and then the quick checks before they return, and add a lint-disable comment
+//   only where lint itself reports that rule. In two of the 0.7.9 comp0 builds the
+//   last fix round left format and lint failures (unformatted new test files,
+//   unused lint-disable comments): one pre-release build ended not mergeable, and
+//   in a final-eval build the check repair and an extra full check run cost 3.5
+//   min of the path. Expected: the repair path fires less often, saving about 3.5
+//   min where it would have. Needs a real build.
 //
 // Open from 0.7.9's builds: the Workflow tool runs at most two agent() calls per
 // workflow and queues the rest, so a group of more than two takes about its
