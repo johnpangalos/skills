@@ -1095,7 +1095,14 @@ async function runChecks(phaseName, dir) {
     .map(r => `${r.command}\n${r.failing_lines}`)
     .join('\n\n')
   history.push(`checks ${checkRuns}${dir ? ` in ${dir}` : ''}: ${failing === '' ? 'pass' : `fail: ${failing.slice(0, 300)}`}`)
-  return { passed: failing === '', failing, tree: result.tree.trim(), changed: result.changed_lines, probesInTheWay: result.probes_in_the_way === true }
+  return {
+    passed: failing === '',
+    failing,
+    failingCommands: result.results.filter(r => !r.passed).map(r => r.command.trim()),
+    tree: result.tree.trim(),
+    changed: result.changed_lines,
+    probesInTheWay: result.probes_in_the_way === true,
+  }
 }
 
 // Checks, and failing checks back to the implementor while fix rounds are left.
@@ -1488,7 +1495,14 @@ if (unchecked) {
   })
   beforeSimplify = snap ? snap.tree.trim() : undefined
 }
-const simplified = await agent(
+// Picking the triggered checks only reads the diff (the simplifier changes no behavior), so on a
+// single build it runs alongside the simplifier, off the path.
+const [simplified] = await parallel([
+  () => simplify(),
+  ...(unchecked ? [() => pickTriggered()] : []),
+])
+function simplify() {
+  return agent(
   [
     `GOAL: ${setup.goal}`,
     `ACCEPTANCE CRITERIA:\n${criteria}`,
@@ -1501,7 +1515,8 @@ const simplified = await agent(
     .filter(Boolean)
     .join('\n'),
   { ...ROLES.simplifier, label: 'simplifier', phase: 'Simplify', schema: RESULT },
-)
+  )
+}
 ran.push('simplifier')
 if (simplified) history.push(`simplifier: ${simplified.summary}`)
 const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0)
@@ -1518,7 +1533,7 @@ if (unchecked) {
   const [ran1, both1, read1] = await parallel([
     () => runChecks('Simplify'),
     async () => {
-      await pickTriggered()
+      if (!triggerPicked) await pickTriggered()
       return tree1 ? await parallel([firstReviewer, baseComparison]) : undefined
     },
     async () => (tree1 ? await finalRead(tree1, FIRST_ROUND_LINE) : undefined),
@@ -1776,6 +1791,18 @@ if ((sendBack.length > 0 || blocking.length > 0 || !checks.passed) && !stopReque
   if (blocked) return await finishBlocked('Final read', { open_blocking: blocking, open_final_read: sendBack, minor: minor() })
   if (fixed !== undefined) {
     checks = await checkAndFix('Final read')
+    // When only the quick checks (lint, format, types) fail after the last round, one narrow repair
+    // outside the fix-round count, rather than throwing the round away. (RC0 comp0: a lint warning in a
+    // new test line sent the whole last round back and the run ended not mergeable.)
+    const quick = new Set(setup.quick_checks.map(c => c.trim()))
+    if (!checks.passed && !stopRequested && !blocked && checks.failingCommands && checks.failingCommands.length &&
+        checks.failingCommands.every(c => quick.has(c))) {
+      await implementorCall('implementor check repair', 'Final read', [
+        'CHECK REPAIR: the change is done; only the checks below fail. Fix exactly what they report with the smallest edit: change no ' +
+          `behavior and no test's assertions, and add nothing else. Then run: ${setup.quick_checks.join(' && ')}\n${checks.failing}`,
+      ])
+      checks = await runChecks('Final read')
+    }
     if (checks.passed) {
       if (blocking.length) note(`Sent to the last fix round and not reviewed again: ${blocking.join(' | ').slice(0, 400)}`)
       sendBack = []
