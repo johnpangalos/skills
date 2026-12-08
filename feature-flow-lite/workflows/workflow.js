@@ -379,6 +379,20 @@ export const meta = {
 //   in a final-eval build the check repair and an extra full check run cost 3.5
 //   min of the path. Expected: the repair path fires less often, saving about 3.5
 //   min where it would have. Needs a real build.
+// - Round 2 asks for review round 2 and the final read first and the second check
+//   run third (it was checks, reviewer, final read). Round 2 is three agents on
+//   the two-agent cap, so the third waits for the first free slot; the reviewer
+//   and the final read take longest and vary most. On the five 0.7.9 final-eval
+//   builds measured then, round 2 would take the same in four (2.2 to 4.3 min) and
+//   8.1 min against 10.3 in the third chi build, whose final read took 6.9 min.
+//   With the final read in round 1, round 2 has two agents and only their order
+//   changes; the serial path (no base checkout) is unchanged. Unlike round 1
+//   (below), the order matters here: the final read's length varies by build.
+// - A set_aside entry with no "| gave way to" sets nothing aside: it goes to the
+//   notes as a remark, never to set_aside or declined_findings. In the third 0.7.9
+//   final-eval comp0 build a fix round put "the full suites were not re-run" there,
+//   and the run summary told the user a finding was not fixed when none was. No
+//   effect on the outcome or the gate.
 //
 // Open from 0.7.9's builds: the Workflow tool runs at most two agent() calls per
 // workflow and queues the rest, so a group of more than two takes about its
