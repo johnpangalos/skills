@@ -1095,7 +1095,25 @@ async function runChecks(phaseName, dir) {
     .map(r => `${r.command}\n${r.failing_lines}`)
     .join('\n\n')
   history.push(`checks ${checkRuns}${dir ? ` in ${dir}` : ''}: ${failing === '' ? 'pass' : `fail: ${failing.slice(0, 300)}`}`)
-  return { passed: failing === '', failing, tree: result.tree.trim(), changed: result.changed_lines, probesInTheWay: result.probes_in_the_way === true }
+  const failingCommands = result.results.filter(r => !r.passed).map(r => r.command.trim())
+  return { passed: failing === '', failing, failingCommands, tree: result.tree.trim(), changed: result.changed_lines, probesInTheWay: result.probes_in_the_way === true }
+}
+
+// When no fix round is left and the only failing commands are quick checks (lint, format, type
+// check), one narrow call fixes just what they report and the checks run again, before back to
+// green. RC0's comp0 build lost its whole last round (and ended not mergeable) to two lint warnings
+// in a test file that round touched.
+async function repairQuickChecks(checks, phaseName) {
+  const quick = new Set(setup.quick_checks.map(c => c.trim()))
+  const failingCommands = checks.failingCommands || []
+  if (checks.passed || stopRequested || blocked || !failingCommands.length || !failingCommands.every(c => quick.has(c))) return checks
+  note(`Only quick checks failed after the last fix round (${failingCommands.join(', ')}); one call fixes just those, then the checks run again.`)
+  const fixed = await implementorCall('implementor quick-check repair', phaseName, [
+    'QUICK CHECKS FAILING: no fix round is left. Fix only what these report, in the lines they name: change no behavior, and no ' +
+      `test's assertions. Then run ${failingCommands.join(' && ')} until they pass.\n${checks.failing}`,
+  ])
+  if (!fixed || fixed.status === 'blocked') return checks
+  return await runChecks(phaseName)
 }
 
 // Checks, and failing checks back to the implementor while fix rounds are left.
@@ -1707,6 +1725,7 @@ while ((blocking.length > 0 || sendBack.length > 0) && !blocked && !stopRequeste
     }
   }
   checks = await checkAndFix('Review')
+  if (!checks.passed && fixRounds >= MAX_FIX_ROUNDS) checks = await repairQuickChecks(checks, 'Review')
   if (!checks.passed) {
     // Back to green: the last tree that passed, with these findings open.
     note(`The fix rounds left the checks failing and none is left, so their edits were undone; the findings they were sent stay open. What failed: ${checks.failing.slice(0, 400)}`)
@@ -1775,7 +1794,7 @@ if ((sendBack.length > 0 || blocking.length > 0 || !checks.passed) && !stopReque
   ].filter(Boolean))
   if (blocked) return await finishBlocked('Final read', { open_blocking: blocking, open_final_read: sendBack, minor: minor() })
   if (fixed !== undefined) {
-    checks = await checkAndFix('Final read')
+    checks = await repairQuickChecks(await checkAndFix('Final read'), 'Final read')
     if (checks.passed) {
       if (blocking.length) note(`Sent to the last fix round and not reviewed again: ${blocking.join(' | ').slice(0, 400)}`)
       sendBack = []
