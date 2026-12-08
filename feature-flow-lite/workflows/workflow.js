@@ -153,9 +153,11 @@ const RUNNER = { model: 'haiku', effort: 'low' }
 
 // A tree object for the whole working tree, ignored files aside, without
 // touching the real index. `git diff <tree> <tree>` then shows new files too.
+// Reviewers' probe files (zz_*) are left out: reviewers run alongside the checks
+// and the final read, and a probe must never land in a tree the run hands on.
 const SNAPSHOT =
   't=$(mktemp) && { cp "$(git rev-parse --git-path index)" "$t" 2>/dev/null || rm -f "$t"; } && ' +
-  'GIT_INDEX_FILE="$t" git add -A && GIT_INDEX_FILE="$t" git write-tree; rm -f "$t"'
+  `GIT_INDEX_FILE="$t" git add -A -- . ':(exclude,glob)**/zz_*' && GIT_INDEX_FILE="$t" git write-tree; rm -f "$t"`
 const diffSince = tree => `git diff ${tree} "$(${SNAPSHOT})"`
 
 // ---- Schemas -------------------------------------------------------------
@@ -776,6 +778,48 @@ async function implement(label, phaseName, extra) {
   return result
 }
 
+// A checkout of the base commit beside the main one, made while the first implementor
+// works. With it, nothing takes the change out of the main checkout to look at the
+// base, so the base comparison runs alongside the first reviewer, and the checks
+// alongside the second review and the final read. Without it the steps run one
+// after another, as in 0.7.8.
+let baseDir
+const NO_CHECKS = { passed: false, failing: 'the checks step returned nothing', tree: undefined, changed: 0 }
+const INSTALL_DEPS =
+  'Install its dependencies the way the repo does, from the local cache where the ' +
+  'tool allows (pnpm install --prefer-offline, npm ci --prefer-offline, yarn install --immutable, uv sync, bundle install --local, ' +
+  'go mod download; nothing for a repo with no dependencies). Never copy or link a dependency folder (node_modules, .venv, vendor) ' +
+  'from the main checkout. Copy any other ignored file the checks need (a local env file, a generated config) from the main checkout.'
+async function makeBaseCheckout() {
+  const made = await agent(
+    [
+      'From the repo root, make one separate checkout of the base state, for reviewers to run probes on the code as it was. ' +
+        'Another agent is editing the main checkout right now: never edit, stash, restore or check out anything in it.',
+      `- Run this as one command; it prints the checkout's path:`,
+      `  \`c=$(git commit-tree ${base} $(git rev-parse -q --verify HEAD >/dev/null && echo -p HEAD) -m "feature-flow-lite base") && ` +
+        'd=$(mktemp -d)/base && git worktree add -q --detach "$d" "$c" && echo "$d"`',
+      `- Make it runnable the way the main checkout is. ${INSTALL_DEPS}`,
+      `- In it, run ${setup.targeted_check} on one existing test file to show it runs.`,
+      "Return the checkout's absolute path as the only entry of dirs. ok is false if any step failed, with what failed under error. " +
+        "Don't spend more than about 4 minutes: if it isn't runnable by then, remove it (\`git worktree remove --force <path>\`) and return ok false.",
+    ].join('\n'),
+    { ...RUNNER, label: 'base checkout', phase: 'Build', schema: WORKTREES },
+  )
+  const d = made && made.ok && made.dirs.length ? made.dirs[0].trim() : ''
+  if (d) baseDir = d
+  else note(`No base checkout (${made ? made.error || 'no path' : 'no answer'}); the review steps run one after another.`)
+}
+async function removeBaseCheckout() {
+  if (!baseDir) return
+  const d = baseDir
+  baseDir = undefined
+  await agent(
+    `From the repo root, remove this checkout and its temporary folder, then confirm \`git worktree list\` no longer shows it:\n` +
+      `- \`git worktree remove --force "${d}" && rm -rf "$(dirname "${d}")"\`\n- \`git worktree prune\`\nReply "done".`,
+    { ...RUNNER, label: 'remove base checkout', phase: 'Final read' },
+  )
+}
+
 let checkRuns = 0
 // The last tree of the main checkout that passed the checks and whose review left no
 // blocking finding: the only tree besides the base a blocked run may hand over.
@@ -790,8 +834,11 @@ async function runChecks(phaseName, dir) {
       'For a failing command, quote only the failing lines, at most about 20.',
       'A test run can fail for reasons that are not this change: a machine under load, a test killed for memory, a failure already on the base commit. ' +
         'So for a failing test command, re-run only its failing test files, alone, once. For any that still fail, run them again on the base tree: ' +
-        `\`p=$(mktemp) && git diff --binary ${base} "$(${SNAPSHOT})" > "$p" && git apply -R "$p" && { <the failing test files>; ` +
-        'git apply "$p"; } ; rm -f "$p"` (it takes the change out, runs them, and puts the change back; run `git status --short` after to confirm). ' +
+        (baseDir && !dir
+          ? `in ${baseDir}, a separate checkout of the base commit (\`cd ${baseDir} && <the failing test files>\`). Never take the change out of ` +
+            'this checkout: reviewers run probes in it at the same time. '
+          : `\`p=$(mktemp) && git diff --binary ${base} "$(${SNAPSHOT})" > "$p" && git apply -R "$p" && { <the failing test files>; ` +
+            'git apply "$p"; } ; rm -f "$p"` (it takes the change out, runs them, and puts the change back; run `git status --short` after to confirm). ') +
         'List under not_the_change the tests that passed alone or failed the same way on the base tree. The command passed if nothing else failed. ' +
         `Never set aside a test file this change added or edited (\`git diff --name-only ${base} "$(${SNAPSHOT})"\` lists them): ` +
         'a new test that fails under load is flaky, and that is the change\'s to fix, so it stays failing.',
@@ -804,7 +851,7 @@ async function runChecks(phaseName, dir) {
       .join('\n'),
     { ...RUNNER, label: `checks ${checkRuns}${dir ? ` (${dir.split('/').pop()})` : ''}`, phase: phaseName, schema: CHECK_RUN },
   )
-  if (!result) return { passed: false, failing: 'the checks step returned nothing', tree: undefined, changed: 0 }
+  if (!result) return { ...NO_CHECKS }
   for (const r of result.results) {
     if (r.not_the_change.trim()) note(`checks ${checkRuns}: set aside as not this change (${r.command}): ${r.not_the_change.trim()}`)
   }
@@ -921,6 +968,7 @@ function treeState(outcome, extra) {
 }
 
 async function finish(outcome, extra) {
+  await removeBaseCheckout()
   const state = treeState(outcome, extra)
   delete extra.tree_state
   const result = {
@@ -1001,10 +1049,7 @@ async function buildInParallel(n) {
       `- Run this as one command; it prints the checkouts' paths:`,
       `  \`c=$(git commit-tree ${base} $(git rev-parse -q --verify HEAD >/dev/null && echo -p HEAD) -m "feature-flow-lite base") &&\``,
       `  \`for i in ${Array.from({ length: n }, (_, i) => i + 1).join(' ')}; do d=$(mktemp -d)/build-$i && git worktree add -q --detach "$d" "$c" && echo "$d"; done\``,
-      '- Make each one runnable the way the main checkout is. Install its dependencies the way the repo does, from the local cache where the ' +
-        'tool allows (pnpm install --prefer-offline, npm ci --prefer-offline, yarn install --immutable, uv sync, bundle install --local, ' +
-        'go mod download; nothing for a repo with no dependencies). Never copy or link a dependency folder (node_modules, .venv, vendor) ' +
-        'from the main checkout. Copy any other ignored file the checks need (a local env file, a generated config) from the main checkout.',
+      `- Make each one runnable the way the main checkout is. ${INSTALL_DEPS}`,
       `- In each, run ${setup.targeted_check} on one existing test file to show it runs.`,
       'Return the checkouts\' absolute paths, in order, under dirs. ok is false if any step failed, with what failed under error.',
     ].join('\n'),
@@ -1094,6 +1139,33 @@ async function buildInParallel(n) {
   return { checks: pick.checks, review: pick.review }
 }
 
+// The triggered checks, picked from the diff by a runner, once.
+let triggerPicked = false
+async function pickTriggered() {
+  triggerPicked = true
+  if (catalog.size === 0) return
+  const titles = [...catalog.keys()]
+  const picked = await agent(
+    [
+      `Read the change: \`${diffSince(base)}\`. Then read each check below and pick every one whose Trigger the diff matches. ` +
+        "Usually 2 to 5 match; don't pick one that doesn't.",
+      '',
+      ...[...catalog.values()],
+    ].join('\n'),
+    {
+      ...RUNNER,
+      label: 'triggered checks',
+      phase: 'Review',
+      schema: {
+        type: 'object',
+        properties: { titles: { type: 'array', items: { type: 'string', enum: titles } } },
+        required: ['titles'],
+      },
+    },
+  )
+  if (picked) triggered = titles.filter(t => triggered.includes(t) || picked.titles.includes(t))
+}
+
 phase('Build')
 let checks
 let firstReview
@@ -1105,7 +1177,11 @@ if (parallelBuild) {
   checks = parallelBuild.checks
   firstReview = parallelBuild.review
 } else {
-  await implement('implementor', 'Build', [])
+  // The base checkout is made while the implementor works, off the critical path.
+  await parallel([
+    () => implement('implementor', 'Build', []),
+    ...(setup.existing_codebase ? [() => makeBaseCheckout()] : []),
+  ])
   if (blocked) return await finishBlocked('Build', {})
   unchecked = true
 }
@@ -1146,7 +1222,8 @@ ran.push('simplifier')
 if (simplified) history.push(`simplifier: ${simplified.summary}`)
 const simplerTouched = Boolean(simplified && simplified.files_touched.length > 0)
 if (unchecked) {
-  checks = await runChecks('Simplify')
+  // Picking the triggered checks only reads the diff, so it runs alongside the first check run.
+  checks = (await parallel([() => runChecks('Simplify'), () => pickTriggered()]))[0] || { ...NO_CHECKS }
   if (!checks.passed && simplerTouched && beforeSimplify && !stopRequested) {
     note("The checks failed after the simplifier, so its edits were undone and the checks run again on the implementor's tree.")
     await restoreTree(beforeSimplify, 'revert simplifier', 'Simplify')
@@ -1169,47 +1246,37 @@ if (stopRequested) return await finish('stopped by the user', { checks_passed: c
 // ---- Review --------------------------------------------------------------
 
 phase('Review')
-if (catalog.size > 0) {
-  const titles = [...catalog.keys()]
-  const picked = await agent(
-    [
-      `Read the change: \`${diffSince(base)}\`. Then read each check below and pick every one whose Trigger the diff matches. ` +
-        "Usually 2 to 5 match; don't pick one that doesn't.",
-      '',
-      ...[...catalog.values()],
-    ].join('\n'),
-    {
-      ...RUNNER,
-      label: 'triggered checks',
-      phase: 'Review',
-      schema: {
-        type: 'object',
-        properties: { titles: { type: 'array', items: { type: 'string', enum: titles } } },
-        required: ['titles'],
-      },
-    },
-  )
-  if (picked) triggered = titles.filter(t => triggered.includes(t) || picked.titles.includes(t))
-}
+if (!triggerPicked) await pickTriggered()
 // From here on TRIGGERED CHECKS is fixed too.
 
 // The first review: the kept parallel build's (made before the simplifier, which
 // changes no behavior), or a fresh one.
-let review = firstReview
-if (!review) {
-  review = await agent(handoff('reviewer', [`THE CHANGE: \`${diffSince(base)}\``]), {
+// With a base checkout, the reviewer and the base comparison run at the same time in
+// the main checkout, and neither takes the change out of it.
+const shared = () =>
+  baseDir
+    ? 'SHARED CHECKOUT: another agent runs probes or checks in this checkout at the same time. Never take the change out of it, stash ' +
+      'it, or edit its files (to break the code, edit a copy); name any probe file you put in the repo zz_<something> and delete it ' +
+      `before you finish. The code as it was before the change is checked out at ${baseDir}, its dependencies installed: to see how ` +
+      'something behaved before, or whether a test fails without the change, copy the probe or test to the same path there and run it there.'
+    : ''
+const firstReviewer = () =>
+  agent(handoff('reviewer', [`THE CHANGE: \`${diffSince(base)}\``, shared()]), {
     ...ROLES.reviewer,
     label: 'reviewer',
     phase: 'Review',
     schema: RESULT,
   })
-  ran.push('reviewer')
-}
-let blocking = blockingOf(review)
-if (review) history.push(`review: ${blocking.length} blocking: ${blocking.join(' | ').slice(0, 600)}`)
-
+const baseSide = () =>
+  baseDir
+    ? `To run on the base tree: copy the probe to the same path in ${baseDir}, a separate checkout of the base commit with its ` +
+      'dependencies installed, and run it there. Never take the change out of this checkout: the other reviewer runs probes in it now. ' +
+      'Name probe files you put in either checkout `zz_base_`; delete them before you finish.'
+    : `To run on the base tree: \`p=$(mktemp) && git diff --binary ${base} "$(${SNAPSHOT})" > "$p" && git apply -R "$p" && { <run the probe>; git apply "$p"; } ; rm -f "$p"\`, ` +
+      'then `git status --short` to confirm the change is back. Keep probe files out of that diff: outside the repo from `mktemp -d`, or, where the ' +
+      'runner has to find them, created after taking the change out and named `zz_base_`; delete them before you finish.'
 // The base comparison: what should not change, run before and after.
-const compared = !setup.existing_codebase ? undefined : await agent(
+const baseComparison = () => agent(
   [
     'ROLE: base comparison. Another reviewer red-teams what the change adds. You check that what it should not change did not: ' +
       'the same probe gives the same result on the base tree and on the change.',
@@ -1221,10 +1288,7 @@ const compared = !setup.existing_codebase ? undefined : await agent(
     `Add what the code the change edits does today that the request doesn't ask to change: read \`${diffSince(base)}\` for the edited functions and their callers.`,
     `CHECKS: run it with: ${setup.run_it}; run one test file with: ${setup.targeted_check}. The full checks have passed; don't re-run them.`,
     '',
-    'For each behavior, write the smallest probe that observes it, run it on the change, then on the base tree, and compare. To run on the base tree: ' +
-      `\`p=$(mktemp) && git diff --binary ${base} "$(${SNAPSHOT})" > "$p" && git apply -R "$p" && { <run the probe>; git apply "$p"; } ; rm -f "$p"\`, ` +
-      'then `git status --short` to confirm the change is back. Keep probe files out of that diff: outside the repo from `mktemp -d`, or, where the ' +
-      'runner has to find them, created after taking the change out and named `zz_base_`; delete them before you finish.',
+    'For each behavior, write the smallest probe that observes it, run it on the change, then on the base tree, and compare. ' + baseSide(),
     'Report what changed. A probe whose result differs between the base tree and the change, where the criteria and approved differences ' +
       'don\'t ask for the difference, is [blocking]: give the probe, then "Base: <result>" and "Change: <result>". A difference the criteria ' +
       'or approved differences ask for is not a finding. Behavior that is new, with no counterpart on the base tree to compare, is not yours ' +
@@ -1234,6 +1298,20 @@ const compared = !setup.existing_codebase ? undefined : await agent(
     .join('\n'),
   { ...ROLES.reviewer, label: 'base comparison', phase: 'Review', schema: RESULT },
 )
+let review = firstReview
+let compared
+if (!review && baseDir) {
+  ;[review, compared] = await parallel([firstReviewer, baseComparison])
+  ran.push('reviewer')
+} else {
+  if (!review) {
+    review = await firstReviewer()
+    ran.push('reviewer')
+  }
+  if (setup.existing_codebase) compared = await baseComparison()
+}
+let blocking = blockingOf(review)
+if (review) history.push(`review: ${blocking.length} blocking: ${blocking.join(' | ').slice(0, 600)}`)
 if (setup.existing_codebase) ran.push('base comparison')
 if (compared) {
   // Only a reproduced base/change difference blocks; anything else it marked
@@ -1282,6 +1360,8 @@ function finalRead(tree, open) {
   )
 }
 let early // the final read, when it ran alongside the second review
+let lastGreen // with the overlapped round: the last tree that passed, when the round's checks fail
+let reopened = [] // findings sent to fix round 1, open again if the tree goes back to before it
 
 // The last fix round is kept for the final read: what the review loop leaves
 // open goes to it together with the final read's findings.
@@ -1293,6 +1373,46 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
   ])
   if (fixed === undefined) break
   if (blocked) break
+  const sent = blocking
+  const reviewRound = () => agent(
+    handoff('reviewer', [
+      `ROUND 2: review only the hunks that changed: \`${diffSince(before)}\`. The whole change: \`${diffSince(base)}\`.`,
+      `YOUR EARLIER BLOCKING FINDINGS: (re-run the probe behind each, on the base tree too for a base comparison one${baseDir ? ', in the base checkout' : ''}; say which now pass)\n${blocking.map(b => `- ${b}`).join('\n')}`,
+      'One that still reproduces stays [blocking], however defensible the new behavior looks: only the acceptance criteria and the ' +
+        'approved differences approve a difference from the base tree, and you are not the one to approve it.',
+      shared(),
+    ]),
+    { ...ROLES.reviewer, label: `reviewer round ${fixRounds + 1}`, phase: 'Review', schema: RESULT },
+  )
+  const sentLine = `SENT TO FIX ROUND 1, being re-checked by a reviewer now: (don't repeat these)\n${sent.map(b => `- ${b}`).join('\n')}`
+  // With a base checkout nobody takes the change out of the main checkout, so the last review round's
+  // checks, review and final read all run at once on one snapshot. Failing checks join the findings
+  // for the last fix round, and back-to-green then goes to the tree before this round.
+  if (baseDir && fixRounds >= MAX_FIX_ROUNDS - 1 && !stopRequested) {
+    const snap = await agent(`Edit no file. Run this and return its output as tree:\n${SNAPSHOT}`, {
+      ...RUNNER,
+      label: 'snapshot for review round',
+      phase: 'Review',
+      schema: TREE,
+    })
+    const tree = snap ? snap.tree.trim() : ''
+    if (tree) {
+      const [ran3, r, f] = await parallel([() => runChecks('Review'), reviewRound, () => finalRead(tree, sentLine)])
+      const c = ran3 || { ...NO_CHECKS }
+      if (c.tree && c.tree !== tree) note(`The tree moved while checks ${checkRuns} ran (${tree} before, ${c.tree} after); the run goes on from ${tree}.`)
+      checks = { ...c, tree }
+      review = r
+      early = { result: f }
+      ran.push('reviewer')
+      blocking = blockingOf(review)
+      if (!checks.passed) {
+        lastGreen = before
+        reopened = sent
+      } else if (review && blocking.length === 0) clean = tree
+      if (review) history.push(`review round ${fixRounds + 1}: ${blocking.length} blocking: ${blocking.join(' | ').slice(0, 600)}`)
+      continue
+    }
+  }
   checks = await checkAndFix('Review')
   if (!checks.passed) {
     // Back to green: the last tree that passed, with these findings open.
@@ -1305,20 +1425,10 @@ while (blocking.length > 0 && !blocked && !stopRequested && fixRounds < MAX_FIX_
   // The loop ends after this review, and the final read comes next whatever it finds, so the
   // final read reads the same tree at the same time. It skips what fix round 1 was sent, which
   // this review re-checks.
-  const sent = blocking
-  const reviewRound = () => agent(
-    handoff('reviewer', [
-      `ROUND 2: review only the hunks that changed: \`${diffSince(before)}\`. The whole change: \`${diffSince(base)}\`.`,
-      `YOUR EARLIER BLOCKING FINDINGS: (re-run the probe behind each, on the base tree too for a base comparison one; say which now pass)\n${blocking.map(b => `- ${b}`).join('\n')}`,
-      'One that still reproduces stays [blocking], however defensible the new behavior looks: only the acceptance criteria and the ' +
-        'approved differences approve a difference from the base tree, and you are not the one to approve it.',
-    ]),
-    { ...ROLES.reviewer, label: `reviewer round ${fixRounds + 1}`, phase: 'Review', schema: RESULT },
-  )
   if (fixRounds >= MAX_FIX_ROUNDS - 1) {
     const both = await parallel([
       reviewRound,
-      () => finalRead(checks.tree, `SENT TO FIX ROUND 1, being re-checked by a reviewer now: (don't repeat these)\n${sent.map(b => `- ${b}`).join('\n')}`),
+      () => finalRead(checks.tree, sentLine),
     ])
     review = both[0]
     early = { result: both[1] }
@@ -1353,9 +1463,10 @@ if (final && runWroteProjectFile && final.project_file_lines_added.length) {
 }
 let sendBack = final ? final.send_back : []
 if (final) history.push(`final read: ${sendBack.length} to send back${sendBack.length ? `: ${sendBack.join(' | ').slice(0, 600)}` : ''}`)
-if ((sendBack.length > 0 || blocking.length > 0) && !stopRequested) {
-  const before = checks.tree
+if ((sendBack.length > 0 || blocking.length > 0 || !checks.passed) && !stopRequested) {
+  const before = checks.passed ? checks.tree : lastGreen
   const fixed = await implement(`implementor fix ${fixRounds + 1}`, 'Final read', [
+    checks.passed ? '' : `FAILING CHECKS: (fix these)\n${checks.failing}`,
     blocking.length ? `REVIEWER'S BLOCKING FINDINGS: (still open; the reviewers' own words; fix each one)\n${blocking.map(b => `- ${b}`).join('\n')}` : '',
     sendBack.length ? `FINAL READ FINDINGS: (fix each one)\n${sendBack.map(s => `- ${s}`).join('\n')}` : '',
     NAMED_TESTS,
@@ -1367,11 +1478,13 @@ if ((sendBack.length > 0 || blocking.length > 0) && !stopRequested) {
       if (blocking.length) note(`Sent to the last fix round and not reviewed again: ${blocking.join(' | ').slice(0, 400)}`)
       sendBack = []
       blocking = []
-    } else {
-      note(`The last fix round left the checks failing, so its edits were undone; the final read's findings stay open. What failed: ${checks.failing.slice(0, 400)}`)
-      await restoreTree(before, 'back to last passing tree', 'Final read')
-      checks = { passed: true, failing: '', tree: before, changed: 0 }
     }
+  }
+  if (!checks.passed && before) {
+    note(`The last fix round left the checks failing, so the tree went back to the last one that passed; the findings stay open. What failed: ${checks.failing.slice(0, 400)}`)
+    await restoreTree(before, 'back to last passing tree', 'Final read')
+    checks = { passed: true, failing: '', tree: before, changed: 0 }
+    if (before === lastGreen) blocking = [...new Set([...reopened, ...blocking])]
   }
 }
 
