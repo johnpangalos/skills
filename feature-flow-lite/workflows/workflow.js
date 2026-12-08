@@ -575,7 +575,16 @@ const RULING = {
 const FINAL_READ = {
   type: 'object',
   properties: {
-    send_back: { type: 'array', items: { type: 'string' }, description: 'What a maintainer would send back, one item each, with the file and line.' },
+    send_back: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'What a maintainer would block the merge on, one item each, with the file and lines and the fix.',
+    },
+    remarks: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'What would not block the merge but is worth saying (naming, structure, a cosmetic difference in a rare setup), one line each; they go to the summary, not to a fix round.',
+    },
     project_file_lines_added: {
       type: 'array',
       items: { type: 'string' },
@@ -1738,10 +1747,14 @@ function finalRead(tree, open) {
       `ACCEPTANCE CRITERIA:\n${criteria}`,
       notesBlock(),
       open,
-      'Read it against the sibling and the hostile inputs. Under send_back, list what that maintainer would send back: a capability the sibling ' +
-        "has that this lacks, a wrong edge case, a docs sentence the code doesn't back, an edit to an unrelated line. Leave out style nits. " +
-        'Each item names the code change that fixes it; where the code falls short of the criteria or the sibling, ask for the code to do it, ' +
-        'not for the docs or a docstring to stop claiming it.',
+      'Read it against the sibling and the hostile inputs. Under send_back, list only what that maintainer would block the merge on: a wrong ' +
+        "behavior or edge case, anything that throws, crashes or corrupts state in an environment the repo supports or its users plausibly " +
+        "run, a capability the sibling has that this lacks, a missing or weak test that would let a criterion or hostile input break " +
+        "unnoticed, duplicate tests, code or tests well past the sibling's size (PROPORTION), a docs sentence the code doesn't back, an " +
+        'over-scoped part or an edit to an unrelated line. One item per problem, naming the hunk (file and lines) and the code change that ' +
+        'fixes it; where the code falls short of the criteria or the sibling, ask for the code to do it, not for the docs or a docstring to ' +
+        'stop claiming it. Leave out of send_back what would not block the merge (naming, style, a cleaner structure, a cosmetic difference ' +
+        'in a rare setup) and anything the lint, format or type checks decide; put the first kind under remarks, one line each, for the summary.',
       'Then work out one line for FEATURE_FLOW.md at the repo root per thing this run taught it (a check CI runs that it didn\'t list, a convention ' +
         'you caught here, a finding that will recur; a miss a diff can show and a probe can reproduce goes in the Reviewer checklist with its ' +
         'trigger). Do not edit it: list each line under project_file_lines_added as "<section heading>: <line>". ' +
@@ -1752,7 +1765,12 @@ function finalRead(tree, open) {
       .filter(Boolean)
       .join('\n'),
     { label: 'final read', phase: 'Final read', schema: FINAL_READ },
-  )
+  ).then(read => {
+    // Remarks are reported, never sent to a fix round (RC1 comp0 sent 7 items to fix 1, a lint-comment
+    // request and a cosmetic rare-setup case among them).
+    for (const r of (read && Array.isArray(read.remarks) ? read.remarks : [])) if (String(r).trim()) note(`Final read remark (not sent back): ${String(r).trim()}`)
+    return read
+  })
 }
 let early // the final read, when it ran alongside the second review
 let lastGreen // with the overlapped round: the last tree that passed, when the round's checks fail
