@@ -182,6 +182,8 @@ const EXPECT = {
   ruled: { outcome: 'done', calls: ['final read', 'implementor fix 1', 'ruling 1', 'implementor fix 1 after ruling', 'checks 2', 'reviewer round 2'] },
 }
 function expectFailures(r) {
+  // Every build result tells the main conversation it has all it needs to relay, so it runs no checking commands of its own.
+  if (typeof r.for_the_main_conversation === 'string' && r.outcome !== 'criteria ready' && !r.for_the_main_conversation.includes('run no command')) return ['for_the_main_conversation lacks the no-command line']
   const e = EXPECT[scenario]
   if (!e) return []
   const bad = []
