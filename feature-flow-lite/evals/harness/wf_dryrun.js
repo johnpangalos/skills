@@ -36,6 +36,8 @@ async function agent(prompt, o = {}) {
   if (l.startsWith('reviewer') && prompt.includes('RANKING:')) throw new Error(`${l} got the implementor's RANKING line`)
   // Fix rounds (and their resumes) are told the change is already there; the first build isn't.
   if (l.startsWith('implementor') && /^implementor fix \d+/.test(l) !== prompt.includes('FIX ROUND:')) throw new Error(`${l}: FIX ROUND line wrong`)
+  if ((l.startsWith('implementor') || l.startsWith('reviewer') || l.startsWith('ruling')) && /^implementor fix \d+/.test(l) !== prompt.includes('formatter on the files you touched (only those)')) throw new Error(`${l}: fix-round quick-check line wrong`)
+  if (l.startsWith('implementor') && !/^implementor fix \d+/.test(l) && prompt.includes('Add a lint-disable comment only')) throw new Error(`${l}: lint-disable line outside a fix round`)
   // A fix round may edit a test a reviewer named where the finding asks; it must not weaken or delete it.
   if (/^implementor fix \d+$/.test(l) && !firstFixFromChecks(prompt) && !prompt.includes("Don't weaken or delete a test a reviewer named")) throw new Error(`${l} lacks the named-test line`)
   if (prompt.includes('or a test the reviewer named') || prompt.includes('or a test a reviewer named')) throw new Error(`${l} still forbids editing a named test`)

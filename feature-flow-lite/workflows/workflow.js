@@ -910,11 +910,17 @@ const NO_ROUTE =
   'you have looked and every route you found breaks a line RANKING doesn\'t let you set aside, build none: stop with status blocked, name ' +
   'each route and the line it breaks, and the orchestrator rules on them.'
 
+// RC0 comp0 and RC2 comp0 #2: the last fix round left format and lint failures (unformatted new test files, five
+// unused lint-disable comments); RC2's check repair and the extra check run cost 3.5 min of the path.
+const FIX_QUICK =
+  'Before you return, run the project\'s formatter on the files you touched (only those) and then the quick checks from the CHECKS ' +
+  'line, and fix what they report. Add a lint-disable comment only on a line where lint itself reports that rule.'
 // A fix round gets the first build's whole handoff, so it read and planned as if building anew
 // (0.7.8: fix rounds 10.2 agent-min a comp0 build, fix 2 up to 43 tool calls at ~9-10 s each).
 const FIX_ROUND =
   'FIX ROUND: the change and its tests are already in the tree. Read and change only what the findings and failing checks below name, ' +
-  'add or change a test only where a finding asks for one or where your fix changes behavior no existing test covers, and don\'t redo the PROPORTION sizing unless you add a test file.'
+  'add or change a test only where a finding asks for one or where your fix changes behavior no existing test covers, and don\'t redo the PROPORTION sizing unless you add a test file. ' +
+  FIX_QUICK
 // 0.7.8: "don't edit a test the reviewer named" stopped a fix round whose finding asked for exactly that edit.
 const NAMED_TESTS =
   "Don't edit the acceptance criteria or the triggered checks. Don't weaken or delete a test a reviewer named; edit it where that " +
