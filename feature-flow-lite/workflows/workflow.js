@@ -731,12 +731,14 @@ async function implementOnce(label, phaseName, extra, dir, firstBuild = false) {
   while (result && result.status === 'blocked' && rulings.length < MAX_RULINGS) {
     const ruling = await rule(phaseName, result, extra)
     if (ruling === undefined) break
-    // 0.7.8: a resume after a ruling that kept the code as it was took 4 minutes and changed no file.
+    // 0.7.8: a resume after a ruling that kept the code as it was took 4 minutes and changed no file, and every
+    // comp0 resume ran the whole test suite itself (2 of its 4-5 minutes), one because the ruling said to.
     const resume = [
       ...extra,
       `ORCHESTRATOR'S RULING: (this settles what stopped you; the criteria and constraints above already say so, and it overrides "don't edit" and "don't weaken" for the tests it names)\n${ruling.text}`,
       ruling.editsNeeded
-        ? 'Your earlier edits are still in the tree: make only the edits the ruling names, and keep what already meets it.'
+        ? 'Your earlier edits are still in the tree: make only the edits the ruling names, and keep what already meets it. Run only the ' +
+          'targeted tests and the quick checks; the full checks run as their own step after you, whatever the ruling says.'
         : 'The ruling says the tree as you left it already meets it. Run only the targeted tests for the lines it rewrote; if they pass, ' +
           'change nothing and return status pass at once.',
     ]
