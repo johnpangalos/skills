@@ -126,7 +126,34 @@ export const meta = {
 // ruling plus a resumed implementor (3 to 6 min), four of them avoidable, and Opus
 // volume (about $2.70 of the $3.59). 0.7.9 aims at time and cost with the quality
 // floors held. Each change below is general, not tied to a task:
-// - (to be filled in as changes land)
+// - Implementors rank the lines themselves. Every implementor handoff carries the
+//   request in the user's words and a RANKING line: (1) the request, the user's
+//   notes, behavior they keep, and a base difference a reviewer reproduced that the
+//   criteria don't ask for; (2) rules the repo writes down; (3) every other line,
+//   which the criteria step added on its own judgment. A rank-3 line that conflicts
+//   with a higher one, or misstates what the code does today, is set aside without
+//   stopping and listed in set_aside; set-aside lines ride with the user's notes into
+//   every later step (a reviewer marks a wrong one blocking), the result and the run
+//   summary. An implementor blocks only on lines of the same rank or no route. Three
+//   of 0.7.8's five rulings (a wrong "as today" claim, a scope line against an
+//   unchanged user of a shared part, a criteria constraint against a criterion) were
+//   decided by exactly this ranking, each a ruling plus a resume of 3 to 6 min.
+// - Fix rounds may edit a test a reviewer named where that finding asks; they must
+//   not weaken or delete it. 0.7.8's "don't edit a test the reviewer named" stopped a
+//   fix round whose finding asked for that edit (a ruling and a 2.7 min resume).
+// - Rulings name only edits, and say (edits_needed) when the tree already meets
+//   them. The resume then runs only the targeted tests and returns at once; any
+//   resume runs only targeted tests and quick checks, since the full checks are their
+//   own step. In 0.7.8 a resume after a ruling that kept the code took 4.0 min and
+//   changed no file, and every comp0 resume ran the full suite itself (2 to 2.4 of
+//   its 4 to 5 min), once because the ruling said to.
+// - A resume that returns pass touching no file after a ruling that asked for edits
+//   is asked once more, then noted (0.7.8 accepted such a resume silently).
+// - A ruling in the last fix round, which nothing reviews afterwards, prefers the
+//   smallest route that closes the stop (documenting a limit where the request does
+//   not ask for that case) over code reaching into another component's internals;
+//   0.7.8's one last-round ruling coupled the change to another component's private
+//   fields, the over-scoped kind of code judges docked.
 
 const opts = typeof args === 'object' && args !== null ? args : {}
 const request = typeof args === 'string' ? args : opts.request
