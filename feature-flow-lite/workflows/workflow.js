@@ -172,13 +172,20 @@ export const meta = {
 //   the criteria don't ask for; (2) rules the repo writes down; (3) every other
 //   line, which the criteria step added on its own judgment. A rank-3 line that
 //   conflicts with a higher one, or misstates what the code does today, is set
-//   aside without stopping and listed in set_aside; set-aside lines ride with the
-//   user's notes into every later step (a reviewer marks a wrong one blocking),
-//   the result and the run summary. An implementor blocks only on lines of the
-//   same rank or no route. Three of 0.7.8's five rulings (a wrong "as today"
-//   claim, a scope line against an unchanged user of a shared part, a criteria
-//   constraint against a criterion) were decided by exactly this ranking, each a
-//   ruling plus a resume of 3 to 6 min.
+//   aside without stopping and listed in set_aside, quoted as written; set-aside
+//   lines ride with the user's notes into every later step (a reviewer marks a
+//   wrong one blocking), the result and the run summary. An implementor blocks
+//   only on lines of the same rank or no route. Three of 0.7.8's five rulings (a
+//   wrong "as today" claim, a scope line against an unchanged user of a shared
+//   part, a criteria constraint against a criterion) were decided by exactly this
+//   ranking, each a ruling plus a resume of 3 to 6 min; the first 0.7.9 chi build
+//   set a wrong "as today" line aside the same way and paid no ruling. Only a
+//   criteria or constraint line can be set aside, never a finding from a reviewer,
+//   the base comparison or the final read: the script checks each set_aside entry
+//   against the current lists, and one that quotes neither goes to
+//   declined_findings (a note, the result, and a run-summary section) instead.
+//   That first chi build's last, unreviewed fix round had set aside a reviewer's
+//   reproduced base difference and the run ended done.
 // - Fix rounds may edit a test a reviewer named where that finding asks; they must
 //   not weaken or delete it. 0.7.8's "don't edit a test the reviewer named"
 //   stopped a fix round whose finding asked for that edit (a ruling and a 2.7 min
@@ -760,7 +767,9 @@ const RANKING =
   'ACCEPTANCE CRITERIA line: the criteria step added it on its own judgment (a scope limit, a route it ruled out, a stricter reading, an ' +
   'extra hostile case, a claim about what the code does today). When a rank-3 line conflicts with a rank-1 or rank-2 line, or states ' +
   'what the code does today and the code does otherwise, follow the higher one or the code without stopping: set the rank-3 line aside ' +
-  'and list it under set_aside. Never set aside behavior the request asks for or says stays the same. Stop with status blocked only ' +
+  'and list it under set_aside, quoting the line as written above. Only a CONSTRAINTS or ACCEPTANCE CRITERIA line can be set aside: a ' +
+  'finding from a reviewer, the base comparison or the final read never is; fix it, and if you are sure it is wrong, say why in the ' +
+  'summary. Never set aside behavior the request asks for or says stays the same. Stop with status blocked only ' +
   'when lines of the same rank conflict, or no route you can find meets the lines left.'
 
 function handoff(role, extra, dir, firstBuild = false) {
@@ -903,14 +912,32 @@ async function implementorCall(label, phaseName, extra, dir, firstBuild = false)
   else {
     history.push(`${label} (${result.status}): ${result.summary}`)
     if (result.files_touched.some(isTestFile)) testsTouched = true
-    const fresh = (result.set_aside || []).map(x => String(x).trim()).filter(x => x && !setAside.includes(x))
-    if (fresh.length) {
-      setAside.push(...fresh)
-      note(`${label} set aside ${fresh.length} line(s) of the criteria step's own under RANKING: ${fresh.join(' || ').slice(0, 500)}`)
+    // Only a line of the criteria or constraints can be set aside. RC0's chi build set aside a reviewer's
+    // reproduced finding in the last, unreviewed round; such an entry is kept as a declined finding instead.
+    const fresh = (result.set_aside || []).map(x => String(x).trim()).filter(x => x && !setAside.includes(x) && !declined.includes(x))
+    const own = fresh.filter(isCriteriaLine)
+    const notOwn = fresh.filter(x => !isCriteriaLine(x))
+    if (own.length) {
+      setAside.push(...own)
+      note(`${label} set aside ${own.length} line(s) of the criteria step's own under RANKING: ${own.join(' || ').slice(0, 500)}`)
+    }
+    if (notOwn.length) {
+      declined.push(...notOwn)
+      note(`${label} declined ${notOwn.length} item(s) that are not lines of the criteria or constraints (a finding is fixed, not set aside): ${notOwn.join(' || ').slice(0, 500)}`)
     }
   }
   return result
 }
+
+// Whether a set_aside entry quotes a line of the current criteria or constraints (loosely: its
+// first words, ignoring case, spacing, list marks and quotes).
+const squash = t => String(t).toLowerCase().replace(/[`'"*]/g, '').replace(/\s+/g, ' ').trim()
+function isCriteriaLine(entry) {
+  const line = squash(String(entry).split(/\s\|\s*gave way to/i)[0].replace(/^\s*[-*]\s*/, ''))
+  const head = line.slice(0, 40)
+  return head.length >= 8 && squash(`${constraints}\n${criteria}`).includes(head)
+}
+const declined = [] // set_aside entries that were not criteria or constraint lines (a finding the implementor didn't fix)
 
 // No file touched: an empty list, or entries that only say none.
 const touchedNothing = r => r.files_touched.every(f => /^\s*(none\b|$)/i.test(String(f)))
@@ -1202,6 +1229,7 @@ async function finish(outcome, extra) {
     diff_command: diffSince(base),
     rulings,
     set_aside: setAside,
+    declined_findings: declined,
     question_for_the_user: question,
     notes,
     ...extra,
@@ -1225,6 +1253,7 @@ async function finish(outcome, extra) {
     unchanged.length ? `## Unchanged behavior\n\n${unchanged.map(u => `- ${u}`).join('\n')}` : '',
     steering.length ? `## Notes from the user\n\n${steering.map(s => `- ${s}`).join('\n')}` : '',
     rulings.length ? `## Rulings\n\n${rulings.map(r => `- ${r}`).join('\n')}` : '',
+    declined.length ? `## Findings the implementor declined (not fixed; check them)\n\n${declined.map(r => `- ${r}`).join('\n')}` : '',
     setAside.length ? `## Lines the implementor set aside (the criteria step's own, giving way to a higher-ranked line)\n\n${setAside.map(r => `- ${r}`).join('\n')}` : '',
     `## What ran\n\n${history.map(h => `- ${h}`).join('\n')}`,
     ...open,

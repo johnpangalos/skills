@@ -43,6 +43,7 @@ async function agent(prompt, o = {}) {
   if (l === 'investigator') return { ...res(), conventions: ['conv'] }
   if (l === 'criteria' && /checks_catalog|copied exactly/.test(prompt)) throw new Error('the criteria step is asked to copy references/checks.md (the catalog runner does)')
   if (l === 'checks catalog') return { plugin_root: '/p', sections: [{ title: 'Races', text: '## Races\n\nTrigger: x' }] }
+  if (l === 'criteria' && scenario === 'setaside') return { ...SETUP, acceptance_criteria: '- criteria line a' }
   if (l === 'criteria') return scenario === 'pfwritten' ? { ...SETUP, project_file: { written: true, lines_added: ['Kind: k'] } } : SETUP
   // The base checkout (made alongside the first implementor); without it the review steps run one after another.
   const NOBASE = scenario.startsWith('nobase')
@@ -60,7 +61,7 @@ async function agent(prompt, o = {}) {
   if (l === 'remove base checkout') { if (!prompt.includes('/t/base')) throw new Error('removes the wrong checkout'); return 'done' }
   if (l === 'parallel checkouts') return scenario === 'noworktree' ? { ok: false, dirs: [], error: 'boom' } : { ok: true, dirs: ['/t/a/build-1', '/t/b/build-2'], error: '' }
   if (l === 'implementor' && (scenario === 'blockedfirst' || scenario === 'noedit' || scenario === 'emptyresume')) return res('blocked')
-  if (l === 'implementor' && scenario === 'setaside') return { ...res(), set_aside: ['c | gave way to: do x | why: w'] }
+  if (l === 'implementor' && scenario === 'setaside') return { ...res(), set_aside: ['- criteria line a | gave way to: do x | why: w', 'Reviewer fix direction: do y | gave way to: c | why: w'] }
   if (l === 'implementor fix 1' && (scenario === 'blockedfix' || scenario === 'blockedred' || CLEAN)) return res('blocked')
   if (l.startsWith('ruling') && scenario === 'ruled') {
     // The ruling sees the constraints and what the implementor was sent, and may lift a constraint.
@@ -162,7 +163,8 @@ const EXPECT = {
   steer: { outcome: 'stopped by the user', never: ['implementor fix 2'] },
   pfwritten: { outcome: 'done', lacks: ['project_file_suggested'], calls: ['final read', 'project file lines', 'implementor fix 1', 'checks 2'] },
   // An implementor that sets a criteria-step line aside under RANKING doesn't stop for a ruling; the line reaches the reviewers and the report.
-  setaside: { outcome: 'done', has: ['set_aside'], calls: ['implementor', 'simplifier', 'reviewer'], never: ['ruling 1'] },
+  // A set_aside entry that is not a criteria or constraint line (a finding) is kept apart as declined, not passed on as set aside.
+  setaside: { outcome: 'done', has: ['set_aside', 'declined_findings'], calls: ['implementor', 'simplifier', 'reviewer'], never: ['ruling 1'] },
   // A ruling that needs no edit: the resume checks and returns; no second ask for an empty files_touched.
   noedit: { outcome: 'done', calls: ['implementor', 'ruling 1', 'implementor after ruling', 'simplifier'], never: ['implementor after ruling, again'] },
   // A resume that returns pass touching no file after a ruling that asked for edits is asked once more.
