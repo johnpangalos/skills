@@ -424,8 +424,9 @@ if (opts.setup !== undefined) {
         'it needs at the moment it needs it. If you cannot name such a route, do not rule the approach out: leave it open, and write ' +
         'what it must not break as criteria a test can check. Never leave the build with no allowed route.',
       '2b. Today\'s behavior. Every line that says what the code does now (a criterion, a hostile input or an unchanged behavior that says ' +
-        '"as today", "stays", "falls back to", or gives a current result) is checked against the code you read, or a one-line probe on the ' +
-        'base tree, before you write it. Leave out a claim you could not check.',
+        '"as today", "stays", "falls back to", or gives a current result) is checked against the code before you write it: by reading it, and ' +
+        'only where reading cannot settle it, by one quick probe on the base tree (an existing test or a few lines, not a new browser or ' +
+        'integration suite). Leave out a claim you could not check.',
       '3. If the current folder is not inside a git repository, run `git init` and say so in constraints.',
       `4. After FEATURE_FLOW.md is final, run this and return its output as base_tree:\n${SNAPSHOT}`,
       '5. Read references/checks.md. Under triggered, list the titles (the text after "## ") of the sections whose trigger the request or ' +
