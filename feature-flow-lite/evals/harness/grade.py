@@ -264,6 +264,8 @@ def handoffs_use_template(t, sc, rule):
             continue  # the planner gets the user's request as it is; the looker only two image paths
         prompt = (t.started.get(s["id"]) or {}).get("prompt") or s["prompt"]
         need = ["GOAL"] if named_agent(s) else ["ROLE", "GOAL", "RETURN"]
+        if "RETURN" in need and re.search(r"^\W*ROLE FILE:", prompt, re.M):
+            need.remove("RETURN")  # the role file it reads asks for the result template
         if s["role"] in ("implementor", "reviewer", "test_writer"):
             need.append("ACCEPTANCE CRITERIA")
         missing = [field for field in need if not re.search(rf"^\W*{field}\b", prompt, re.M | re.I)]

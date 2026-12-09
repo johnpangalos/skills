@@ -15,29 +15,26 @@ reviewer's checklist matter more than the subagents' model.
 
 ## Roles
 
-Each role's instructions live in this skill's `roles/<role>.md`. The workers that run them are
-two general agents in `agents/`, pinned to a model and effort in frontmatter:
-`feature-flow-lite:haiku-low` and `feature-flow-lite:haiku-medium`. Spawn the worker the table
-names, leave `model` and `effort` off the call so the pins hold, and open the prompt with two
-lines, then the handoff:
+Each role's instructions live in this skill's `roles/<role>.md`. Run every role as a
+`general-purpose` subagent, with the `model` and `effort` the table gives set on the Agent call,
+and open the prompt with two lines, then the handoff:
 
 ```
 ROLE: <role>
 ROLE FILE: <this skill's folder>/roles/<role>.md
 ```
 
-The worker reads the role file and follows it; don't paste the role's instructions into the
-prompt. If those agent types aren't listed (the skill was installed somewhere that doesn't load
-`agents/`), use `general-purpose` with the model below and the same two opening lines.
+The subagent reads the role file and follows it; don't paste the role's instructions into the
+prompt.
 
-| Role | Worker | When |
+| Role | Model / effort | When |
 |---|---|---|
-| `investigator` | `haiku-low` (read only: it edits nothing) | Every task in an existing codebase, first. Maps the code, the conventions, similar code to copy the shape of, and docs that contradict the code. |
-| `implementor` | `haiku-medium` | Every run: builds the change, running targeted tests as it goes and the full checks once at the end. |
-| `simplifier` | `haiku-medium` | Every task, straight after the implementor. Makes the change simpler without changing behavior: splits or inlines helpers it gave a flag or mode parameter, rewrites over-engineered parts the plainer way, removes dead code. |
-| `reviewer` | `haiku-medium` (edits only its own `zz_redteam_*` probes) | Every run, after the simplifier, alongside the full checks. Red team: writes and runs probes to break the change. |
+| `investigator` | haiku / low (read only: it edits nothing) | Every task in an existing codebase, first. Maps the code, the conventions, similar code to copy the shape of, and docs that contradict the code. |
+| `implementor` | haiku / medium | Every run: builds the change, running targeted tests as it goes and the full checks once at the end. |
+| `simplifier` | haiku / medium | Every task, straight after the implementor. Makes the change simpler without changing behavior: splits or inlines helpers it gave a flag or mode parameter, rewrites over-engineered parts the plainer way, removes dead code. |
+| `reviewer` | haiku / medium (edits only its own `zz_redteam_*` probes) | Every run, after the simplifier, alongside the full checks. Red team: writes and runs probes to break the change. |
 
-No worker can spawn another; the main conversation spawns all of them.
+The main conversation spawns all of them; the subagents don't spawn their own.
 
 The plugin also ships a mod in `hooks/` that starts once this skill is invoked. It never blocks a
 spawn or a tool call; it keeps the handoffs and the loop honest:
