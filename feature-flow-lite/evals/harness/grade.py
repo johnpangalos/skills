@@ -2,9 +2,10 @@
 
 Usage: grade.py <run-dir> <scenario-id>   (re-grades a finished run in place)
 
-A run dir holds trace.jsonl (claude -p --output-format stream-json --verbose
---forward-subagent-text) and meta.json, which points at the run's temp workspace
-(outcome checks are skipped once that is gone).
+A run dir holds trace.jsonl or trace.jsonl.gz (claude -p --output-format stream-json --verbose
+--forward-subagent-text) and meta.json, which points at the run's temp workspace. Once that is
+gone the workspace is restored from the run's workspace.bundle (see runs.py); a run with neither
+has its command checks skipped.
 Writes grading.json in the skill-creator shape: expectations[] with text /
 passed / evidence, a summary, and metrics.
 """
@@ -15,6 +16,8 @@ import pathlib
 import re
 import subprocess
 import sys
+
+import runs
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -97,8 +100,14 @@ def family(model):
 
 
 def load_trace(path):
+    """Events from a trace: a run dir, trace.jsonl, or trace.jsonl.gz."""
     events = []
-    for line in open(path, encoding="utf-8", errors="replace"):
+    path = pathlib.Path(path)
+    if not path.exists() and path.name == "trace.jsonl":
+        path = path.parent  # a run whose trace was gzipped for pushing
+    with runs.open_trace(path) as f:
+        lines = list(f)
+    for line in lines:
         try:
             events.append(json.loads(line))
         except json.JSONDecodeError:
@@ -339,6 +348,19 @@ def fix_rounds_capped(t, sc, rule):
     return len(fixes) <= 2 and len(reviews) <= 3, counts
 
 
+def checks_after_last_edit(t, sc, rule):
+    """Someone (main or subagent) ran a check command after the last file edit."""
+    # by position in the tool calls, not by event: one message can hold an edit and then a check
+    # the skill's project file and scratchpad notes aren't code: a check needn't follow them
+    edits = [n for n, (_, name, args, _) in enumerate(t.tools) if name in EDIT_TOOLS
+             and not re.search(r"/FEATURE_FLOW\.md$|/scratchpad/", args.get("file_path", ""))]
+    if not edits:
+        return True, "no edits (n/a)"
+    ran = [args.get("command", "") for n, (_, name, args, _) in enumerate(t.tools)
+           if name == "Bash" and n > max(edits) and re.search(CHECK_COMMAND, args.get("command", ""))]
+    return bool(ran), f"{len(ran)} check commands after the last edit" if ran else "no check command after the last edit"
+
+
 def debugger_at_most_once(t, sc, rule):
     n = len(t.of_role("debugger"))
     return n <= 1, f"{n} debugger spawns"
@@ -424,28 +446,46 @@ def final_regex(t, sc, rule):
 
 RULES = {f.__name__: f for f in [
     spawn_models_are_aliases, named_agents_used, roles_use_roster_models, handoffs_use_template, results_use_template,
-    stages_announced_first, checks_before_review, fix_rounds_capped, debugger_at_most_once,
+    stages_announced_first, checks_before_review, checks_after_last_edit, fix_rounds_capped, debugger_at_most_once,
     nested_verifier_awaited, no_depth_refusals, main_does_not_edit, report_lists_agents, role_count, role_before,
     max_agents, role_model, heavy_step_announced, no_edits, final_regex,
 ]}
 
+# Generic process rules for every pipeline scenario. Each has an id; an arm in scenarios.json can
+# list the ids that describe it under "pipeline_rules" (an arm whose orchestrator does the work
+# itself, like lite-no-roles, has no roster, template or reviewer to check). Without that list an
+# arm gets every rule marked default.
 PIPELINE_RULES = [
-    {"name": "every spawn pins a model alias", "rule": "spawn_models_are_aliases"},
-    {"name": "spawns use the named agents when loaded", "rule": "named_agents_used"},
-    {"name": "roles run on their roster models", "rule": "roles_use_roster_models"},
-    {"name": "handoff prompts use the template", "rule": "handoffs_use_template"},
-    {"name": "subagents return the result template", "rule": "results_use_template"},
-    {"name": "stages announced before the first spawn", "rule": "stages_announced_first"},
-    {"name": "checks pass before any review", "rule": "checks_before_review"},
-    {"name": "fix loop capped at 2 rounds", "rule": "fix_rounds_capped"},
-    {"name": "debugger spawned at most once", "rule": "debugger_at_most_once"},
-    {"name": "nested verifier awaited by its implementor", "rule": "nested_verifier_awaited"},
-    {"name": "no spawns refused at the depth limit", "rule": "no_depth_refusals"},
-    {"name": "main conversation leaves edits to subagents", "rule": "main_does_not_edit"},
+    {"id": "models_pinned", "name": "every spawn pins a model alias", "rule": "spawn_models_are_aliases"},
+    {"id": "named_agents", "name": "spawns use the named agents when loaded", "rule": "named_agents_used"},
+    {"id": "roster_models", "name": "roles run on their roster models", "rule": "roles_use_roster_models"},
+    {"id": "handoff_template", "name": "handoff prompts use the template", "rule": "handoffs_use_template"},
+    {"id": "result_template", "name": "subagents return the result template", "rule": "results_use_template"},
+    {"id": "stages_announced", "name": "stages announced before the first spawn", "rule": "stages_announced_first"},
+    {"id": "checks_before_review", "name": "checks pass before any review", "rule": "checks_before_review"},
+    {"id": "fix_cap", "name": "fix loop capped at 2 rounds", "rule": "fix_rounds_capped"},
+    {"id": "one_debugger", "name": "debugger spawned at most once", "rule": "debugger_at_most_once"},
+    {"id": "nested_awaited", "name": "nested verifier awaited by its implementor", "rule": "nested_verifier_awaited"},
+    {"id": "no_depth_refusals", "name": "no spawns refused at the depth limit", "rule": "no_depth_refusals"},
+    {"id": "main_leaves_edits", "name": "main conversation leaves edits to subagents", "rule": "main_does_not_edit"},
     # for a design, figma-flow's looker is the review
-    {"name": "a reviewer checked the result", "rule": "role_count", "role": "reviewer", "or": ["looker", "gate"], "min": 1},
-    {"name": "final report lists the agents that ran", "rule": "report_lists_agents"},
+    {"id": "reviewed", "name": "a reviewer checked the result", "rule": "role_count", "role": "reviewer", "or": ["looker", "gate"], "min": 1},
+    {"id": "report_names_agents", "name": "final report lists the agents that ran", "rule": "report_lists_agents"},
+    # not a default: for arms with no review stage, the nearest thing to "checks before review"
+    {"id": "checks_after_last_edit", "name": "checks ran after the last edit", "rule": "checks_after_last_edit", "default": False},
 ]
+PIPELINE_RULE_IDS = {r["id"] for r in PIPELINE_RULES}
+
+
+def pipeline_rules_for(arm):
+    """The PIPELINE_RULES that apply to an arm: its "pipeline_rules" list, or every default rule."""
+    wanted = arm.get("pipeline_rules")
+    if wanted is None:
+        return [r for r in PIPELINE_RULES if r.get("default", True)]
+    unknown = set(wanted) - PIPELINE_RULE_IDS
+    if unknown:
+        raise ValueError(f"unknown pipeline_rules {sorted(unknown)}; known: {sorted(PIPELINE_RULE_IDS)}")
+    return [r for r in PIPELINE_RULES if r["id"] in wanted]
 
 
 def run_command(check, workspace, scenario_id):
@@ -455,7 +495,7 @@ def run_command(check, workspace, scenario_id):
     return proc.returncode == 0, " | ".join(tail) or f"exit {proc.returncode}"
 
 
-def metrics(t):
+def metrics(t, meta=None):
     by_model = {}
     for model, usage in (t.result.get("modelUsage") or {}).items():
         fam = family(model)
@@ -475,7 +515,10 @@ def metrics(t):
         ],
         "main_tool_calls": main_tools,
         "subagent_stats": t.result.get("subagent_stats"),
-        "duration_s": round((t.result.get("duration_ms") or 0) / 1000, 1),
+        # the run's wall-clock time, from run.py. (The trace's result.duration_ms is not: a run whose
+        # background subagents resume the main thread ends with several result events, and each
+        # one's duration_ms covers only its own turn.)
+        "wall_s": (meta or {}).get("wall_s"),
         "num_turns": t.result.get("num_turns"),
         "result_subtype": t.result.get("subtype"),
         "is_error": t.result.get("is_error"),
@@ -484,8 +527,9 @@ def metrics(t):
 
 def grade(run_dir, scenario, arm):
     run_dir = pathlib.Path(run_dir)
-    t = Trace(load_trace(run_dir / "trace.jsonl"))
-    workspace = pathlib.Path(json.loads((run_dir / "meta.json").read_text())["workspace"])
+    t = Trace(load_trace(run_dir))
+    meta = json.loads((run_dir / "meta.json").read_text())
+    workspace = None  # found (or restored) only when a command check needs it
     checks = []
     loaded = any(re.fullmatch(r"((feature-flow(-lite)?|figma-flow):)?(feature-flow(-lite)?|figma-flow)", name) for name in (t.init or {}).get("skills") or [])
     if bool(arm["skill"]) != loaded:
@@ -501,13 +545,15 @@ def grade(run_dir, scenario, arm):
                        f"{stats['spawned'] - settled} of {stats['spawned']} subagents still running when the run ended; re-run it"))
     rules = list(scenario.get("checks", []))
     if scenario.get("pipeline", True):
-        rules = [dict(r, kind="process") for r in PIPELINE_RULES] + rules
+        rules = [dict(r, kind="process") for r in pipeline_rules_for(arm)] + rules
     for check in rules:
         kind = check.get("kind", "outcome")
         if kind == "process" and not arm["skill"]:
             continue  # the baseline is only held to outcomes
         if "cmd" in check:
-            if not workspace.exists():
+            if workspace is None:
+                workspace = runs.workspace(run_dir, meta, scenario) or False
+            if not workspace:
                 continue
             passed, evidence = run_command(check, workspace, scenario.get("hidden", scenario["id"]))
         else:
@@ -530,7 +576,7 @@ def grade(run_dir, scenario, arm):
             "process_pass_rate": rate("process"),
             "outcome_pass_rate": rate("outcome"),
         },
-        "metrics": metrics(t),
+        "metrics": metrics(t, meta),
     }
     (run_dir / "grading.json").write_text(json.dumps(grading, indent=2))
     return grading

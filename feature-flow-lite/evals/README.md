@@ -616,9 +616,16 @@ python3 run.py --dry-run                                  # show the commands
 python3 run.py -s chi-etag -a lite-v2,baseline -n 3 -j 3
 python3 run.py                                            # every scenario, lite-v2 + baseline
 python3 grade.py results/<ts>/<scenario>/<arm>/rep-1 <scenario>   # re-grade one run
+python3 run.py --regrade results/<ts>                     # re-grade a batch and rewrite its summary
 ```
 
-Each run writes `trace.jsonl`, `diff.patch`, `meta.json`, and a `grading.json` in skill-creator's shape (`expectations[].text/passed/evidence`). Each batch also writes a `summary.md` that compares arms on outcome pass rate, cost, Opus share of cost, and which agents ran on which model and effort. The fixture repo lives in `/tmp` until you delete it, and outcome checks need it to re-grade.
+Each run writes `trace.jsonl` (or `trace.jsonl.gz` with `--compress`), `diff.patch`, `meta.json`, `workspace.bundle`, and a `grading.json` in skill-creator's shape (`expectations[].text/passed/evidence`). Every script reads a trace gzipped or not.
+
+`meta.json` records the run's wall-clock time (`wall_s`, from start to end, subagents included), the workspace path, and the commit the workspace started from (`base`). `grading.json`'s `metrics.wall_s` copies it. There is no `duration_s` any more: it came from the trace's `result.duration_ms`, and a run whose background subagents resume the main thread ends with several result events, each timing only its own turn, so it reported 0.2 minutes for 20-minute runs.
+
+Each batch also writes a `summary.md`: a table by arm, then one by scenario and arm, with the outcome pass rate and the process pass rate in separate columns, cost, wall minutes, Opus share of cost, and which agents ran on which model and effort, then the failed outcome checks and the failed process checks listed apart.
+
+The workspace lives in `/tmp` until you delete it (or its machine goes away). `workspace.bundle` keeps its final state: a `git bundle` of one commit on top of the base, holding every tracked and untracked file (ignored build output aside). For a scenario whose setup checks out a pinned commit, the bundle is thin (only what the run added, usually a few KB); for a fixture repo the harness committed itself, it holds the whole small history. When `meta.json`'s workspace is gone, `grade.py`, `hidden_cases.py`, `prepare_blind.py`, `audit.py` and `probes/run_probes.py` restore it (`runs.py`): the scenario's setup script checks out the base again, through the same cached and locked clones as a run, and the bundle's commit goes on top, left uncommitted the way the run left it. Restored copies are kept under `$FF_EVALS_RESTORED` (default `/tmp/ff-eval-restored`), one per run. Runs from before bundles fall back to the base plus `diff.patch`, with a warning: close, but binary files and anything `git apply` rejects are lost.
 
 ### Scenarios
 
@@ -647,7 +654,27 @@ The feature and bug-hunt scenarios clone the repo at a pinned commit through `fi
 
 The first seven scenarios run on `fixtures/shop`, a small Python package, and were written for the full feature-flow pipeline, so some of their process checks (verifier, security reviewer, explorer) name roles lite doesn't have. The round-1 and round-2 greenfield tasks (a website, a Go API and a Rust CLI) are retired; their results are in the report.
 
-Process checks (`kind: process`) apply only to skill arms. Outcome checks (hidden tests, `./check.sh`, untouched files, the final answer) apply to every arm. Every pipeline scenario also gets the generic rules in `grade.py:PIPELINE_RULES`: pinned models (an alias on the call, or a named agent's frontmatter), named agents used when they're loaded, roster models (taken from the model each subagent actually ran on), the handoff and result templates, stages announced before the first spawn, checks after the last edit and before each review, the 2-round cap, at most one debugger, nested verifiers awaited, no depth-limit refusals, and a final report that names the agents.
+Process checks (`kind: process`) apply only to skill arms. Outcome checks (hidden tests, `./check.sh`, untouched files, the final answer) apply to every arm. Every pipeline scenario also gets the generic rules in `grade.py:PIPELINE_RULES`, each with an id:
+
+| id | Rule |
+|---|---|
+| `models_pinned` | every spawn pins a model alias (on the call, or in a named agent's frontmatter) |
+| `named_agents` | spawns use the named agents when they're loaded |
+| `roster_models` | each role runs on its roster model (taken from the model the subagent actually ran on) |
+| `handoff_template` | handoffs carry ROLE, GOAL and RETURN (GOAL for a named agent), and the criteria where needed |
+| `result_template` | subagents return a STATUS block within budget |
+| `stages_announced` | stages announced before the first spawn |
+| `checks_before_review` | checks ran after the last edit and before each review |
+| `fix_cap` | the fix loop stays within 2 rounds (n/a for `uncapped` arms) |
+| `one_debugger` | at most one debugger |
+| `nested_awaited` | an implementor waits for the verifier it spawned |
+| `no_depth_refusals` | no spawn refused at the depth limit |
+| `main_leaves_edits` | the main conversation leaves edits to subagents |
+| `reviewed` | a reviewer (or looker or gatekeeper) checked the result |
+| `report_names_agents` | the final report names the agents that ran |
+| `checks_after_last_edit` | someone ran a check command after the last code edit (not a default; for arms with no review stage) |
+
+An arm gets every rule but the last unless it lists its own under `pipeline_rules` in `scenarios.json`. Several rules assume the four named roles (roster, templates, reviewer, fix cap, main leaving edits to subagents), and they fail or mislead for an arm whose orchestrator does the work itself. `lite-no-roles` lists `models_pinned`, `nested_awaited`, `no_depth_refusals` and `checks_after_last_edit`. A scenario's own `kind: process` checks still apply to every skill arm. Because the rules differ by arm, compare arms on the outcome rate; the process rate says how well each arm follows its own rules.
 
 ### Arms
 
@@ -670,6 +697,7 @@ Process checks (`kind: process`) apply only to skill arms. Outcome checks (hidde
 | `lite-opus-reviewer`, `lite-no-opus-reviewer` | The skill with its mod before the Opus-reviewer clause was removed (`f11f50c`; the batch ran it as `lite-pc-mod`), and the working tree |
 | `lite-review-gate`, `lite-review-gate-cache` | The `review-gate` variant (one Opus gatekeeper that reviews and decides, a criteria check before the implementor, the investigator started at once); the second arm sets `FEATURE_FLOW_CHECK_CACHE=1` through its `env` |
 | `lite-review-panel`, `lite-review-panel-mod` | The `review-panel` variant (three gatekeepers at once by focus, batched fixes verified by `SendMessage`, a fresh final gate; check cache on, `SendMessage` allowed, session persistence kept), and `review-panel-mod`, the same plus `FEATURE_FLOW_EXTRAS=1` (base checks, checks ahead, request and `RULED ON` added to handoffs) |
+| `lite-shipped-0.6`, `lite-no-roles` | feature-flow-lite 0.6.0 (`7210323`) with its mod; and the same skill without the mod and with the `no-roles` variant (no named agents: the orchestrator does the work and hands self-contained parts to general-purpose Haiku subagents), graded on its own `pipeline_rules` |
 | `lite-0.3-*` | Section 21's cost cuts on top of `lite-shipped-0.3`: `lean-orch`, `orch-low` (`--effort low`), `sonnet-orch` (`--model sonnet`), `one-fix-round`, `two-panel`, `sonnet-repo-seat` (a Sonnet `repo-panelist`), and `combo` (lean-orch + one-fix-round at `low`). Their builds' data (gzipped traces, gradings, audits, probes, `threads.json`) is in `harness/cost-cuts-data/`. |
 
 The full feature-flow skill isn't in the tree any more, so its arms load it from history: an arm can pin any git `ref` of any skill `folder`, and the harness extracts that version with `git archive`. An arm can also lay a variant's files over the skill (`variant`: `harness/variants/<name>/`, which can replace SKILL.md or add and replace agents), pin every agent's model and effort or a single agent's (`agents`), set environment variables for its runs (`env`), and tell the grader which model every role should run on (`roster_model`). The skill's value claim is that `lite-v2` matches `baseline` on outcomes for no more money.
@@ -681,13 +709,42 @@ The full feature-flow skill isn't in the tree any more, so its arms load it from
 - Every run is capped with `--max-budget-usd`, and `run.py` prints the worst-case total before it starts. On Opus, one rep of everything with both arms usually costs a few dollars.
 - One rep is a smoke test, not a result. Agents choose their stages freshly on each run, so compare arms at `-n 3` or more.
 
+### One cloud session per run (`fanout.py`)
+
+Many runs on one machine slow each other down: a cloud session has 4 CPUs, and parallel builds and test suites contend for them. A cloud session's background commands also stop after 2 hours. So a batch of more than a few runs goes one cloud session per run: each session runs `run.py -n 1 -j 1` for its task and arm, the same setup scripts build its workspace (cached clones behind `fixtures/cache_lock.sh`), and it pushes its results folder to its own branch. `fanout.py` writes those sessions' specs and merges the branches back.
+
+```sh
+cd feature-flow-lite/evals/harness
+git push                                                   # the sessions check out this commit
+python3 fanout.py specs -b 1209-roles -s chi-etag,click-duration -a lite-shipped-0.6,lite-no-roles -n 5 -o /tmp/sessions.json
+python3 fanout.py specs ... --dry-run                      # also print each run's claude command (to stderr)
+```
+
+`specs` prints one JSON object per task x arm x rep: `title`, `prompt`, `outcome_branch` (`claude/ff-evals-<batch>-<task>-<arm>-r<k>`), `source_url` and `source_revision` (HEAD, which must be pushed). It starts nothing and bills nothing. To launch, ask Claude Code to start one cloud session per spec (`create_session` with those fields), or paste each prompt into a new session on that commit. The prompt tells the session to run in the background, check the run dir holds `meta.json`, `grading.json`, `trace.jsonl.gz`, `diff.patch` and `workspace.bundle`, then `git add -f` the folder (`results/` is gitignored), commit and push to its branch. `--start-rep` numbers the branches from a later rep, to add runs to a batch.
+
+When the sessions have pushed:
+
+```sh
+python3 fanout.py collect -b 1209-roles                    # fetch claude/ff-evals-1209-roles-*
+python3 fanout.py collect -b 1209-roles --regrade          # re-grade each run first (restores workspaces)
+python3 fanout.py collect -b old --prefix claude/ff-evals-chi-etag-   # branches pushed by hand
+```
+
+`collect` fetches every matching branch (`--prefix`, `--branches`, or `--remote` for another remote or a local path), finds each run dir the branch added under `harness/results/` (whatever its batch folder), and copies it to `results/<batch>/<scenario>/<arm>/rep-<n>/`, numbering reps per scenario and arm in branch order (`r2` before `r10`), so every session's `rep-1` gets its own number. Each copied `meta.json` gets the new `rep` and a `collected_from` record (branch, commit, original path and rep), and `results/<batch>/collected.json` lists every copy. A branch commit already collected is skipped, so re-run `collect` as more sessions finish. It then writes `summary.md` from the runs' `grading.json`, or re-grades them first with `--regrade` (needed after a grading change, such as an arm's new `pipeline_rules`). The merged batch works with `grade.py`, `run.py --regrade`, `hidden_cases.py`, `threads.py` and `prepare_blind.py`, which restore each workspace from its bundle.
+
+To test the harness without a model call, put `fixtures/fake-claude` first on `PATH`: its `claude` edits the workspace (one tracked file, one untracked) and prints a small trace, so setup, bundle, grading, `--compress`, `collect` and the restores all run for real at no cost.
+
+```sh
+PATH="$PWD/fixtures/fake-claude:$PATH" python3 run.py -s discount-codes,chi-etag -a lite-no-roles -o /tmp/fake --compress
+```
+
 ### Hidden tests by case
 
 ```sh
 python3 hidden_cases.py results/<batch> [results/<batch> ...]
 ```
 
-A hidden check passes or fails as a whole file. `hidden_cases.py` re-runs each run's hidden tests verbosely in its workspace and prints, for each scenario and arm: mean cases passed, builds that passed every case, cost, reviewer models, `[blocking]` findings returned, implementor rounds, and how often each case failed. It needs the workspaces in `/tmp`.
+A hidden check passes or fails as a whole file. `hidden_cases.py` re-runs each run's hidden tests verbosely in its workspace and prints, for each scenario and arm: mean cases passed, builds that passed every case, cost, reviewer models, `[blocking]` findings returned, implementor rounds, and how often each case failed. It reads Python `unittest` output, so it scores the `fixtures/shop` scenarios; a workspace that's gone is restored from its bundle.
 
 ### Main thread vs subagents
 
@@ -705,7 +762,7 @@ Hidden checks only tell you that a build works. To compare quality, anonymize a 
 python3 prepare_blind.py /tmp/ff-judge results/<batch> [results/<batch> ...]   # shuffled letters, site screenshots, diffs for repo runs
 ```
 
-Then ask Claude Code to run `judge.workflow.js` as a workflow, passing the challenges (`id`, `kind`, `prompt`, and the `builds` letters and dirs) as `args`. For a change in an existing repo use `kind: "feature"`, pass each build's `diff`, and give a `probe`: the commands to run in the inspector's copy and the edge cases to try. Blind copies leave out build output and virtualenvs, so probes should rebuild or re-sync first. One inspector per build builds it, runs it, probes edge cases, and scores it. One judge per challenge (or `judges: N` independent ones, to measure judge noise) then reproduces every blocker and major defect the inspectors claimed and ranks the builds on a single scale. Unblind the results with `results/<batch>/blind-mapping.json`.
+A run whose workspace is gone, like every run from a cloud session, is restored first from its `workspace.bundle` (see above), and `blind-mapping.json` records which copy each letter came from. Then ask Claude Code to run `judge.workflow.js` as a workflow, passing the challenges (`id`, `kind`, `prompt`, and the `builds` letters and dirs) as `args`. For a change in an existing repo use `kind: "feature"`, pass each build's `diff`, and give a `probe`: the commands to run in the inspector's copy and the edge cases to try. Blind copies leave out build output and virtualenvs, so probes should rebuild or re-sync first. One inspector per build builds it, runs it, probes edge cases, and scores it. One judge per challenge (or `judges: N` independent ones, to measure judge noise) then reproduces every blocker and major defect the inspectors claimed and ranks the builds on a single scale. Unblind the results with `results/<batch>/blind-mapping.json`.
 
 ### Adding a scenario
 

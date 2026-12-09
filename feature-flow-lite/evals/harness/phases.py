@@ -1,13 +1,14 @@
 """Critical path of each run: when every subagent started and finished, from the trace.
 
-    python3 phases.py results/<batch>/*/*/rep-*/trace.jsonl
+    python3 phases.py results/<batch>/*/*/rep-*/trace.jsonl*
 """
 import json,sys
+import runs
 from datetime import datetime
 def ts(s): return datetime.fromisoformat(s.replace('Z','+00:00')).timestamp()
 for path in sys.argv[1:]:
     t0=None; spawns={}; ends={}; order=[]; last=None; main_bash=0; bstart={}
-    for line in open(path):
+    for line in runs.open_trace(path):
         try: e=json.loads(line)
         except: continue
         if e.get('timestamp'):

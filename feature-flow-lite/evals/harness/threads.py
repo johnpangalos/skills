@@ -14,6 +14,8 @@ import json
 import pathlib
 import sys
 
+import runs
+
 # $/MTok: input, output, cache read. Cache writes are 1.25x input (5 min) and 2x input (1 h).
 PRICES = {"opus": (4.0, 20.0, 0.20), "sonnet": (2.0, 10.0, 0.20), "haiku": (0.10, 0.50, 0.01)}
 
@@ -25,7 +27,7 @@ def family(model):
 def thread_usage(trace):
     """{thread: {model family: summed usage}} where thread is 'main' or 'sub'."""
     seen = {}
-    for line in open(trace, errors="replace"):
+    for line in runs.open_trace(trace):
         try:
             e = json.loads(line)
         except json.JSONDecodeError:
@@ -73,7 +75,7 @@ def fix_output(usage, trace):
     totals per model from the run's result event and split them across threads by each
     thread's share of that model's messages. Input and cache counts per message are exact."""
     result = {}
-    for line in open(trace, errors="replace"):
+    for line in runs.open_trace(trace):
         if '"type": "result"' in line or '"type":"result"' in line:
             try:
                 result = json.loads(line)
@@ -90,11 +92,11 @@ def fix_output(usage, trace):
 
 def analyze(run_dir):
     run_dir = pathlib.Path(run_dir)
-    usage, context = thread_usage(run_dir / "trace.jsonl")
-    fix_output(usage, run_dir / "trace.jsonl")
+    usage, context = thread_usage(run_dir)
+    fix_output(usage, run_dir)
     result = usage.pop("_result")
     subagent_s = 0.0
-    for line in open(run_dir / "trace.jsonl", errors="replace"):
+    for line in runs.open_trace(run_dir):
         if "task_notification" in line:
             try:
                 subagent_s += ((json.loads(line).get("usage") or {}).get("duration_ms") or 0) / 1000

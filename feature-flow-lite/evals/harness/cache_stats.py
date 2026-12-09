@@ -48,7 +48,7 @@ def main(batches):
         for meta_path in sorted(pathlib.Path(batch).glob("*/*/rep-*/meta.json")):
             meta = json.loads(meta_path.read_text())
             run = meta_path.parent
-            t = grade.Trace(grade.load_trace(run / "trace.jsonl"))
+            t = grade.Trace(grade.load_trace(run))
             cost = (t.result or {}).get("total_cost_usd") or 0
             gates = len(t.of_role("gate"))
             crit = criteria_flags(t)

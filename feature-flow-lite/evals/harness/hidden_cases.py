@@ -3,7 +3,7 @@
     python3 hidden_cases.py results/<batch> [results/<batch> ...]
 
 For every run it re-runs the scenario's hidden tests verbosely in the run's workspace
-(which lives in /tmp until deleted), and reads the trace for the reviewer's model, how
+(which lives in /tmp until deleted, and is restored from the run's workspace.bundle after that), and reads the trace for the reviewer's model, how
 many [blocking] findings reviewers returned, and how many implementor rounds ran. It
 prints, per scenario and arm: mean cases passed, builds that passed every case, cost,
 and how often each case failed. Per-run detail goes to <batch>/hidden_cases.json.
@@ -17,6 +17,7 @@ import subprocess
 import sys
 
 import grade
+import runs as run_files
 
 HERE = pathlib.Path(__file__).resolve().parent
 CASE = re.compile(r"^(test_\w+) \(([\w.]+)\) \.\.\. (ok|FAIL|ERROR)$", re.M)
@@ -35,14 +36,14 @@ def cases(workspace, hidden):
 
 def score(run_dir, scenario):
     meta = json.loads((run_dir / "meta.json").read_text())
-    workspace = pathlib.Path(meta["workspace"])
-    t = grade.Trace(grade.load_trace(run_dir / "trace.jsonl"))
+    workspace = run_files.workspace(run_dir, meta, scenario)  # restored from workspace.bundle once /tmp is gone
+    t = grade.Trace(grade.load_trace(run_dir))
     reviewers = t.of_role("reviewer")
     blocking = sum(len(re.findall(r"\[blocking\]", t.returned_text(s), re.I)) for s in reviewers)
     diff = (run_dir / "diff.patch").read_text()
     return {
         "run": str(run_dir),
-        "cases": cases(workspace, HERE / "hidden" / scenario.get("hidden", scenario["id"])) if workspace.exists() else {},
+        "cases": cases(workspace, HERE / "hidden" / scenario.get("hidden", scenario["id"])) if workspace else {},
         "cost_usd": (t.result or {}).get("total_cost_usd"),
         "reviewer_models": [s["family"] for s in reviewers],
         "blocking_findings": blocking,

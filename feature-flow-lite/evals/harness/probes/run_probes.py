@@ -10,6 +10,8 @@ are a cheap proxy for iterating; confirm a winner with the full judge.
 import collections, concurrent.futures as cf, json, pathlib, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import runs  # noqa: E402  (restores a workspace from its bundle)
 
 
 def probe(scenario, path):
@@ -34,9 +36,9 @@ def main(argv):
         for batch in argv:
             for m in sorted(pathlib.Path(batch).glob("*/*/rep-*/meta.json")):
                 meta = json.loads(m.read_text())
-                jobs.append((meta["scenario"], meta["arm"], meta["rep"], pathlib.Path(meta["workspace"])))
+                jobs.append((meta["scenario"], meta["arm"], meta["rep"], runs.workspace(m.parent, meta)))
         out_path = pathlib.Path(argv[0]) / "probes.json"
-    jobs = [j for j in jobs if (HERE / j[0] / "probe.sh").exists()]
+    jobs = [j for j in jobs if j[3] and (HERE / j[0] / "probe.sh").exists()]
     with cf.ThreadPoolExecutor(4) as ex:
         results = list(ex.map(lambda j: probe(j[0], j[3]), jobs))
     rows = [dict(scenario=s, arm=a, rep=r, path=str(p), **res) for (s, a, r, p), res in zip(jobs, results) if res]

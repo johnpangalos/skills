@@ -22,6 +22,7 @@ import pathlib
 import re
 import subprocess
 
+import runs
 from run import SCRUB
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -57,10 +58,10 @@ def snapshot(ws):
 
 def audit(run_dir, request, budget, effort):
     meta = json.loads((run_dir / "meta.json").read_text())
-    ws = pathlib.Path(meta["workspace"])
+    ws = runs.workspace(run_dir, meta)  # restored from workspace.bundle once /tmp is gone
     out = run_dir / "audit.json"
-    if not ws.exists():
-        return run_dir, {"error": f"workspace {ws} is gone"}
+    if not ws:
+        return run_dir, {"error": f"workspace {meta['workspace']} is gone and has no workspace.bundle"}
     before = snapshot(ws)
     env = {k: v for k, v in os.environ.items() if k not in SCRUB}
     cmd = ["claude", "-p", PROMPT.format(request=request), "--model", "opus", "--effort", effort,

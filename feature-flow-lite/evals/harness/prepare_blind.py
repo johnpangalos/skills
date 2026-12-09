@@ -8,6 +8,12 @@ so they don't follow arm order. For runs on an existing repo (a workspace with p
 git history is kept and the change is also written to <letter>.diff. Websites get desktop and
 no-JS mobile screenshots in <letter>-shots/. The letter -> arm mapping goes to
 <first batch>/blind-mapping.json, outside the judges' folders.
+
+A run whose workspace is gone (a cloud session's always is, once the session ends) is restored
+first from its workspace.bundle: the scenario's setup checks out the pinned base again (through
+the same cached, locked setup scripts) and the bundle puts the run's final files, untracked ones
+included, on top. Runs from before bundles fall back to the base plus diff.patch, with a warning.
+Restored copies are kept under $FF_EVALS_RESTORED (default /tmp/ff-eval-restored).
 """
 
 import hashlib
@@ -17,6 +23,8 @@ import pathlib
 import shutil
 import subprocess
 import sys
+
+import runs
 
 HERE = pathlib.Path(__file__).resolve().parent
 BUILD_OUTPUT = ("target", "bin", "node_modules", "__pycache__", ".ruff_cache", ".mypy_cache", ".venv", ".turbo", "dist")
@@ -35,10 +43,13 @@ def main(dest, *batches):
             meta = json.loads(meta_path.read_text())
             by_scenario.setdefault(meta["scenario"], []).append((meta_path.parent, meta))
     mapping = {}
-    for scenario, runs in by_scenario.items():
-        runs.sort(key=lambda r: hashlib.sha256(str(r[0]).encode()).hexdigest())
-        for letter, (run_dir, meta) in zip("ABCDEFGHIJKLMNOPQRSTUVWX", runs):
-            workspace = pathlib.Path(meta["workspace"])
+    for scenario, runs_ in by_scenario.items():
+        runs_.sort(key=lambda r: hashlib.sha256(str(r[0]).encode()).hexdigest())
+        for letter, (run_dir, meta) in zip("ABCDEFGHIJKLMNOPQRSTUVWX", runs_):
+            workspace = runs.workspace(run_dir, meta)
+            if not workspace:
+                print(f"skipping {run_dir}: workspace gone, and no workspace.bundle or diff.patch", file=sys.stderr)
+                continue
             keep_git = has_history(workspace)
             target = dest / scenario / letter
             shutil.rmtree(target, ignore_errors=True)
@@ -57,6 +68,7 @@ def main(dest, *batches):
                 "arm": meta["arm"],
                 "rep": meta["rep"],
                 "run_dir": str(run_dir),
+                "workspace": str(workspace),
                 "cost_usd": grading["metrics"]["cost_usd"],
                 "outcome_pass_rate": grading["summary"]["outcome_pass_rate"],
             }
