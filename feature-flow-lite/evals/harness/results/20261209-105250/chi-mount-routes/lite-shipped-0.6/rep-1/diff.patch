@@ -1,0 +1,558 @@
+diff --git a/tree.go b/tree.go
+index 74ff43d..fee698c 100644
+--- a/tree.go
++++ b/tree.go
+@@ -133,6 +133,9 @@ type endpoint struct {
+ 
+ 	// parameter keys recorded on handler nodes
+ 	paramKeys []string
++
++	// stub is set when handler was installed by Mount or Route as a path marker
++	stub bool
+ }
+ 
+ func (s endpoints) Value(method methodTyp) *endpoint {
+@@ -356,8 +359,9 @@ func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern strin
+ 	}
+ 
+ 	paramKeys := patParamKeys(pattern)
++	stub := method&mSTUB == mSTUB
+ 
+-	if method&mSTUB == mSTUB {
++	if stub {
+ 		n.endpoints.Value(mSTUB).handler = handler
+ 	}
+ 	if method&mALL == mALL {
+@@ -365,17 +369,20 @@ func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern strin
+ 		h.handler = handler
+ 		h.pattern = pattern
+ 		h.paramKeys = paramKeys
++		h.stub = stub
+ 		for _, m := range methodMap {
+ 			h := n.endpoints.Value(m)
+ 			h.handler = handler
+ 			h.pattern = pattern
+ 			h.paramKeys = paramKeys
++			h.stub = stub
+ 		}
+ 	} else {
+ 		h := n.endpoints.Value(method)
+ 		h.handler = handler
+ 		h.pattern = pattern
+ 		h.paramKeys = paramKeys
++		h.stub = stub
+ 	}
+ }
+ 
+@@ -629,10 +636,6 @@ func (n *node) routes() []Route {
+ 	rts := []Route{}
+ 
+ 	n.walk(func(eps endpoints, subroutes Routes) bool {
+-		if eps[mSTUB] != nil && eps[mSTUB].handler != nil && subroutes == nil {
+-			return false
+-		}
+-
+ 		// Group methodHandlers by unique patterns
+ 		pats := make(map[string]endpoints)
+ 
+@@ -640,6 +643,11 @@ func (n *node) routes() []Route {
+ 			if h.pattern == "" {
+ 				continue
+ 			}
++			// A stub only marks its path, so it is not a route unless the node
++			// has subroutes. Endpoints registered after the stub are still routes.
++			if h.stub && subroutes == nil {
++				continue
++			}
+ 			p, ok := pats[h.pattern]
+ 			if !ok {
+ 				p = endpoints{}
+diff --git a/tree_test.go b/tree_test.go
+index c07e830..7a7cb33 100644
+--- a/tree_test.go
++++ b/tree_test.go
+@@ -3,7 +3,10 @@ package chi
+ import (
+ 	"fmt"
+ 	"log"
++	"math/rand"
+ 	"net/http"
++	"reflect"
++	"sort"
+ 	"testing"
+ )
+ 
+@@ -577,3 +580,473 @@ func TestWalkInlineMiddlewaresAcrossSubrouter(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// walkLines returns the sorted "METHOD route mw=N" lines reported by Walk.
++func walkLines(t *testing.T, r Router) []string {
++	t.Helper()
++	var out []string
++	err := Walk(r, func(method, route string, _ http.Handler, mws ...func(http.Handler) http.Handler) error {
++		out = append(out, fmt.Sprintf("%s %s mw=%d", method, route, len(mws)))
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	sort.Strings(out)
++	return out
++}
++
++// everyMethod returns the sorted walk lines for route under every registered method.
++func everyMethod(route string, mws int) []string {
++	var out []string
++	for _, m := range reverseMethodMap {
++		out = append(out, fmt.Sprintf("%s %s mw=%d", m, route, mws))
++	}
++	sort.Strings(out)
++	return out
++}
++
++// routeShape returns the sorted "pattern sub=bool" lines for every route in r, nested ones included.
++func routeShape(r Routes, parent string) []string {
++	var out []string
++	for _, rt := range r.Routes() {
++		full := parent + rt.Pattern
++		out = append(out, fmt.Sprintf("%s sub=%t", full, rt.SubRoutes != nil))
++		if rt.SubRoutes != nil {
++			out = append(out, routeShape(rt.SubRoutes, full)...)
++		}
++	}
++	sort.Strings(out)
++	return out
++}
++
++// findRoute returns the route in rs with the given pattern, or a zero Route.
++func findRoute(rs Routes, pattern string) Route {
++	for _, rt := range rs.Routes() {
++		if rt.Pattern == pattern {
++			return rt
++		}
++	}
++	return Route{}
++}
++
++// handlerKeys returns the sorted handler keys of rt: method names and "*".
++func handlerKeys(rt Route) []string {
++	var keys []string
++	for k := range rt.Handlers {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++	return keys
++}
++
++// allMethodKeys returns the sorted handler keys of a route that accepts every method.
++func allMethodKeys() []string {
++	keys := []string{"*"}
++	for _, m := range reverseMethodMap {
++		keys = append(keys, m)
++	}
++	sort.Strings(keys)
++	return keys
++}
++
++func TestWalkStubCollision(t *testing.T) {
++	h := func(w http.ResponseWriter, r *http.Request) {}
++	hh := http.HandlerFunc(h)
++	mw := func(next http.Handler) http.Handler { return next }
++
++	tests := []struct {
++		name  string
++		setup func(r Router)
++		want  []string
++	}{
++		{
++			name: "Get after Route on the same pattern",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++					r.Get("/bar", h)
++				})
++			},
++			want: []string{"GET /foo/bar mw=0", "GET /foo/bar/{id} mw=0"},
++		},
++		{
++			name: "Get on the trailing slash pattern",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++					r.Get("/bar/", h)
++				})
++			},
++			want: []string{"GET /foo/bar/ mw=0", "GET /foo/bar/{id} mw=0"},
++		},
++		{
++			name: "Mount instead of Route",
++			setup: func(r Router) {
++				sub := NewRouter()
++				sub.Get("/{id}", h)
++				r.Route("/foo", func(r Router) {
++					r.Mount("/bar", sub)
++					r.Get("/bar", h)
++				})
++			},
++			want: []string{"GET /foo/bar mw=0", "GET /foo/bar/{id} mw=0"},
++		},
++		{
++			name: "Get and Post on the colliding pattern",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++					r.Get("/bar", h)
++					r.Post("/bar", h)
++				})
++			},
++			want: []string{"GET /foo/bar mw=0", "POST /foo/bar mw=0", "GET /foo/bar/{id} mw=0"},
++		},
++		{
++			name: "Handle after Route reports all methods",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) {})
++					r.Handle("/bar", hh)
++				})
++			},
++			want: everyMethod("/foo/bar", 0),
++		},
++		{
++			name: "Method with a builtin verb on the colliding pattern",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++					r.Method("QUERY", "/bar", hh)
++				})
++			},
++			want: []string{"QUERY /foo/bar mw=0", "GET /foo/bar/{id} mw=0"},
++		},
++		{
++			name: "Method with a custom registered verb on the colliding pattern",
++			setup: func(r Router) {
++				RegisterMethod("BOO")
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++					r.Method("BOO", "/bar", hh)
++				})
++			},
++			want: []string{"BOO /foo/bar mw=0", "GET /foo/bar/{id} mw=0"},
++		},
++		{
++			name: "Get before Route is overwritten and not reported",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Get("/bar", h)
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++				})
++			},
++			want: []string{"GET /foo/bar/{id} mw=0"},
++		},
++		{
++			name: "colliding route gets the same middlewares as its sibling",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Use(mw)
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++					r.Get("/bar", h)
++					r.Get("/baz", h)
++				})
++			},
++			want: []string{"GET /foo/bar mw=1", "GET /foo/baz mw=1", "GET /foo/bar/{id} mw=1"},
++		},
++		{
++			name: "deeply nested collisions",
++			setup: func(r Router) {
++				r.Route("/a", func(r Router) {
++					r.Route("/b", func(r Router) {
++						r.Route("/c", func(r Router) { r.Get("/d", h) })
++						r.Get("/c", h)
++					})
++					r.Get("/b", h)
++				})
++			},
++			want: []string{"GET /a/b mw=0", "GET /a/b/c mw=0", "GET /a/b/c/d mw=0"},
++		},
++		{
++			name: "Route on root and Get on root, Route first",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/", func(r Router) {})
++					r.Get("/", h)
++				})
++			},
++			want: []string{"GET /foo/ mw=0"},
++		},
++		{
++			name: "Route on root and Get on root, Get first",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Get("/", h)
++					r.Route("/", func(r Router) {})
++				})
++			},
++			want: []string{"GET /foo/ mw=0"},
++		},
++		{
++			name: "Mount on root and Get on root, Mount first",
++			setup: func(r Router) {
++				r.Mount("/", NewRouter())
++				r.Get("/", h)
++			},
++			want: []string{"GET / mw=0"},
++		},
++		{
++			name: "Mount on root and Get on root, Get first",
++			setup: func(r Router) {
++				r.Get("/", h)
++				r.Mount("/", NewRouter())
++			},
++			want: []string{"GET / mw=0"},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			r := NewRouter()
++			tt.setup(r)
++			sort.Strings(tt.want)
++			if got := walkLines(t, r); !reflect.DeepEqual(got, tt.want) {
++				t.Fatalf("walk mismatch\n got: %q\nwant: %q", got, tt.want)
++			}
++		})
++	}
++}
++
++func TestRoutesStubCollision(t *testing.T) {
++	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
++
++	tests := []struct {
++		name  string
++		setup func(r Router)
++		want  []string
++	}{
++		{
++			name: "Get after Route",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++					r.Get("/bar", h)
++				})
++			},
++			want: []string{"GET"},
++		},
++		{
++			name: "Handle after Route",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) {})
++					r.Handle("/bar", h)
++				})
++			},
++			want: allMethodKeys(),
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			r := NewRouter()
++			tt.setup(r)
++			top := r.Routes()
++			if len(top) != 1 || top[0].SubRoutes == nil {
++				t.Fatalf("want one /foo subrouter route, got %d routes", len(top))
++			}
++			sub := top[0].SubRoutes
++			bar := findRoute(sub, "/bar")
++			if bar.Pattern == "" || bar.SubRoutes != nil {
++				t.Fatalf("want /bar without subroutes, got %+v", bar)
++			}
++			if got := handlerKeys(bar); !reflect.DeepEqual(got, tt.want) {
++				t.Fatalf("/bar handlers\n got: %q\nwant: %q", got, tt.want)
++			}
++			if findRoute(sub, "/bar/*").SubRoutes == nil {
++				t.Fatal("want a /bar/* subroute alongside /bar")
++			}
++		})
++	}
++}
++
++func TestWalkUnchangedWithoutCollision(t *testing.T) {
++	h := func(w http.ResponseWriter, r *http.Request) {}
++	mw := func(next http.Handler) http.Handler { return next }
++
++	tests := []struct {
++		name  string
++		build func() Router
++		want  []string
++		shape []string
++	}{
++		{
++			name: "distinct paths with nested Route and Use",
++			build: func() Router {
++				r := NewRouter()
++				r.Get("/z", h)
++				r.Route("/a", func(r Router) {
++					r.Use(mw)
++					r.Get("/x", h)
++					r.Route("/b", func(r Router) { r.Post("/y", h) })
++				})
++				return r
++			},
++			want:  []string{"GET /a/x mw=1", "GET /z mw=0", "POST /a/b/y mw=1"},
++			shape: []string{"/a/* sub=true", "/a/*/b/* sub=true", "/a/*/b/*/y sub=false", "/a/*/x sub=false", "/z sub=false"},
++		},
++		{
++			name: "With middleware on a single route",
++			build: func() Router {
++				r := NewRouter()
++				r.With(mw).Get("/w", h)
++				return r
++			},
++			want:  []string{"GET /w mw=1"},
++			shape: []string{"/w sub=false"},
++		},
++		{
++			name: "empty subrouter reports nothing",
++			build: func() Router {
++				r := NewRouter()
++				r.Route("/empty", func(r Router) {})
++				r.Get("/x", h)
++				return r
++			},
++			want:  []string{"GET /x mw=0"},
++			shape: []string{"/empty/* sub=true", "/x sub=false"},
++		},
++		{
++			name: "bigMux",
++			build: func() Router {
++				return bigMux()
++			},
++			want: append(everyMethod("/hubs/{hubID}/webhooks/*", 3),
++				"GET / mw=3", "GET /favicon.ico mw=3", "GET /folders/ mw=3", "GET /folders/public mw=3",
++				"GET /hubs/{hubID}/ mw=3", "GET /hubs/{hubID}/posts/ mw=3", "GET /hubs/{hubID}/touch mw=3",
++				"GET /hubs/{hubID}/view mw=3", "GET /hubs/{hubID}/view/* mw=3", "GET /suggestions mw=3",
++				"GET /woot/{wootID}/* mw=3", "POST /hubs/{hubSlug}/view/* mw=3"),
++			shape: []string{"/ sub=false", "/favicon.ico sub=false", "/folders/* sub=true", "/folders/*/ sub=false", "/folders/*/public sub=false", "/hubs/* sub=true", "/hubs/*/{hubID}/* sub=true", "/hubs/*/{hubID}/*/ sub=false", "/hubs/*/{hubID}/*/posts/* sub=true", "/hubs/*/{hubID}/*/posts/*/ sub=false", "/hubs/*/{hubID}/*/touch sub=false", "/hubs/*/{hubID}/*/webhooks/* sub=false", "/hubs/{hubID}/view sub=false", "/hubs/{hubID}/view/* sub=false", "/hubs/{hubSlug}/view/* sub=false", "/suggestions sub=false", "/woot/{wootID}/* sub=false"},
++		},
++		{
++			name: "nested Route and Mount with middlewares",
++			build: func() Router {
++				sub := NewRouter()
++				sub.Use(mw)
++				sub.Get("/s", h)
++				r := NewRouter()
++				r.Get("/z", h)
++				r.Route("/a", func(r Router) {
++					r.Use(mw)
++					r.Mount("/b", sub)
++					r.Route("/c", func(r Router) { r.Post("/d", h) })
++				})
++				return r
++			},
++			want:  []string{"GET /a/b/s mw=2", "GET /z mw=0", "POST /a/c/d mw=1"},
++			shape: []string{"/a/* sub=true", "/a/*/b/* sub=true", "/a/*/b/*/s sub=false", "/a/*/c/* sub=true", "/a/*/c/*/d sub=false", "/z sub=false"},
++		},
++		{
++			name: "Mount of a plain http.Handler",
++			build: func() Router {
++				r := NewRouter()
++				r.Mount("/x", http.HandlerFunc(h))
++				r.Get("/y", h)
++				return r
++			},
++			want:  append(everyMethod("/x/*", 0), "GET /y mw=0"),
++			shape: []string{"/x/* sub=false", "/y sub=false"},
++		},
++		{
++			name: "Mount on a pattern ending in a slash",
++			build: func() Router {
++				sub := NewRouter()
++				sub.Get("/q", h)
++				r := NewRouter()
++				r.Mount("/m/", sub)
++				return r
++			},
++			want:  []string{"GET /m/q mw=0"},
++			shape: []string{"/m/* sub=true", "/m/*/q sub=false"},
++		},
++		{
++			name: "Group with middleware",
++			build: func() Router {
++				r := NewRouter()
++				r.Group(func(r Router) {
++					r.Use(mw)
++					r.Get("/g", h)
++				})
++				r.Get("/n", h)
++				return r
++			},
++			want:  []string{"GET /g mw=1", "GET /n mw=0"},
++			shape: []string{"/g sub=false", "/n sub=false"},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			r := tt.build()
++			sort.Strings(tt.want)
++			if got := walkLines(t, r); !reflect.DeepEqual(got, tt.want) {
++				t.Fatalf("walk mismatch\n got: %q\nwant: %q", got, tt.want)
++			}
++			if got := routeShape(r, ""); !reflect.DeepEqual(got, tt.shape) {
++				t.Fatalf("route shape mismatch\n got: %q\nwant: %q", got, tt.shape)
++			}
++		})
++	}
++}
++
++// TestWalkRandomTrees builds 1000 seeded random routers, some with stub
++// collisions, and checks Walk against a model of the routes each one should report.
++func TestWalkRandomTrees(t *testing.T) {
++	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
++	mw := func(next http.Handler) http.Handler { return next }
++	methods := []string{"GET", "POST"}
++	rng := rand.New(rand.NewSource(1))
++
++	for i := 0; i < 1000; i++ {
++		var want []string
++		count := 0
++		var build func(r Router, prefix string, depth, mws int)
++		build = func(r Router, prefix string, depth, mws int) {
++			for n := rng.Intn(2); n > 0; n-- {
++				r.Use(mw)
++				mws++
++			}
++			for n := rng.Intn(4); n > 0; n-- {
++				count++
++				pat := fmt.Sprintf("/s%d", count)
++				method := methods[rng.Intn(len(methods))]
++				if depth == 3 || rng.Intn(3) == 0 {
++					r.Method(method, pat, h)
++					want = append(want, fmt.Sprintf("%s %s%s mw=%d", method, prefix, pat, mws))
++					continue
++				}
++				// a method registered before Route is overwritten by the Mount
++				if rng.Intn(2) == 0 {
++					r.Method(methods[rng.Intn(len(methods))], pat, h)
++				}
++				r.Route(pat, func(sr Router) { build(sr, prefix+pat, depth+1, mws) })
++				// methods registered after Route are reported on the same pattern
++				for _, m := range methods {
++					if rng.Intn(2) == 0 {
++						r.Method(m, pat, h)
++						want = append(want, fmt.Sprintf("%s %s%s mw=%d", m, prefix, pat, mws))
++					}
++				}
++			}
++		}
++
++		r := NewRouter()
++		build(r, "", 0, 0)
++		sort.Strings(want)
++		if got := walkLines(t, r); !reflect.DeepEqual(got, want) {
++			t.Fatalf("iteration %d (seed 1) walk mismatch\n got: %q\nwant: %q", i, got, want)
++		}
++	}
++}
