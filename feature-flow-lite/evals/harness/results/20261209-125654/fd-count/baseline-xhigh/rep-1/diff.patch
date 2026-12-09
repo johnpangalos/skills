@@ -1,0 +1,289 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 258c5d1..f498bdf 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,7 +1,7 @@
+ # Upcoming Release
+ 
+ ## Features
+--
++- Add `--count` option to print the number of matching entries instead of the entries themselves.
+ 
+ ## Bugfixes
+ - Accept `--format` templates that start with `-` when passed as a separate argument, see #2126 (@vulragrag-star)
+diff --git a/doc/fd.1 b/doc/fd.1
+index 83b7948..bbee88f 100644
+--- a/doc/fd.1
++++ b/doc/fd.1
+@@ -165,6 +165,23 @@ This is mainly for usage in scripts and can be faster than checking for output b
+ .B \-\-has\-results
+ can be used as an alias.
+ .TP
++.B \-\-count
++Print the number of search results (a single integer followed by a newline) instead of the
++results themselves. All filter and search options apply as usual, and a single total is printed
++for all search paths. The count is capped by
++.B \-\-max\-results
++and
++.BR \-1 .
++If nothing matches, 0 is printed and the exit code is 0.
++This option cannot be combined with
++.BR \-\-exec ,
++.BR \-\-exec\-batch ,
++.BR \-\-list\-details ,
++.BR \-\-format ,
++.B \-\-print0
++or
++.BR \-\-quiet .
++.TP
+ .B \-\-show-errors
+ Enable the display of filesystem errors for situations such as insufficient
+ permissions or dead symlinks.
+diff --git a/src/cli.rs b/src/cli.rs
+index 2cb9d67..d1445d2 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -600,6 +600,20 @@ pub struct Opts {
+     )]
+     pub quiet: bool,
+ 
++    /// Print the number of search results (a single integer followed by a
++    /// newline) instead of the results themselves. All filter and search options
++    /// apply as usual, and a single total is printed for all search paths. The
++    /// count is capped by '--max-results' and '-1'. If nothing matches, 0 is
++    /// printed and the exit code is 0.
++    #[arg(
++        long,
++        hide_short_help = true,
++        conflicts_with_all(&["exec", "exec_batch", "list_details", "format", "null_separator", "quiet"]),
++        help = "Print the number of search results instead of the results",
++        long_help
++    )]
++    pub count: bool,
++
+     /// Enable the display of filesystem errors for situations such as
+     /// insufficient permissions or dead symlinks.
+     #[arg(
+diff --git a/src/config.rs b/src/config.rs
+index a027812..b1a3344 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -65,6 +65,9 @@ pub struct Config {
+     /// if there's at least one match. Otherwise, the exit code will be 1.
+     pub quiet: bool,
+ 
++    /// If true, the program prints the number of search results instead of the results.
++    pub count: bool,
++
+     /// Time to buffer results internally before streaming to the console. This is useful to
+     /// provide a sorted output, in case the total execution time is shorter than
+     /// `max_buffer_time`.
+@@ -138,6 +141,6 @@ pub struct Config {
+ impl Config {
+     /// Check whether results are being printed.
+     pub fn is_printing(&self) -> bool {
+-        self.command.is_none()
++        self.command.is_none() && !self.count
+     }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index edb59ff..5d5ff2e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -327,6 +327,7 @@ fn construct_config(mut opts: Opts, pattern_regexps: &[String]) -> Result<Config
+         one_file_system: opts.one_file_system,
+         null_separator: opts.null_separator,
+         quiet: opts.quiet,
++        count: opts.count,
+         max_depth: opts.max_depth(),
+         min_depth: opts.min_depth(),
+         prune: opts.prune,
+diff --git a/src/walk.rs b/src/walk.rs
+index 88683d7..8ff158a 100644
+--- a/src/walk.rs
++++ b/src/walk.rs
+@@ -430,6 +430,8 @@ impl WorkerState {
+                     merge_exitcodes(exit_codes)
+                 })
+             }
++        } else if config.count {
++            self.count(rx)
+         } else {
+             let stdout = io::stdout().lock();
+             let stdout = io::BufWriter::new(stdout);
+@@ -438,6 +440,42 @@ impl WorkerState {
+         }
+     }
+ 
++    /// Count the search results and print the total (for --count).
++    fn count(&self, rx: Receiver<Batch>) -> ExitCode {
++        let config = &self.config;
++        let mut num_results: usize = 0;
++
++        for result in rx.into_iter().flatten() {
++            match result {
++                WorkerResult::Entry(_) => {
++                    num_results += 1;
++                    if config.max_results.is_some_and(|max| num_results >= max) {
++                        break;
++                    }
++                }
++                WorkerResult::Error(err) => {
++                    if config.show_filesystem_errors {
++                        print_error!("{}", err);
++                    }
++                }
++            }
++        }
++
++        // Stop the senders, in case we finished early because of --max-results.
++        self.quit_flag.store(true, Ordering::Relaxed);
++
++        let mut stdout = io::stdout().lock();
++        match writeln!(stdout, "{num_results}").and_then(|()| stdout.flush()) {
++            Ok(()) => ExitCode::Success,
++            Err(e) => {
++                if e.kind() != io::ErrorKind::BrokenPipe {
++                    print_error!("Could not write to output: {}", e);
++                }
++                ExitCode::GeneralError
++            }
++        }
++    }
++
+     /// Spawn the sender threads.
+     fn spawn_senders(&self, walker: WalkParallel, tx: Sender<Batch>) {
+         walker.run(|| {
+diff --git a/tests/tests.rs b/tests/tests.rs
+index c24545f..389121b 100644
+--- a/tests/tests.rs
++++ b/tests/tests.rs
+@@ -2806,6 +2806,128 @@ fn test_max_results() {
+     te.assert_failure(&["thing", "--max-results=1", "-1", "--exec=cat"]);
+ }
+ 
++/// Run `fd --count <args>` and check that it prints exactly `expected` followed by a newline.
++fn assert_count(te: &TestEnv, args: &[&str], expected: usize) {
++    let args: Vec<&str> = std::iter::once("--count")
++        .chain(args.iter().copied())
++        .collect();
++    let output = te.assert_success_and_get_output(".", &args);
++    assert_eq!(
++        String::from_utf8_lossy(&output.stdout),
++        format!("{expected}\n"),
++        "unexpected output of 'fd {}'",
++        args.join(" ")
++    );
++}
++
++/// Print the number of results instead of the results (--count)
++#[test]
++fn test_count() {
++    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
++
++    assert_count(&te, &["foo"], 6);
++    assert_count(&te, &["a.foo"], 1);
++
++    // Nothing else is printed
++    let output = te.assert_success_and_get_output(".", &["--count", "foo"]);
++    assert!(output.stderr.is_empty());
++
++    // No matches still prints a count, and is not an error
++    assert_count(&te, &["nonexistent"], 0);
++}
++
++/// --count agrees with the number of entries fd would otherwise print
++#[test_case(&[] ; "no pattern")]
++#[test_case(&["foo"] ; "pattern")]
++#[test_case(&["--unrestricted"] ; "unrestricted")]
++#[test_case(&["--hidden", "foo"] ; "hidden")]
++#[test_case(&["--type", "f"] ; "type file")]
++#[test_case(&["--type", "d"] ; "type directory")]
++#[test_case(&["--extension", "foo"] ; "extension")]
++#[test_case(&["--exclude", "two"] ; "exclude")]
++#[test_case(&["--max-depth", "2"] ; "max depth")]
++#[test_case(&["--min-depth", "3"] ; "min depth")]
++#[test_case(&["--glob", "*.foo"] ; "glob")]
++#[test_case(&["--case-sensitive", "c"] ; "case sensitive")]
++#[test_case(&["--full-path", "two"] ; "full path")]
++#[test_case(&["foo", "--and", "c"] ; "and")]
++#[test_case(&["--prune", "two"] ; "prune")]
++#[test_case(&["--follow"] ; "follow")]
++#[test_case(&["foo", "one"] ; "search path")]
++fn test_count_matches_output(args: &[&str]) {
++    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
++
++    let listing = te.assert_success_and_get_output(".", args);
++    let expected = String::from_utf8_lossy(&listing.stdout).lines().count();
++    assert!(
++        expected > 0,
++        "'fd {}' should find something",
++        args.join(" ")
++    );
++
++    assert_count(&te, args, expected);
++}
++
++/// --count prints a single total for several search paths
++#[test]
++fn test_count_multiple_search_paths() {
++    let te = TestEnv::new(
++        &["dir1", "dir2"],
++        &["dir1/a.txt", "dir1/b.txt", "dir2/c.txt"],
++    );
++
++    assert_count(&te, &["txt", "dir1", "dir2"], 3);
++    assert_count(
++        &te,
++        &["--search-path", "dir1", "--search-path", "dir2", "txt"],
++        3,
++    );
++}
++
++/// --max-results and -1 cap the count
++#[test]
++fn test_count_max_results() {
++    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
++
++    assert_count(&te, &["--max-results=2", "foo"], 2);
++    assert_count(&te, &["-1", "foo"], 1);
++    assert_count(&te, &["--max-results=100", "foo"], 6);
++    // Zero means unlimited
++    assert_count(&te, &["--max-results=0", "foo"], 6);
++}
++
++/// --count is a usage error together with options that produce other output
++#[test_case(&["--exec", "echo"], "--exec <cmd>..." ; "exec")]
++#[test_case(&["-x", "echo"], "--exec <cmd>..." ; "exec short")]
++#[test_case(&["--exec-batch", "echo"], "--exec-batch <cmd>..." ; "exec batch")]
++#[test_case(&["-X", "echo"], "--exec-batch <cmd>..." ; "exec batch short")]
++#[test_case(&["--list-details"], "--list-details" ; "list details")]
++#[test_case(&["-l"], "--list-details" ; "list details short")]
++#[test_case(&["--format", "{}"], "--format <fmt>" ; "format")]
++#[test_case(&["--print0"], "--print0" ; "print0")]
++#[test_case(&["-0"], "--print0" ; "print0 short")]
++#[test_case(&["--quiet"], "--quiet" ; "quiet")]
++#[test_case(&["-q"], "--quiet" ; "quiet short")]
++#[test_case(&["--has-results"], "--quiet" ; "quiet alias")]
++fn test_count_conflicts(args: &[&str], conflicting: &str) {
++    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
++
++    let args: Vec<&str> = std::iter::once("--count")
++        .chain(args.iter().copied())
++        .collect();
++    let status = te.assert_error(
++        &args,
++        &format!("error: the argument '--count' cannot be used with '{conflicting}'"),
++    );
++    // clap's exit code for usage errors
++    assert_eq!(
++        status.code(),
++        Some(2),
++        "'fd {}' should fail",
++        args.join(" ")
++    );
++}
++
+ /// Filenames with non-utf8 paths are passed to the executed program unchanged
+ ///
+ /// Note:
