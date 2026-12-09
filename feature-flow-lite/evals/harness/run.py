@@ -89,6 +89,12 @@ def customize(source, variant=None, agents=None, mod=False):
     shutil.copytree(source, dest, ignore=shutil.ignore_patterns("evals", *(() if mod else ("hooks",))))
     if variant:
         shutil.copytree(HERE / "variants" / variant, dest, dirs_exist_ok=True)
+        # a variant's REMOVE file lists skill files (one path per line) that the variant drops
+        remove = dest / "REMOVE"
+        if remove.exists():
+            for line in remove.read_text().split():
+                (dest / line).unlink()
+            remove.unlink()
     for agent in (dest / "agents").glob("*.md") if agents else ():
         # "model"/"effort" pin every agent; "only" pins named agents and wins over the rest
         pin = {k: agents[k] for k in ("model", "effort") if k in agents}
