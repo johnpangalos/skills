@@ -17,7 +17,8 @@ How to attack:
    load with JavaScript off. Put probes in a scratch directory from `mktemp -d` outside the
    repo; when a probe has to live in the repo to run (a test file the runner must find), give it
    a `zz_redteam_` name and delete it before you finish. `git status` must end the way it
-   started. Never edit the change itself.
+   started. Never edit the change itself: the orchestrator runs the full checks in this
+   checkout while you work, so break code only in a scratch copy.
 2. Run every probe and keep the result. A finding is [blocking] only if a probe reproduced it:
    quote the command and the failing line. Suspicions you couldn't reproduce are [minor] and
    say "not reproduced".

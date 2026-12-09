@@ -25,8 +25,8 @@ prompt with `ROLE: <role>`, and end it with the result template.
 |---|---|---|---|
 | `investigator` | haiku / low | Read, Grep, Glob | Every task in an existing codebase, first. Maps the code, the conventions, similar code to copy the shape of, and docs that contradict the code. |
 | `implementor` | haiku / medium | Read, Edit, Write, Bash, Grep, Glob | Every run: builds the change, running targeted tests as it goes and the full checks once at the end. |
-| `simplifier` | haiku / medium | Read, Edit, Write, Bash, Grep, Glob | Every task, after the checks pass. Makes the change simpler without changing behavior: splits or inlines helpers it gave a flag or mode parameter, rewrites over-engineered parts the plainer way, removes dead code. |
-| `reviewer` | haiku / medium | Read, Grep, Glob, Bash | Every run, after the checks pass. Red team: writes and runs probes to break the change. |
+| `simplifier` | haiku / medium | Read, Edit, Write, Bash, Grep, Glob | Every task, straight after the implementor. Makes the change simpler without changing behavior: splits or inlines helpers it gave a flag or mode parameter, rewrites over-engineered parts the plainer way, removes dead code. |
+| `reviewer` | haiku / medium | Read, Grep, Glob, Bash | Every run, after the simplifier, alongside the full checks. Red team: writes and runs probes to break the change. |
 
 No agent can spawn another; the main conversation spawns all of them.
 
@@ -83,7 +83,11 @@ belongs in the Reviewer checklist with its trigger. Never remove a line the user
    (`git log -S<sibling name> --stat` shows where), and how it reports errors. If the new code
    wraps or stands in for something (a response writer, a stream, a handler, a parameter type),
    list every optional interface or capability the wrapped thing can have and require the new
-   code to forward or handle each one the way the sibling does. Copy the sibling's user-facing
+   code to forward or handle each one the way the sibling does, where it does what the sibling
+   does. Where it doesn't (it buffers what the sibling streams, say), decide each one against
+   what the new code promises instead: a buffering writer's Flush, ReadFrom or Hijack must not
+   send the buffered bytes early, so forwarding Flush as a streaming sibling does is a bug
+   there. Write that decision as the criterion. Copy the sibling's user-facing
    behavior too: how it shows in help output, how its errors, bounds and defaults are worded.
    Name the sibling's path in FILES. When the request changes the wrapped thing's behavior on
    purpose (buffer what it would stream, rewrite a header it would pass through), list each
@@ -98,7 +102,8 @@ belongs in the Reviewer checklist with its trigger. Never remove a line the user
 2. **Investigator**, on every task in an existing codebase (skip it only for a new project in
    an empty repo). Give it the request and your acceptance criteria. Pass its findings into the
    implementor's handoff under FILES and CONSTRAINTS, and add any convention it finds to the
-   acceptance criteria.
+   acceptance criteria, unless it contradicts one: a convention copied from code that does
+   something different (streams where this buffers) loses to the criterion.
 3. **Implementor** with the handoff below. It works tests first: an executable test for every
    acceptance criterion and hostile input, run and seen to fail, before any non-test code, and it
    returns which test covers which criterion. Give it, as `TRIGGERED CHECKS:`, the items in
@@ -110,37 +115,54 @@ belongs in the Reviewer checklist with its trigger. Never remove a line the user
    doesn't run the full suite while it works. The end-of-work CHECKS are the repo's own full set: the test suite plus every lint,
    format and typecheck the project runs (the project file's Checks), even ones the request
    didn't name.
-4. **Checks.** Run that full set yourself, once per round. If they
-   fail, send the failing lines back to the implementor; this counts as a fix round.
-5. **Simplifier**, on every task once the checks pass. Give it the diff and the acceptance
-   criteria. Re-run the full checks after it; if it broke something, revert its edits rather
-   than spending a fix round on them.
-6. **Reviewer** with the same acceptance criteria and hostile inputs. It is a red team: it
+4. **Simplifier**, on every task, straight after the implementor: its end-of-work run of the full
+   checks is the check before simplifying, so don't run them again in between. Give it the diff
+   and the acceptance criteria. First snapshot the tree, so its edits can be undone without a
+   fix round: `t=$(mktemp -u) && GIT_INDEX_FILE=$t git add -A && GIT_INDEX_FILE=$t git write-tree; rm -f $t`
+   prints a tree id and leaves the index alone.
+5. **Checks and review, together.** In one message, run the full check set (Bash) and spawn the
+   reviewer (Agent), both in the foreground, so they run at the same time on the simplified tree.
+   The reviewer gets the same acceptance criteria and hostile inputs. It is a red team: it
    writes and runs probes that try to break each criterion and hostile input, and only
    reproduced failures count as blocking. Pass along the commands it needs to run the project
    (the project file's Run it line, or the repo's `verify` skill if it has one) and its Reviewer
-   checklist as `PROJECT CHECKLIST:`. Then read the diff against `references/checks.md` in this
-   skill's folder and copy every item whose trigger matches into `TRIGGERED CHECKS:`, word for
-   word; usually 2 to 5 match. One reviewer, well briefed, beats several: don't add reviewers.
-   Every later implementor and reviewer handoff in the run carries the same `TRIGGERED CHECKS:`
-   block, unchanged, alongside the findings it has to fix or re-check.
+   checklist as `PROJECT CHECKLIST:`. Before spawning it, read the diff against
+   `references/checks.md` in this skill's folder and copy every item whose trigger matches into
+   `TRIGGERED CHECKS:`, word for word; usually 2 to 5 match. One reviewer, well briefed, beats
+   several: don't add reviewers. Every later implementor and reviewer handoff in the run carries
+   the same `TRIGGERED CHECKS:` block, unchanged, alongside the findings it has to fix or
+   re-check.
+   - The reviewer's probe files in the repo are named `zz_redteam_*`, and it deletes them before it
+     finishes. A check failure that names only such a file, or a package that didn't build
+     because of one, isn't the change's: re-run that check once the reviewer has returned.
+   - If a check fails that passed in the implementor's own end-of-work run, and the failure is in
+     what the simplifier touched, put its files back from the snapshot
+     (`git restore --source=<tree id> -- <its FILES TOUCHED>`) and re-run the checks, rather than
+     spending a fix round on it.
+6. **Final read**, as soon as the checks and the reviewer return, before any fix round. Read the
+   whole diff yourself against the sibling and the hostile inputs, as a maintainer reviewing it
+   would. Anything they'd send back (a missing capability, a wrong edge case, a docs sentence the
+   code doesn't back, an edit to an unrelated line) goes into fix round 1, with the blocking
+   findings and the failing checks.
 7. **Fix loop.** Every [blocking] finding the reviewer returns goes to the implementor, including
    a race the reviewer reproduced only in a widened copy: that is a real bug, not an edge case.
    Don't downgrade a blocking finding or fix it yourself; if you think one is wrong, say why in
    the report and send it anyway. The checks that judge the change stay out of its reach: the
    implementor never edits the acceptance criteria, the triggered checks or a test the reviewer
-   named. Sending every blocking finding doesn't mean more rounds: put all of them into the next
-   round's one handoff. Blocking findings go back to the implementor, then checks, then an
-   incremental review of only the changed hunks plus the reviewer's earlier findings. Stop
-   after two rounds and report what passed, what still fails, and the open findings. A fix
-   round is any implementor call after the first, whatever sent it (failing checks, review
-   findings, the final read, a fix that broke something): there are at most two in a run, and
-   after the second, what still fails goes in the report instead of a third implementor call.
-   Style nits are reported, not looped on.
-8. **Final read.** Before reporting, read the whole diff yourself against the sibling and the
-   hostile inputs, as a maintainer reviewing it would. Anything they'd send back (a missing
-   capability, a wrong edge case, a docs sentence the code doesn't back, an edit to an
-   unrelated line) goes back to the implementor if a fix round is left; otherwise report it.
+   named. Put every blocking finding, failing check and final-read item into the round's one
+   handoff, and start it with the line `FIX ROUND: change only what the findings and failing
+   checks below name; keep everything else as it is.` After the implementor returns, run the
+   full checks and an incremental review (only the changed hunks plus the reviewer's earlier
+   findings) together, in one message, as in step 5, then read the hunks that round changed
+   yourself. Stop after two rounds and report what passed, what still fails, and the open
+   findings. A fix round is any implementor call after the first, whatever sent it
+   (failing checks, review findings, the final read, a fix that broke something): there are at
+   most two in a run, and after the second, what still fails goes in the report instead of a
+   third implementor call. Style nits are reported, not looped on.
+8. **Last checks.** After the last fix round, if the only failures are formatting or lint, run the
+   repo's own formatter or lint autofix on the files the change touched (never the whole repo),
+   re-run those checks, and say so in the report. Anything else that still fails goes in the
+   report.
 9. **Report** the outcome and which agents ran.
 
 ## Handoff
