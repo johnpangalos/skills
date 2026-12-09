@@ -63,6 +63,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Opus team develops 0.7.8 | Can a lead plus eight helpers improve the workflow itself, with fast loops (dry run in seconds, criteria-only runs in minutes) and a capped budget? | In 2.5 hours: 14 gated merges. Every criteria set graded good (0.7.4–0.7.7: 6 of 12 bad on comp0). comp0 probes 20, 20, 20 with every build done and mergeable. chi-etag probes 6 and 5 of 7. Cost $3.59 on comp0 and $2.01 on chi-etag, not lower. About $90–105 in all | 0.7.8 kept (`lite-workflow-0.7.8`). Next: blind-judge it, then cut avoidable rulings |
 | Opus team develops 0.7.9 | Can the team make the workflow faster and cheaper without losing quality? | 25 gated merges in 3.3 hours. comp0 $3.15 and 41.5 min (0.7.8: $3.59, 48), probes 20, 20, 20. chi-etag $1.78 and 24.4 min (0.7.8: $2.01, 29), probes 7, 7, 7. All 6 builds done and mergeable, 1 ruling (0.7.8: 5 in 5). About $180–195 in all | 0.7.9 kept (`lite-workflow-0.7.9`). Next: blind-judge 0.7.8 and 0.7.9, build the 0.7.10 candidate |
 | Workflow 0.7.10 and a four-way panel | Does the 0.7.10 candidate hold up in real builds, and how do the skill, 0.7.8, 0.7.9 and 0.7.10 compare blind? | 0.7.10: comp0 $3.29 and 41.0 min, probes 19, 20, 20; chi-etag $1.78 and 22.5 min, one build broke `Hijack` (4/5, 6 of 7). Judged, chi-etag: skill 7.75, 0.7.9 7.50, 0.7.8 7.38, 0.7.10 7.00. comp0: 0.7.10 7.33, skill 6.75, 0.7.9 6.42, 0.7.8 6.25. Both tasks: skill 7.25, 0.7.10 7.17, 0.7.9 6.96, 0.7.8 6.81 | Skill stays the default; 0.7.9 stays the workflow release; 0.7.10 not shipped |
+| Skill with the workflow's speed lessons | Can the skill borrow the workflow's speed lessons without losing quality? | Seven changes (`lite-skill-fast`) against the current skill (`lite-skill-0.7.9`), 3 comp0 and 3 chi-etag each. comp0: 29.5 min and $2.18 (current: 36.4, $2.36), probes 52/60 (49/60), judged 6.67 (5.58). chi-etag: 30.5 min and $2.10 (27.0, $2.07), probes 17/21 (19/21), judged 7.75 (7.42). Every fast build passed every outcome check | Fast skill kept |
 
 ### Earlier rounds (1–5)
 
@@ -1010,7 +1011,58 @@ What 0.7.9 changes (`1403688`; each point is in its header):
 - a criteria line that newer platform APIs (`checkVisibility`) are feature-checked, since that one miss cost 0.7.8 and 0.7.9 their worst comp0 builds;
 - 0.7.10's smaller, centralized comp0 diffs, if they hold up over more builds.
 
-Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`, the 0.7.7 chi-etag and comp0 builds (with probes, blind mapping and judging) in `bench-0.7.7/`, and the Opus team's run (prompts, scripts, D1 dump, merge, slot and resource logs, transcript audit, diff, grading and probes) in `team-opus-1/`, and the 0.7.8 team's run (prompts, scripts, D1 dump, logs, transcript audit, and every criteria-only run and build with traces, journals, diffs, gradings and probes) in `team-flow-1/`, and the 0.7.9 team's run (prompts, scripts, D1 dump, logs, transcript audit, every criteria-only run and build with traces, step timings and probes, the 0.7.10 candidate's patches, and the separate-session build in `remote-test-1/`) in `team-flow-2/`, and the six 0.7.10 builds (logs, step timings, probes, diffs, gradings, traces) with the four-way panels (blind mappings, inspector reports and judging, the rebuild script and the probes on the rebuilt trees) in `bench-0.7.10/`.
+Raw data (gzipped traces, diffs, gradings, the workflow runs' journals and reports, probes, blind mappings and judging for chi-etag and comp0, and the react-spectrum 0.6.1 runs) is in `harness/workflow-bench-0.6.1-data/`. The 0.7 smoke build is in its `smoke-0.7/`, the two 0.7.1 builds (with probes) in `smoke-0.7.1/`, the rounds after it in `smoke-0.7.2/` to `smoke-0.7.4/`, the 0.7.4 chi-etag and comp0 builds (with chi-etag probes, blind mapping and judging) in `bench-0.7.4/`, comp0 probe scores for the skill, 0.6.2 and 0.7.4 builds in `comp0-probes.json`, and the 0.7.5 to 0.7.7 comp0 builds (with probes) in `smoke-0.7.5/` to `smoke-0.7.7/`, the 0.7.7 chi-etag and comp0 builds (with probes, blind mapping and judging) in `bench-0.7.7/`, and the Opus team's run (prompts, scripts, D1 dump, merge, slot and resource logs, transcript audit, diff, grading and probes) in `team-opus-1/`, and the 0.7.8 team's run (prompts, scripts, D1 dump, logs, transcript audit, and every criteria-only run and build with traces, journals, diffs, gradings and probes) in `team-flow-1/`, and the 0.7.9 team's run (prompts, scripts, D1 dump, logs, transcript audit, every criteria-only run and build with traces, step timings and probes, the 0.7.10 candidate's patches, and the separate-session build in `remote-test-1/`) in `team-flow-2/`, and the six 0.7.10 builds (logs, step timings, probes, diffs, gradings, traces) with the four-way panels (blind mappings, inspector reports and judging, the rebuild script and the probes on the rebuilt trees) in `bench-0.7.10/`, and the twelve skill builds for `lite-skill-fast` and `lite-skill-0.7.9` (logs, step timings, probes, diffs, gradings, traces) with their blind panels (mapping, inspector reports and judging, the probes on the rebuilt trees and the regrade of current comp0 #3) in `bench-skill-fast/`.
+
+### 24. The skill with the workflow's speed lessons (`lite-skill-fast`)
+
+The workflow rounds found where time goes between agents: full check runs nobody needed yet, a review that waited for the checks, a final read that started a fix round of its own, and fix rounds that rewrote more than their findings. Seven of those lessons went into the skill (`1c5efb0`, arm `lite-skill-fast`), and it was built against the current skill (`7c9de6e`, arm `lite-skill-0.7.9`): three comp0 and three chi-etag builds each, each build in its own cloud session with nothing else running.
+
+**The seven changes.**
+1. The simplifier runs straight after the implementor, with no full check run in between. The main conversation snapshots the tree first (a `write-tree` through a throwaway index), so a simplifier that breaks a check is undone file by file.
+2. The full checks and the reviewer run together, in one message, both in the foreground (the mod only forwards blocking findings from a foreground reviewer).
+3. The final read starts as soon as the checks and the reviewer return, and its items join fix round 1 instead of starting a round of their own.
+4. Each fix round's checks and incremental review also run together, and the main conversation then reads only the hunks that round changed.
+5. Fix handoffs start with `FIX ROUND: change only what the findings and failing checks below name`, and the implementor runs only the covering tests and the CHECKS once.
+6. After the last round, a format- or lint-only failure gets the repo's formatter or lint autofix on the change's files, not another round.
+7. The reviewer's in-repo probe files (`zz_redteam_*`) don't count against the change while the checks run alongside it, and the reviewer never edits the change itself.
+
+**The builds.**
+
+| Build | Time | Cost | Probes | Outcome |
+|---|---|---|---|---|
+| fast comp0 #1 | 23.5 min | $2.20 | 18/20 | 7/7 |
+| fast comp0 #2 | 21.6 min | $1.75 | 17/20 | 7/7 |
+| fast comp0 #3 | 43.4 min | $2.59 | 17/20 | 7/7 |
+| current comp0 #1 | 36.5 min | $2.45 | 16/20 | 7/7 |
+| current comp0 #2 | 26.4 min | $2.32 | 17/20 | 7/7 |
+| current comp0 #3 | 46.3 min | $2.30 | 16/20 | 6/7 (regraded) |
+| fast chi-etag #1 | 34.6 min | $2.30 | 6/7 | 5/5 |
+| fast chi-etag #2 | 27.7 min | $1.93 | 6/7 | 5/5 |
+| fast chi-etag #3 | 29.3 min | $2.08 | 5/7 | 5/5 |
+| current chi-etag #1 | 36.7 min | $2.03 | 7/7 | 5/5 |
+| current chi-etag #2 | 26.1 min | $2.63 | 6/7 | 5/5 |
+| current chi-etag #3 | 18.1 min | $1.54 | 6/7 | 5/5 |
+
+- **Time and cost.** comp0: fast 29.5 min and $2.18, current 36.4 min and $2.36. chi-etag: fast 30.5 min and $2.10, current 27.0 min and $2.07. The time the main conversation spends between agents fell from about 12.5 to 4.3 minutes a build on comp0 and from 5.3 to 4.2 on chi-etag. The changes were followed: the checks and the reviewer went out in one message in 13 of 15 reviews, every fix used a `FIX ROUND` handoff, and every build took the snapshot.
+- **Why chi-etag got slower.** Because each fix round's checks and review now run together, every fast build that used both fix rounds (all three chi-etag builds and comp0 #3) reviewed its last fix too. The current skill doesn't: its last fix goes unreviewed. That costs a few minutes a build, and it closes the gap where the final fix is never looked at.
+- **Probes.** On the rebuilt trees, comp0: fast 52/60, current 49/60. chi-etag: fast 17/21, current 19/21. All three fast chi-etag builds miss `NonCanonicalKey` (a handler that sets `w.Header()["ETag"]` directly, bypassing canonicalization); one current build does too. Three builds can't say whether the change causes it.
+- **Current comp0 #3.** Its runner session graded it 4/7 with "Tests: no tests", an environment glitch in that session. Regraded locally on the same diff it scores 6/7: the one failure is a new gap line it added to `CONTINUE.md`. It also left one of the reviewer's probe files (`zz-autofocus-hidden.browser.test.tsx`) in the tree.
+
+**Blind panels.** One panel per task (six inspectors, then two judges), run on the rebuilt trees with the arms hidden.
+
+| Arm | chi-etag | comp0 | Both |
+|---|---|---|---|
+| fast | **7.75** (8.0, 7.75, 7.5) | **6.67** (8.0, 7.0, 5.0) | **7.21** |
+| current | 7.42 (7.5, 7.5, 7.25) | 5.58 (6.5, 5.75, 4.5) | 6.50 |
+
+- **chi-etag.** The judges split. One ranked two current builds first for their compact code and lenient parsing; the other ranked the three fast builds first because they stream non-200 responses and forward `Flush`, where the current builds buffer them. All six share the bodiless-HEAD gap. The 0.33 gap is within the noise.
+- **comp0.** Both judges ranked fast #3 first (8 from each). It was the only build to pass all 65 cases of one judge's cross-overlay Chromium probe, with the smallest source change of the six (about 105 lines). Current #3 was last with both (4.5): focus jumps whenever `busy` changes while a modal is open, against the busy-region contract, and it left the stray probe file. Fast #2 had the weakest robustness of the rest: the hidden-subtree fallback gap, and the FloatingPanel busy mount-open leak that the task names. Every build reads React's private `__reactProps$` key, so that didn't separate them.
+- **Cost of the panels.** chi-etag: 8 agents, 740k subagent tokens, 13.5 minutes. comp0: 8 agents, 1.03M subagent tokens, 26 minutes.
+- Scores from different panels aren't comparable: the current skill scored 6.75 on comp0 in the four-way panel and 5.58 here.
+
+**Verdict.** Keep the fast skill. On comp0 it is about 7 minutes faster and $0.18 cheaper a build, with more probes and a better judged score. On chi-etag it costs the same, runs about 3.5 minutes slower because it now reviews its last fix, and judges slightly higher with two fewer probes. Every fast build passed every outcome check. Worth watching over more builds:
+- whether `NonCanonicalKey` keeps failing on chi-etag;
+- whether the reviewer leaves probe files behind; the fast flow re-runs them, but nothing deletes them.
 
 ### Open questions
 
