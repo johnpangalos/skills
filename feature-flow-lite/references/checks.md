@@ -1,10 +1,10 @@
 # Triggered checks
 
 Each item has a trigger you can read from the request, the acceptance criteria or the diff, a
-check, and where it came from. Before the reviewer runs, the main conversation reads the diff
-and copies every item whose trigger matches, word for word, into the reviewer's handoff as
-`TRIGGERED CHECKS:`. Usually 2 to 5 match. Don't add items that don't match: a check that
-doesn't apply is noise.
+check, and where it came from. Before the try at breaking the change, read the request, the
+criteria and the diff, and run every item whose trigger matches the way it says; when a subagent
+does the probing, give it those items word for word. Usually 2 to 5 match. Don't run items that
+don't match: a check that doesn't apply is noise.
 
 Add an item only for a miss that recurred, that a diff can show, and that a probe can
 reproduce. Remove an item when it stops finding anything.
@@ -27,11 +27,16 @@ reproduce. Remove an item when it stops finding anything.
 - **Trigger:** the criteria state something that must always hold (a balance never negative,
   a total never over a cap), a round trip (parse then format, encode then decode), idempotency
   (doing it twice equals doing it once), or that new code must match old code.
-- **Check:** a property test. Use the repo's property library if it has one (Hypothesis,
-  fast-check, proptest); otherwise a seeded random loop of at least 1000 generated inputs,
-  including the hostile ones, that asserts the property and prints the first failing input.
-- **From:** edge cases that the implementor's own tests missed because the tests shared the
-  code's assumptions.
+- **Check:** probe the property with at least 1000 generated inputs, including the hostile
+  ones, in a scratch script outside the repo, and print the first input that breaks it. The
+  diff keeps what a maintainer would: a table test of the boundary inputs and every input the
+  probe broke, or a property test only where the repo already uses a property library
+  (Hypothesis, fast-check, proptest), sized to run in about a second. The generated sweep
+  stays out of the suite, and no test spawns a process per generated input.
+- **From:** edge cases that the change's own tests missed because the tests shared the
+  code's assumptions. The sweep moved out of the diff after blind reviews marked down
+  1000-iteration tests that didn't match the repo's test style, one of which added about 30
+  seconds to fd's integration suite.
 
 ## Wrappers and stand-ins
 
@@ -39,9 +44,9 @@ reproduce. Remove an item when it stops finding anything.
   middleware, file, parameter type, DOM node.
 - **Check:** a differential test. Run the same inputs through the wrapped and the unwrapped
   version, across call orders (before and after the first write, flush, hijack, close, a
-  second call), and diff every output: status, headers, body, errors, side effects. The
-  handoff's `APPROVED DIFFERENCES:` lists what the request changes on purpose. A difference
-  not on that list is [blocking]. So is an approved difference that doesn't actually happen:
+  second call), and diff every output: status, headers, body, errors, side effects. First
+  list the differences the request makes on purpose. A difference not on that list is
+  [blocking]. So is an approved difference that doesn't actually happen:
   check each one directly, in every call order.
 - **From:** a buffering response writer whose Flush still sent bytes early, which the request
   ruled out; probes that compared only pass-through behaviour couldn't see it.
