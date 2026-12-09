@@ -27,11 +27,16 @@ reproduce. Remove an item when it stops finding anything.
 - **Trigger:** the criteria state something that must always hold (a balance never negative,
   a total never over a cap), a round trip (parse then format, encode then decode), idempotency
   (doing it twice equals doing it once), or that new code must match old code.
-- **Check:** a property test. Use the repo's property library if it has one (Hypothesis,
-  fast-check, proptest); otherwise a seeded random loop of at least 1000 generated inputs,
-  including the hostile ones, that asserts the property and prints the first failing input.
+- **Check:** probe the property with at least 1000 generated inputs, including the hostile
+  ones, in a scratch script outside the repo, and print the first input that breaks it. The
+  diff keeps what a maintainer would: a table test of the boundary inputs and every input the
+  probe broke, or a property test only where the repo already uses a property library
+  (Hypothesis, fast-check, proptest), sized to run in about a second. The generated sweep
+  stays out of the suite, and no test spawns a process per generated input.
 - **From:** edge cases that the implementor's own tests missed because the tests shared the
-  code's assumptions.
+  code's assumptions. The sweep moved out of the diff after blind reviews marked down
+  1000-iteration tests that didn't match the repo's test style, one of which added about 30
+  seconds to fd's integration suite.
 
 ## Wrappers and stand-ins
 
