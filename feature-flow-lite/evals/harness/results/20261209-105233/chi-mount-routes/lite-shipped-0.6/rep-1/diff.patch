@@ -1,0 +1,465 @@
+diff --git a/tree.go b/tree.go
+index 74ff43d..e01dc88 100644
+--- a/tree.go
++++ b/tree.go
+@@ -133,6 +133,10 @@ type endpoint struct {
+ 
+ 	// parameter keys recorded on handler nodes
+ 	paramKeys []string
++
++	// stub is set when the entry was written with mSTUB by a Mount, rather than
++	// by a user route or a Mount of a handler that doesn't implement Routes
++	stub bool
+ }
+ 
+ func (s endpoints) Value(method methodTyp) *endpoint {
+@@ -356,26 +360,33 @@ func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern strin
+ 	}
+ 
+ 	paramKeys := patParamKeys(pattern)
++	stub := method&mSTUB == mSTUB
+ 
+-	if method&mSTUB == mSTUB {
+-		n.endpoints.Value(mSTUB).handler = handler
++	if stub {
++		h := n.endpoints.Value(mSTUB)
++		h.handler = handler
++		h.pattern = pattern
++		h.stub = true
+ 	}
+ 	if method&mALL == mALL {
+ 		h := n.endpoints.Value(mALL)
+ 		h.handler = handler
+ 		h.pattern = pattern
+ 		h.paramKeys = paramKeys
++		h.stub = stub
+ 		for _, m := range methodMap {
+ 			h := n.endpoints.Value(m)
+ 			h.handler = handler
+ 			h.pattern = pattern
+ 			h.paramKeys = paramKeys
++			h.stub = stub
+ 		}
+ 	} else {
+ 		h := n.endpoints.Value(method)
+ 		h.handler = handler
+ 		h.pattern = pattern
+ 		h.paramKeys = paramKeys
++		h.stub = stub
+ 	}
+ }
+ 
+@@ -629,26 +640,31 @@ func (n *node) routes() []Route {
+ 	rts := []Route{}
+ 
+ 	n.walk(func(eps endpoints, subroutes Routes) bool {
+-		if eps[mSTUB] != nil && eps[mSTUB].handler != nil && subroutes == nil {
+-			return false
++		// Group methodHandlers by unique patterns, keeping mount stubs apart from user routes
++		type patKey struct {
++			pattern string
++			stub    bool
+ 		}
+-
+-		// Group methodHandlers by unique patterns
+-		pats := make(map[string]endpoints)
++		pats := make(map[patKey]endpoints)
+ 
+ 		for mt, h := range eps {
+ 			if h.pattern == "" {
+ 				continue
+ 			}
+-			p, ok := pats[h.pattern]
++			// Mount stubs are only reported on the node that carries the subroutes
++			if h.stub && subroutes == nil {
++				continue
++			}
++			k := patKey{h.pattern, h.stub}
++			p, ok := pats[k]
+ 			if !ok {
+ 				p = endpoints{}
+-				pats[h.pattern] = p
++				pats[k] = p
+ 			}
+ 			p[mt] = h
+ 		}
+ 
+-		for p, mh := range pats {
++		for k, mh := range pats {
+ 			hs := make(map[string]http.Handler)
+ 			if mh[mALL] != nil && mh[mALL].handler != nil {
+ 				hs["*"] = mh[mALL].handler
+@@ -663,7 +679,10 @@ func (n *node) routes() []Route {
+ 				}
+ 			}
+ 
+-			rt := Route{subroutes, hs, p}
++			rt := Route{nil, hs, k.pattern}
++			if k.stub {
++				rt.SubRoutes = subroutes
++			}
+ 			rts = append(rts, rt)
+ 		}
+ 
+diff --git a/tree_test.go b/tree_test.go
+index c07e830..9df2f94 100644
+--- a/tree_test.go
++++ b/tree_test.go
+@@ -3,7 +3,10 @@ package chi
+ import (
+ 	"fmt"
+ 	"log"
++	"maps"
+ 	"net/http"
++	"net/http/httptest"
++	"slices"
+ 	"testing"
+ )
+ 
+@@ -577,3 +580,346 @@ func TestWalkInlineMiddlewaresAcrossSubrouter(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// walkedRoutes returns the sorted "METHOD route" pairs that Walk reports for r.
++func walkedRoutes(t *testing.T, r Routes) []string {
++	t.Helper()
++	var got []string
++	err := Walk(r, func(method, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
++		got = append(got, method+" "+route)
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	slices.Sort(got)
++	return got
++}
++
++func TestWalkReportsRouteOnMountPattern(t *testing.T) {
++	h := func(w http.ResponseWriter, r *http.Request) {}
++	sub := func() Router {
++		s := NewRouter()
++		s.Get("/{id}", h)
++		return s
++	}
++	// withMount returns a router with /foo holding a Mount of /bar, plus the extra routes.
++	withMount := func(extra func(r Router)) func() Router {
++		return func() Router {
++			r := NewRouter()
++			r.Route("/foo", func(r Router) {
++				r.Mount("/bar", sub())
++				extra(r)
++			})
++			return r
++		}
++	}
++	// onAllMethods returns the "METHOD path" pairs for every registered method.
++	onAllMethods := func(path string) []string {
++		var out []string
++		for _, m := range slices.Sorted(maps.Keys(methodMap)) {
++			out = append(out, m+" "+path)
++		}
++		return out
++	}
++
++	tests := []struct {
++		name     string
++		setup    func() Router
++		expected []string
++	}{
++		{
++			name: "Get after Route",
++			setup: func() Router {
++				r := NewRouter()
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++					r.Get("/bar", h)
++				})
++				return r
++			},
++			expected: []string{"GET /foo/bar", "GET /foo/bar/{id}"},
++		},
++		{
++			name:     "Get after Mount",
++			setup:    withMount(func(r Router) { r.Get("/bar", h) }),
++			expected: []string{"GET /foo/bar", "GET /foo/bar/{id}"},
++		},
++		{
++			name:     "Post after Mount",
++			setup:    withMount(func(r Router) { r.Post("/bar", h) }),
++			expected: []string{"GET /foo/bar/{id}", "POST /foo/bar"},
++		},
++		{
++			name:     "Handle after Mount",
++			setup:    withMount(func(r Router) { r.Handle("/bar", http.HandlerFunc(h)) }),
++			expected: append(onAllMethods("/foo/bar"), "GET /foo/bar/{id}"),
++		},
++		{
++			name:     "HandleFunc after Mount",
++			setup:    withMount(func(r Router) { r.HandleFunc("/bar", h) }),
++			expected: append(onAllMethods("/foo/bar"), "GET /foo/bar/{id}"),
++		},
++		{
++			name:     "Get on trailing slash after Mount",
++			setup:    withMount(func(r Router) { r.Get("/bar/", h) }),
++			expected: []string{"GET /foo/bar/", "GET /foo/bar/{id}"},
++		},
++		{
++			name:     "Get on star pattern after Mount keeps subrouter routes",
++			setup:    withMount(func(r Router) { r.Get("/bar/*", h) }),
++			expected: []string{"GET /foo/bar/*", "GET /foo/bar/{id}"},
++		},
++		{
++			name: "Get before Route on same pattern is not reported",
++			setup: func() Router {
++				r := NewRouter()
++				r.Route("/foo", func(r Router) {
++					r.Get("/bar", h)
++					r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++				})
++				return r
++			},
++			expected: []string{"GET /foo/bar/{id}"},
++		},
++		{
++			name: "Get on root after Route at root",
++			setup: func() Router {
++				r := NewRouter()
++				r.Route("/", func(r Router) { r.Get("/x", h) })
++				r.Get("/", h)
++				return r
++			},
++			expected: []string{"GET /", "GET /x"},
++		},
++		{
++			name: "Get after Mount of a plain handler",
++			setup: func() Router {
++				r := NewRouter()
++				r.Route("/foo", func(r Router) {
++					r.Mount("/bar", http.HandlerFunc(h))
++					r.Get("/bar", h)
++				})
++				return r
++			},
++			expected: append(onAllMethods("/foo/bar/*"), "GET /foo/bar"),
++		},
++		{
++			name: "HandleFunc on star pattern after Mount keeps subrouter routes",
++			setup: func() Router {
++				s := NewRouter()
++				s.Get("/", h)
++				s.Get("/{id}", h)
++				r := NewRouter()
++				r.Route("/foo", func(r Router) {
++					r.Mount("/bar", s)
++					r.HandleFunc("/bar/*", h)
++				})
++				return r
++			},
++			expected: append(onAllMethods("/foo/bar/*"), "GET /foo/bar/", "GET /foo/bar/{id}"),
++		},
++		{
++			name: "Put on star pattern after Mount with same-named subrouter route",
++			setup: func() Router {
++				s := NewRouter()
++				s.Put("/bar", h)
++				r := NewRouter()
++				r.Route("/foo", func(r Router) {
++					r.Mount("/bar", s)
++					r.Put("/bar/*", h)
++				})
++				return r
++			},
++			expected: []string{"PUT /foo/bar/*", "PUT /foo/bar/bar"},
++		},
++		{
++			name: "Get after Route nested in a mounted router",
++			setup: func() Router {
++				api := NewRouter()
++				api.Route("/v1", func(r Router) {
++					r.Route("/users", func(r Router) { r.Get("/{id}", h) })
++					r.Get("/users", h)
++				})
++				r := NewRouter()
++				r.Mount("/api", api)
++				return r
++			},
++			expected: []string{"GET /api/v1/users", "GET /api/v1/users/{id}"},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := walkedRoutes(t, tt.setup())
++			want := slices.Clone(tt.expected)
++			slices.Sort(want)
++			if !slices.Equal(got, want) {
++				t.Fatalf("got %q, want %q", got, want)
++			}
++		})
++	}
++}
++
++func TestWalkServesOwnHandlerOnMountPattern(t *testing.T) {
++	marker := func(body string) http.HandlerFunc {
++		return func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }
++	}
++	r := NewRouter()
++	r.Route("/foo", func(r Router) {
++		r.Route("/bar", func(r Router) { r.Get("/{id}", marker("id")) })
++		r.Get("/bar", marker("bar"))
++	})
++
++	got := map[string]string{}
++	err := Walk(r, func(method, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
++		rec := httptest.NewRecorder()
++		handler.ServeHTTP(rec, httptest.NewRequest(method, "/", nil))
++		got[method+" "+route] = rec.Body.String()
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := map[string]string{"GET /foo/bar": "bar", "GET /foo/bar/{id}": "id"}
++	if !maps.Equal(got, want) {
++		t.Fatalf("got %v, want %v", got, want)
++	}
++}
++
++func TestRoutesReportsUserRouteOnMountPattern(t *testing.T) {
++	sub := NewRouter()
++	sub.Get("/{id}", func(w http.ResponseWriter, r *http.Request) {})
++	r := NewRouter()
++	r.Mount("/bar", sub)
++	r.Get("/bar", func(w http.ResponseWriter, req *http.Request) { fmt.Fprint(w, "user") })
++
++	var user, mount *Route
++	for _, rt := range r.Routes() {
++		if rt.Pattern == "/bar" {
++			user = &rt
++		}
++		if rt.Pattern == "/bar/*" {
++			mount = &rt
++		}
++	}
++	if user == nil || user.SubRoutes != nil || len(user.Handlers) != 1 {
++		t.Fatalf("want a /bar Route with only the user handler and nil SubRoutes, got %+v", user)
++	}
++	if mount == nil || mount.SubRoutes == nil {
++		t.Fatalf("want a /bar/* Route with SubRoutes, got %+v", mount)
++	}
++	handler, ok := user.Handlers[http.MethodGet]
++	if !ok {
++		t.Fatal("want a GET handler on the /bar Route")
++	}
++	rec := httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
++	if body := rec.Body.String(); body != "user" {
++		t.Fatalf("got body %q, want %q", body, "user")
++	}
++}
++
++// routeShapes describes each Route under rts as "pattern sub=<has SubRoutes> [methods]",
++// with each pattern prefixed by its parents' patterns.
++func routeShapes(rts Routes, prefix string) []string {
++	var out []string
++	for _, rt := range rts.Routes() {
++		out = append(out, fmt.Sprintf("%s%s sub=%t %v", prefix, rt.Pattern, rt.SubRoutes != nil, slices.Sorted(maps.Keys(rt.Handlers))))
++		if rt.SubRoutes != nil {
++			out = append(out, routeShapes(rt.SubRoutes, prefix+rt.Pattern)...)
++		}
++	}
++	return out
++}
++
++func TestWalkAndRoutesCollisionFreeOutputUnchanged(t *testing.T) {
++	mw := func(next http.Handler) http.Handler { return next }
++	h := func(w http.ResponseWriter, r *http.Request) {}
++	sub := NewRouter()
++	sub.Get("/{id}", h)
++	sub.Post("/", h)
++	r := NewRouter()
++	r.Use(mw)
++	r.Get("/", h)
++	r.Handle("/handle", http.HandlerFunc(h))
++	r.HandleFunc("/handlefunc/x", h)
++	r.Mount("/mounted", sub)
++	r.Mount("/plain", http.HandlerFunc(h))
++	r.Route("/route", func(r Router) {
++		r.Get("/a", h)
++		r.Route("/nested", func(r Router) { r.With(mw).Get("/b/{x}", h) })
++	})
++	r.Group(func(r Router) { r.With(mw).Put("/grp", h) })
++
++	var walked []string
++	err := Walk(r, func(method, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
++		walked = append(walked, fmt.Sprintf("%s %s mws=%d", method, route, len(middlewares)))
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	methods := slices.Sorted(maps.Keys(methodMap))
++	wantWalked := []string{
++		"GET / mws=1", "GET /mounted/{id} mws=1", "GET /route/a mws=1", "GET /route/nested/b/{x} mws=2",
++		"POST /mounted/ mws=1", "PUT /grp mws=2",
++	}
++	for _, m := range methods {
++		for _, p := range []string{"/handle", "/handlefunc/x", "/plain/*"} {
++			wantWalked = append(wantWalked, m+" "+p+" mws=1")
++		}
++	}
++	slices.Sort(walked)
++	slices.Sort(wantWalked)
++	if !slices.Equal(walked, wantWalked) {
++		t.Fatalf("Walk output changed:\ngot  %q\nwant %q", walked, wantWalked)
++	}
++
++	all := fmt.Sprint(append([]string{"*"}, methods...))
++	wantShapes := []string{
++		"/ sub=false [GET]",
++		"/grp sub=false [PUT]",
++		"/handle sub=false " + all,
++		"/handlefunc/x sub=false " + all,
++		"/mounted/* sub=true " + all,
++		"/mounted/*/ sub=false [POST]",
++		"/mounted/*/{id} sub=false [GET]",
++		"/plain/* sub=false " + all,
++		"/route/* sub=true " + all,
++		"/route/*/a sub=false [GET]",
++		"/route/*/nested/* sub=true " + all,
++		"/route/*/nested/*/b/{x} sub=false [GET]",
++	}
++	shapes := routeShapes(r, "")
++	slices.Sort(shapes)
++	slices.Sort(wantShapes)
++	if !slices.Equal(shapes, wantShapes) {
++		t.Fatalf("Routes output changed:\ngot  %q\nwant %q", shapes, wantShapes)
++	}
++}
++
++func TestWalkMountPatternMiddlewares(t *testing.T) {
++	mw := func(next http.Handler) http.Handler { return next }
++	h := func(w http.ResponseWriter, r *http.Request) {}
++	r := NewRouter()
++	r.Route("/foo", func(r Router) {
++		r.Use(mw)
++		r.Route("/bar", func(r Router) { r.Get("/{id}", h) })
++		r.With(mw).Get("/bar", h)
++		r.With(mw).Get("/baz", h)
++	})
++
++	got := map[string]int{}
++	err := Walk(r, func(method, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
++		got[method+" "+route] = len(middlewares)
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := map[string]int{"GET /foo/bar": 2, "GET /foo/bar/{id}": 1, "GET /foo/baz": 2}
++	if !maps.Equal(got, want) {
++		t.Fatalf("got %v, want %v", got, want)
++	}
++}
