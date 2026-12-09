@@ -6,8 +6,10 @@
 # build) rewrites files in node_modules in place, so a `yarn install` in one run would change the
 # cache and every other run.
 set -euo pipefail
+. "$(dirname "$0")/cache_lock.sh"
 commit=$1
 cache="${FF_EVALS_CACHE:-$HOME/.cache/ff-evals}/react-spectrum"
+lock_cache "$cache"
 if [ ! -d "$cache/.git" ] || [ "$(git -C "$cache" rev-parse HEAD)" != "$(git -C "$cache" rev-parse "$commit^{commit}" 2>/dev/null)" ]; then
   rm -rf "$cache" && mkdir -p "$cache"
   git -C "$cache" init -q
