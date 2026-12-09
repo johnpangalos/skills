@@ -1,0 +1,8 @@
+| scenario | arm | runs | process | outcome | cost $ | opus share | main tool calls | spawns (role:model/effort) |
+|---|---|---|---|---|---|---|---|---|
+| click-duration | lite-shipped-0.6 | 1 | 0.86 | 1.0 | 1.66 | 0.95 | 25.0 | investigator:haiku/fm, implementor:haiku/fm, simplifier:haiku/fm, reviewer:haiku/fm, implementor:haiku/fm, reviewer:haiku/fm, implementor:haiku/fm |
+
+## Failed checks
+
+- click-duration / lite-shipped-0.6 rep: [process] handoff prompts use the template — investigator missing GOAL; simplifier missing GOAL; reviewer missing GOAL
+- click-duration / lite-shipped-0.6 rep: [process] stages announced before the first spawn — stage words before first spawn: ['docs']
