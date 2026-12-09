@@ -1,0 +1,655 @@
+diff --git a/CHANGES.md b/CHANGES.md
+index 0c26e01..681390a 100644
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -19,6 +19,10 @@ Unreleased
+   for options, so its value changes from `my_option` to `--my-option`. Click no
+   longer reads it, and a subclass that overrides it gets a warning when the class
+   is defined. {pr}`3877`
++- Add the {class}`Duration` parameter type, which converts values like `90s`,
++  `5m`, `1h30m` or `1m500ms` into a {class}`datetime.timedelta`. Optional
++  `min` and `max` bounds are inclusive and shown in the help text, as with
++  {class}`IntRange`.
+ 
+ ## Version 8.5.1
+ 
+diff --git a/docs/api.md b/docs/api.md
+index df62cf5..23c0d94 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -256,6 +256,10 @@ classes and functions.
+ .. autoclass:: DateTime
+ ```
+ 
++```{eval-rst}
++.. autoclass:: Duration
++```
++
+ ```{eval-rst}
+ .. autoclass:: Tuple
+ ```
+diff --git a/docs/parameter-types.md b/docs/parameter-types.md
+index 470eb07..51170e0 100644
+--- a/docs/parameter-types.md
++++ b/docs/parameter-types.md
+@@ -106,6 +106,39 @@ can only be enabled if both bounds are *closed* (the default).
+     invoke(repeat, args=['--count=6', '--digit=12'])
+ ```
+ 
++(durations)=
++
++### Durations
++
++The {class}`Duration` type converts a value like `90s`, `5m`, `1h30m`, `2d4h` or `1m500ms` into a
++{class}`datetime.timedelta`. A value is one or more parts, each an integer followed by one of the units `d`, `h`, `m`,
++`s` and `ms`, with the largest unit first and each unit used at most once. A bare integer means seconds. Negative values
++are rejected.
++
++Pass `min` and/or `max` as {class}`~datetime.timedelta` values to bound the duration. Both bounds are inclusive, and the
++range is shown in the help text.
++
++```{eval-rst}
++.. click:example::
++
++    from datetime import timedelta
++
++    @click.command()
++    @click.option(
++        "--timeout",
++        type=click.Duration(min=timedelta(seconds=1), max=timedelta(hours=1)),
++        default=timedelta(minutes=5),
++        show_default=True,
++    )
++    def wait(timeout):
++        click.echo(f"Waiting {timeout.total_seconds()} seconds.")
++
++.. click:run::
++
++    invoke(wait, args=['--timeout=1m30s'])
++    invoke(wait, args=['--timeout=2h'])
++```
++
+ ## Built-in Types Listing
+ 
+ The supported parameter {ref}`click-api-types` are
+@@ -133,6 +166,11 @@ The supported parameter {ref}`click-api-types` are
+        :noindex:
+ ```
+ 
++```{eval-rst}
++*   .. autoclass:: Duration
++       :noindex:
++```
++
+ ```{eval-rst}
+ *   .. autoclass:: File
+        :noindex:
+diff --git a/src/click/__init__.py b/src/click/__init__.py
+index a34ab02..61f8c42 100644
+--- a/src/click/__init__.py
++++ b/src/click/__init__.py
+@@ -56,6 +56,7 @@ from .termui import unstyle as unstyle
+ from .types import BOOL as BOOL
+ from .types import Choice as Choice
+ from .types import DateTime as DateTime
++from .types import Duration as Duration
+ from .types import File as File
+ from .types import FLOAT as FLOAT
+ from .types import FloatRange as FloatRange
+diff --git a/src/click/core.py b/src/click/core.py
+index 59ed94e..6f55476 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -14,6 +14,7 @@ from collections import Counter
+ from contextlib import AbstractContextManager
+ from contextlib import contextmanager
+ from contextlib import ExitStack
++from datetime import timedelta
+ from functools import update_wrapper
+ from gettext import gettext as _
+ from gettext import ngettext
+@@ -3658,6 +3659,10 @@ class Option(Parameter):
+         ):
+             if show_default_is_str:
+                 default_string = f"({self.show_default})"
++            elif isinstance(self.type, types.Duration) and isinstance(
++                default_value, timedelta
++            ):
++                default_string = types._format_duration(default_value)
+             elif isinstance(default_value, (list, tuple)):
+                 default_string = ", ".join(str(d) for d in default_value)
+             elif isinstance(default_value, enum.Enum):
+@@ -3681,7 +3686,7 @@ class Option(Parameter):
+                 extra["default"] = default_string
+ 
+         if (
+-            isinstance(self.type, types._NumberRangeBase)
++            isinstance(self.type, (types._NumberRangeBase, types.Duration))
+             # skip count with default range type
+             and not (self.count and self.type.min == 0 and self.type.max is None)
+         ):
+diff --git a/src/click/types.py b/src/click/types.py
+index b6e98a9..29cc5ef 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -4,11 +4,13 @@ import abc
+ import collections.abc as cabc
+ import enum
+ import os
++import re
+ import stat
+ import sys
+ import typing as t
+ import uuid
+ from datetime import datetime
++from datetime import timedelta
+ from gettext import gettext as _
+ from gettext import ngettext
+ 
+@@ -590,6 +592,147 @@ class DateTime(ParamType[datetime]):
+         return "DateTime"
+ 
+ 
++class DurationInfoDict(ParamTypeInfoDict):
++    min: timedelta | None
++    max: timedelta | None
++
++
++_DURATION_UNITS = {
++    "d": timedelta(days=1),
++    "h": timedelta(hours=1),
++    "m": timedelta(minutes=1),
++    "s": timedelta(seconds=1),
++    "ms": timedelta(milliseconds=1),
++}
++_DURATION_RE = re.compile(
++    r"(?:([0-9]+)d)?(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?(?:([0-9]+)ms)?"
++)
++
++
++def _format_duration(value: timedelta) -> str:
++    """Format a timedelta in the syntax :class:`Duration` accepts. A value
++    those units can't express exactly falls back to ``str(value)``.
++    """
++    if value < timedelta(0) or value.microseconds % 1000:
++        return str(value)
++
++    rest = value
++    parts = []
++
++    for unit, size in _DURATION_UNITS.items():
++        count, rest = divmod(rest, size)
++
++        if count:
++            parts.append(f"{count}{unit}")
++
++    return "".join(parts) or "0s"
++
++
++class Duration(ParamType[timedelta]):
++    """Convert a duration such as ``90s``, ``5m``, ``1h30m`` or ``1m500ms``
++    into a :class:`~datetime.timedelta`.
++
++    A value is one or more parts, each an integer followed by one of the
++    units ``d``, ``h``, ``m``, ``s`` and ``ms``, largest unit first and
++    each unit at most once. A bare integer means seconds. Negative values
++    are not accepted. See :ref:`durations`.
++
++    If ``min`` or ``max`` is passed, the value must be within that bound,
++    inclusive.
++
++    :param min: The shortest accepted duration.
++    :param max: The longest accepted duration.
++
++    .. versionadded:: 8.6.0
++    """
++
++    name = "duration"
++
++    def __init__(
++        self, min: timedelta | None = None, max: timedelta | None = None
++    ) -> None:
++        self.min = min
++        self.max = max
++
++    def to_info_dict(self) -> DurationInfoDict:
++        return {"min": self.min, "max": self.max, **super().to_info_dict()}
++
++    def convert(
++        self, value: t.Any, param: Parameter | None, ctx: Context | None
++    ) -> timedelta:
++        try:
++            rv = self._to_timedelta(value)
++        except (ValueError, OverflowError):
++            rv = None
++
++        if rv is None:
++            self.fail(
++                _(
++                    "{value!r} is not a valid duration. Use one or more parts"
++                    " like '1h30m' with the units d, h, m, s and ms."
++                ).format(value=value),
++                param,
++                ctx,
++            )
++
++        if (self.min is not None and rv < self.min) or (
++            self.max is not None and rv > self.max
++        ):
++            self.fail(
++                _("{value} is not in the range {range}.").format(
++                    value=_format_duration(rv), range=self._describe_range()
++                ),
++                param,
++                ctx,
++            )
++
++        return rv
++
++    def _to_timedelta(self, value: t.Any) -> timedelta | None:
++        """Return the duration for a value, or ``None`` if it isn't one."""
++        if isinstance(value, timedelta):
++            rv = value
++        elif isinstance(value, int) and not isinstance(value, bool):
++            rv = timedelta(seconds=value)
++        elif isinstance(value, str) and value.isascii() and value.isdigit():
++            rv = timedelta(seconds=int(value))
++        elif isinstance(value, str) and (match := _DURATION_RE.fullmatch(value)):
++            if not any(match.groups()):
++                return None
++
++            rv = timedelta(0)
++
++            for count, size in zip(
++                match.groups(), _DURATION_UNITS.values(), strict=True
++            ):
++                if count is not None:
++                    rv += int(count) * size
++        else:
++            return None
++
++        if rv < timedelta(0):
++            return None
++
++        return rv
++
++    def _describe_range(self) -> str:
++        """Describe the range for use in help text."""
++        lo = None if self.min is None else _format_duration(self.min)
++        hi = None if self.max is None else _format_duration(self.max)
++
++        if lo is None:
++            return "" if hi is None else f"x<={hi}"
++
++        if hi is None:
++            return f"x>={lo}"
++
++        return f"{lo}<=x<={hi}"
++
++    def __repr__(self) -> str:
++        range = self._describe_range()
++        return f"<Duration {range}>" if range else "<Duration>"
++
++
+ class _NumberParamTypeBase(
+     ParamType[_ValueT_co], t.Generic[_ValueT_contra, _ValueT_co]
+ ):
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 58babcc..b9d5259 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -1,3 +1,5 @@
++from datetime import timedelta
++
+ import pytest
+ 
+ import click.types
+@@ -151,6 +153,16 @@ HELLO_GROUP = (
+             },
+             id="FloatRange ParamType",
+         ),
++        pytest.param(
++            click.Duration(timedelta(seconds=1), timedelta(hours=1)),
++            {
++                "param_type": "Duration",
++                "name": "duration",
++                "min": timedelta(seconds=1),
++                "max": timedelta(hours=1),
++            },
++            id="Duration ParamType",
++        ),
+         pytest.param(*BOOL_PARAM_TYPE, id="Bool ParamType"),
+         pytest.param(
+             click.UUID, {"param_type": "UUID", "name": "uuid"}, id="UUID ParamType"
+diff --git a/tests/test_types/test_Duration.py b/tests/test_types/test_Duration.py
+new file mode 100644
+index 0000000..e319a67
+--- /dev/null
++++ b/tests/test_types/test_Duration.py
+@@ -0,0 +1,312 @@
++import random
++from datetime import timedelta
++
++import pytest
++
++import click
++import click.types
++
++
++@pytest.mark.parametrize(
++    ("value", "expect"),
++    [
++        ("90s", timedelta(seconds=90)),
++        ("5m", timedelta(minutes=5)),
++        ("1h30m", timedelta(minutes=90)),
++        ("2d4h", timedelta(days=2, hours=4)),
++        ("1m500ms", timedelta(seconds=60.5)),
++        ("1ms", timedelta(milliseconds=1)),
++        ("0", timedelta(0)),
++        ("0s", timedelta(0)),
++        ("90", timedelta(seconds=90)),
++        (
++            "1d2h3m4s5ms",
++            timedelta(days=1, hours=2, minutes=3, seconds=4, milliseconds=5),
++        ),
++        ("1500ms", timedelta(seconds=1.5)),
++        ("120m", timedelta(hours=2)),
++        ("05m", timedelta(minutes=5)),
++    ],
++)
++def test_valid_strings(value, expect):
++    assert click.Duration().convert(value, None, None) == expect
++
++
++@pytest.mark.parametrize(
++    "value",
++    [
++        "",
++        " ",
++        "5x",
++        "m",
++        "ms",
++        "1.5h",
++        "1h 30m",
++        " 5m",
++        "5m ",
++        "30m1h",
++        "1h1h",
++        "500ms1m",
++        "1s1ms1s",
++        "1h30",
++        "5M",
++        "5S",
++        "1H",
++        "+5s",
++        "1_000s",
++        "٣s",
++        "1e3s",
++        "abc",
++        "s5",
++    ],
++)
++def test_invalid_strings(value):
++    with pytest.raises(click.BadParameter) as exc_info:
++        click.Duration().convert(value, None, None)
++
++    assert "is not a valid duration" in exc_info.value.message
++
++
++@pytest.mark.parametrize("value", ["-5s", "-5", "-1h30m", "1h-30m"])
++def test_negative_strings(value):
++    with pytest.raises(click.BadParameter):
++        click.Duration().convert(value, None, None)
++
++
++@pytest.mark.parametrize(
++    ("value", "expect"),
++    [
++        (timedelta(seconds=90), timedelta(seconds=90)),
++        (timedelta(0), timedelta(0)),
++        (90, timedelta(seconds=90)),
++        (0, timedelta(0)),
++    ],
++)
++def test_non_string_values(value, expect):
++    assert click.Duration().convert(value, None, None) == expect
++
++
++def test_timedelta_returned_unchanged():
++    value = timedelta(hours=3)
++    assert click.Duration().convert(value, None, None) is value
++
++
++@pytest.mark.parametrize(
++    "value",
++    [
++        timedelta(seconds=-1),
++        -1,
++        True,
++        1.5,
++        [1],
++    ],
++)
++def test_invalid_non_string_values(value):
++    with pytest.raises(click.BadParameter):
++        click.Duration().convert(value, None, None)
++
++
++@pytest.mark.parametrize(
++    "value",
++    [
++        "1000000000d",
++        "99999999999999999999999s",
++        "9" * 5000 + "s",
++        10**20,
++    ],
++)
++def test_too_large(value):
++    with pytest.raises(click.BadParameter):
++        click.Duration().convert(value, None, None)
++
++
++@pytest.mark.parametrize(
++    ("value", "expect"),
++    [
++        ("1m", timedelta(minutes=1)),
++        ("1h", timedelta(hours=1)),
++        ("30m", timedelta(minutes=30)),
++        (timedelta(minutes=1), timedelta(minutes=1)),
++        (timedelta(hours=1), timedelta(hours=1)),
++        (60, timedelta(minutes=1)),
++    ],
++)
++def test_bounds_inclusive(value, expect):
++    type = click.Duration(min=timedelta(minutes=1), max=timedelta(hours=1))
++    assert type.convert(value, None, None) == expect
++
++
++@pytest.mark.parametrize(
++    ("value", "expect"),
++    [
++        ("59s", "59s is not in the range 1m<=x<=1h."),
++        ("1h1ms", "1h1ms is not in the range 1m<=x<=1h."),
++        (timedelta(hours=2), "2h is not in the range 1m<=x<=1h."),
++        (59, "59s is not in the range 1m<=x<=1h."),
++    ],
++)
++def test_bounds_fail(value, expect):
++    type = click.Duration(min=timedelta(minutes=1), max=timedelta(hours=1))
++    with pytest.raises(click.BadParameter) as exc_info:
++        type.convert(value, None, None)
++
++    assert exc_info.value.message == expect
++
++
++def test_min_only_fail():
++    with pytest.raises(click.BadParameter) as exc_info:
++        click.Duration(min=timedelta(minutes=1)).convert("1s", None, None)
++
++    assert exc_info.value.message == "1s is not in the range x>=1m."
++
++
++def test_max_only_fail():
++    with pytest.raises(click.BadParameter) as exc_info:
++        click.Duration(max=timedelta(hours=1)).convert("2h", None, None)
++
++    assert exc_info.value.message == "2h is not in the range x<=1h."
++
++
++def test_bound_canonical_form():
++    type = click.Duration(min=timedelta(seconds=90))
++    with pytest.raises(click.BadParameter) as exc_info:
++        type.convert("1s", None, None)
++
++    assert exc_info.value.message == "1s is not in the range x>=1m30s."
++
++
++def test_name_and_alias():
++    assert click.types.Duration is click.Duration
++    assert click.Duration().name == "duration"
++
++
++@pytest.mark.parametrize(
++    ("type", "expect"),
++    [
++        (click.Duration(), "<Duration>"),
++        (
++            click.Duration(min=timedelta(minutes=1), max=timedelta(hours=1)),
++            "<Duration 1m<=x<=1h>",
++        ),
++    ],
++)
++def test_repr(type, expect):
++    assert repr(type) == expect
++
++
++@pytest.mark.parametrize(
++    ("type", "expect"),
++    [
++        (click.Duration(min=timedelta(minutes=1)), "x>=1m"),
++        (click.Duration(max=timedelta(hours=1)), "x<=1h"),
++        (click.Duration(min=timedelta(minutes=1), max=timedelta(hours=1)), "1m<=x<=1h"),
++    ],
++)
++def test_duration_default_help_text(type, expect):
++    option = click.Option(
++        ["--timeout"], type=type, show_default=True, default=timedelta(minutes=5)
++    )
++    context = click.Context(click.Command("test"))
++    assert option.get_help_extra(context) == {"default": "5m", "range": expect}
++    result = option.get_help_record(context)[1]
++    assert expect in result
++
++
++def test_duration_help_text_no_range():
++    option = click.Option(
++        ["--timeout"],
++        type=click.Duration(),
++        show_default=True,
++        default=timedelta(minutes=5),
++    )
++    context = click.Context(click.Command("test"))
++    assert option.get_help_extra(context) == {"default": "5m"}
++
++
++def test_option_help_metavar():
++    @click.command()
++    @click.option("--timeout", type=click.Duration())
++    def cli(timeout):
++        pass
++
++    context = click.Context(cli)
++    result = cli.get_help(context)
++    assert "DURATION" in result
++
++
++def test_option_command(runner):
++    @click.command()
++    @click.option("--timeout", type=click.Duration())
++    def cli(timeout):
++        click.echo(repr(timeout))
++
++    result = runner.invoke(cli, ["--timeout=1h30m"])
++    assert not result.exception
++    assert result.output == f"{repr(timedelta(minutes=90))}\n"
++
++
++@pytest.mark.parametrize(
++    "arg", ["--timeout=-5s", "--timeout=5x", "--timeout=99999999999999999999999s"]
++)
++def test_option_command_invalid(runner, arg):
++    @click.command()
++    @click.option("--timeout", type=click.Duration())
++    def cli(timeout):
++        click.echo(repr(timeout))
++
++    result = runner.invoke(cli, [arg])
++    assert result.exit_code == 2
++    assert isinstance(result.exception, SystemExit)
++    assert "Invalid value for '--timeout'" in result.output
++
++
++def test_option_default_invalid(runner):
++    @click.command()
++    @click.option("--timeout", type=click.Duration(), default=timedelta(seconds=-1))
++    def cli(timeout):
++        click.echo(repr(timeout))
++
++    result = runner.invoke(cli, [])
++    assert result.exit_code == 2
++    assert "Invalid value" in result.output
++
++
++def test_argument_command(runner):
++    @click.command()
++    @click.argument("delay", type=click.Duration())
++    def cli(delay):
++        click.echo(repr(delay))
++
++    result = runner.invoke(cli, ["2d4h"])
++    assert not result.exception
++    assert result.output == f"{repr(timedelta(days=2, hours=4))}\n"
++
++
++def test_format_parse_round_trip():
++    """Any whole-millisecond duration shown in help or errors parses back to
++    the same value, and randomly built valid strings parse to their sum.
++    """
++    from click.types import _format_duration
++
++    rng = random.Random(3877)
++    type = click.Duration()
++    units = [
++        ("d", timedelta(days=1)),
++        ("h", timedelta(hours=1)),
++        ("m", timedelta(minutes=1)),
++        ("s", timedelta(seconds=1)),
++        ("ms", timedelta(milliseconds=1)),
++    ]
++
++    for _ in range(2000):
++        value = timedelta(milliseconds=rng.randrange(10 ** rng.randrange(1, 14)))
++        text = _format_duration(value)
++        assert type.convert(text, None, None) == value, text
++
++        parts = [(rng.randrange(100_000), u, s) for u, s in units if rng.random() < 0.5]
++        if not parts:
++            continue
++
++        text = "".join(f"{n}{u}" for n, u, _ in parts)
++        expect = sum((n * s for n, _, s in parts), timedelta(0))
++        assert type.convert(text, None, None) == expect, text
+diff --git a/tests/typing/typing_duration.py b/tests/typing/typing_duration.py
+new file mode 100644
+index 0000000..2564c7d
+--- /dev/null
++++ b/tests/typing/typing_duration.py
+@@ -0,0 +1,8 @@
++from datetime import timedelta
++
++from typing_extensions import assert_type
++
++import click
++
++assert_type(click.Duration().convert("5m", None, None), timedelta)
++assert_type(click.prompt("Wait", type=click.Duration()), timedelta)
