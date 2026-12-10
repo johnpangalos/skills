@@ -124,7 +124,7 @@ def command(scenario, arm, prompt):
     ]
 
 
-def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
+def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run, drop_trace=False):
     cmd = command(scenario, arm, prompt)
     if dry_run:
         print(" ".join(repr(c) if " " in c else c for c in cmd))
@@ -164,6 +164,11 @@ def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
         print(f"WARNING {scenario['id']} {arm_name} rep {rep}: background agents were stopped before they finished", flush=True)
     result = grade.grade(run_dir, scenario, arm)
     summary = result["summary"]
+    if drop_trace:
+        # the raw trace holds the whole session (prompts, tool output, environment details); grading.json keeps
+        # what the comparison needs (checks, cost, span_s), so a run can be pushed without it
+        for name in ("trace.jsonl", "stderr.txt", "usage.jsonl"):
+            (run_dir / name).unlink(missing_ok=True)
     print(f"{scenario['id']:<22} {arm_name:<12} rep {rep}: {summary['passed']}/{summary['total']} checks, ${result['metrics']['cost_usd']}", flush=True)
     return scenario["id"], arm_name, result
 
@@ -210,6 +215,7 @@ def main():
     parser.add_argument("-j", "--jobs", type=int, default=1, help="runs in parallel (they share one rate limit)")
     parser.add_argument("-o", "--out", type=pathlib.Path, default=HERE / "results" / time.strftime("%Y%m%d-%H%M%S"))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--drop-trace", action="store_true", help="delete each run's raw trace, stderr and usage log once it is graded, so results can be pushed")
     parser.add_argument("--regrade", type=pathlib.Path, metavar="DIR", help="re-grade every run under a results dir and rewrite its summary")
     args = parser.parse_args()
     args.out = args.out.resolve()
@@ -244,7 +250,7 @@ def main():
     print(f"{len(jobs)} runs, worst-case spend ${budget} (sum of --max-budget-usd caps) -> {args.out}", file=sys.stderr)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(run_one, args.out, s, an, a, rep, p, args.dry_run) for s, an, a, rep, p in jobs]
+        futures = [pool.submit(run_one, args.out, s, an, a, rep, p, args.dry_run, args.drop_trace) for s, an, a, rep, p in jobs]
         results = [f.result() for f in futures]
     if not args.dry_run:
         summarize(args.out, [r for r in results if r])

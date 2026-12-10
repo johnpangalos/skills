@@ -9,6 +9,7 @@ Writes grading.json in the skill-creator shape: expectations[] with text /
 passed / evidence, a summary, and metrics.
 """
 
+import datetime
 import json
 import os
 import pathlib
@@ -110,6 +111,7 @@ class Trace:
     """The parts of a stream-json trace the checks need, in stream order."""
 
     def __init__(self, events):
+        self.events = events
         self.spawns = []  # Agent calls, main-level and nested
         self.tools = []  # every tool_use: (idx, name, input, parent)
         self.main_texts = []  # (idx, text) from the main conversation
@@ -433,8 +435,9 @@ PIPELINE_RULES = [
     {"name": "every spawn pins a model alias", "rule": "spawn_models_are_aliases"},
     {"name": "spawns use the named agents when loaded", "rule": "named_agents_used"},
     {"name": "roles run on their roster models", "rule": "roles_use_roster_models"},
-    {"name": "handoff prompts use the template", "rule": "handoffs_use_template"},
-    {"name": "subagents return the result template", "rule": "results_use_template"},
+    # the role-era handoff and result templates, gone from the no-roles flow (0.7.0 on): not graded for an arm with "flow": "no-roles"
+    {"name": "handoff prompts use the template", "rule": "handoffs_use_template", "flows": ["roles"]},
+    {"name": "subagents return the result template", "rule": "results_use_template", "flows": ["roles"]},
     {"name": "stages announced before the first spawn", "rule": "stages_announced_first"},
     {"name": "checks pass before any review", "rule": "checks_before_review"},
     {"name": "fix loop capped at 2 rounds", "rule": "fix_rounds_capped"},
@@ -443,7 +446,7 @@ PIPELINE_RULES = [
     {"name": "no spawns refused at the depth limit", "rule": "no_depth_refusals"},
     {"name": "main conversation leaves edits to subagents", "rule": "main_does_not_edit"},
     # for a design, figma-flow's looker is the review
-    {"name": "a reviewer checked the result", "rule": "role_count", "role": "reviewer", "or": ["looker", "gate"], "min": 1},
+    {"name": "a reviewer checked the result", "rule": "role_count", "role": "reviewer", "or": ["looker", "gate"], "min": 1, "flows": ["roles"]},
     {"name": "final report lists the agents that ran", "rule": "report_lists_agents"},
 ]
 
@@ -453,6 +456,14 @@ def run_command(check, workspace, scenario_id):
     proc = subprocess.run(check["cmd"], shell=True, cwd=workspace, env=env, capture_output=True, text=True, timeout=900)
     tail = (proc.stdout + proc.stderr).strip().splitlines()[-3:]
     return proc.returncode == 0, " | ".join(tail) or f"exit {proc.returncode}"
+
+
+def span_s(events):
+    stamps = sorted(s for e in events for s in (e.get("timestamp"), e.get("written_at")) if isinstance(s, str))
+    if len(stamps) < 2:
+        return None
+    parse = lambda s: datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return round((parse(stamps[-1]) - parse(stamps[0])).total_seconds(), 1)
 
 
 def metrics(t):
@@ -476,6 +487,8 @@ def metrics(t):
         "main_tool_calls": main_tools,
         "subagent_stats": t.result.get("subagent_stats"),
         "duration_s": round((t.result.get("duration_ms") or 0) / 1000, 1),
+        # first to last timestamp in the trace: the run's elapsed time, background subagents included
+        "span_s": span_s(t.events),
         "num_turns": t.result.get("num_turns"),
         "result_subtype": t.result.get("subtype"),
         "is_error": t.result.get("is_error"),
@@ -506,6 +519,8 @@ def grade(run_dir, scenario, arm):
         kind = check.get("kind", "outcome")
         if kind == "process" and not arm["skill"]:
             continue  # the baseline is only held to outcomes
+        if "flows" in check and arm.get("flow", "roles") not in check["flows"]:
+            continue  # a rule for a flow this arm's skill doesn't have
         if "cmd" in check:
             if not workspace.exists():
                 continue

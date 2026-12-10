@@ -618,6 +618,10 @@ python3 run.py                                            # every scenario, lite
 python3 grade.py results/<ts>/<scenario>/<arm>/rep-1 <scenario>   # re-grade one run
 ```
 
+In a cloud session that pushes its results, add `--drop-trace`: once a run is graded it deletes the raw `trace.jsonl`, `stderr.txt` and `usage.jsonl`, which hold the whole session, and keeps the rest. `grading.json` still has the checks, the cost and `span_s` (first to last timestamp in the trace), but the run can no longer be re-graded on process rules.
+
+The process rules `handoff prompts use the template`, `subagents return the result template` and `a reviewer checked the result` grade the role-era flow. They skip an arm with `"flow": "no-roles"` (the no-roles variants and 0.7.0 on), which has no handoff template and no reviewer.
+
 Each run writes `trace.jsonl`, `diff.patch`, `meta.json`, and a `grading.json` in skill-creator's shape (`expectations[].text/passed/evidence`). Each batch also writes a `summary.md` that compares arms on outcome pass rate, cost, Opus share of cost, and which agents ran on which model and effort. The fixture repo lives in `/tmp` until you delete it, and outcome checks need it to re-grade.
 
 ### Scenarios
