@@ -28,7 +28,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
   - More reviewers (v6, v7): cost more without a reliable gain.
   - Opus triage of findings (v8): twice the cost, and the gain vanished on a held-out site.
   - The article learnings plus a screenshot reviewer (v9): no better than v5, and it stopped writing tests for websites.
-  - Everything in "Rethinking Claude Code best practices" (section 22): frozen tests-first acceptance tests, a Stop hook on `scripts/check.sh`, `/code-review`, auto mode, deny rules and the sandbox. On 12 builds against 0.7.0 it cost 81% more and took 1.8× as long; the auditor would merge 8 builds against 11. Frozen tests with wrong expectations sank all 3 fd-count builds.
+  - Everything in "Rethinking Claude Code best practices" (section 22): frozen tests-first acceptance tests, a Stop hook on `scripts/check.sh`, `/code-review`, auto mode, deny rules and the sandbox. On 12 builds against 0.7.0 it cost 81% more and took 1.8× as long; the auditor would merge 8 builds against 11. Frozen tests with wrong expectations sank all 3 fd-count builds. Without the freeze (section 23) it matched 0.7.0 at about 60% more cost, and `/code-review` alone added cost without a measured gain.
 - **What was removed:** the Opus reviewer on risky paths. On 30 builds of auth, payments and concurrency tasks, a Haiku reviewer matched it on every hidden case for 21% less. Haiku also reproduced the token and refund races itself.
 - **On websites, plain Opus still builds the best-looking product**, but it barely tests it. That pattern holds on every task so far.
 - **For Figma component work the pipeline doesn't pay.** With an exact-value test in the repo, plain Opus or plain Sonnet matched every value at a fraction of the cost. figma-flow now builds directly.
@@ -56,6 +56,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Heavy limiter | The queued mod with heavy-limiter (one machine-wide pool of cores and memory), on the final code, the macOS port included | One react-aria build alone: 30.2 min, every outcome check and the probe pass; the audit wanted two new eslint nesting warnings fixed. Base checks, agents' checks and queued checks all ran through the pool; nothing waited. | Works end to end (1 build) |
 | Panel repeats | Do the panel's time and quality hold over more builds? | Quality held: all 4 new builds pass every outcome check, and the audit would merge all 4. Time didn't: chi-etag took 25.4 and 37.0 min against 18.8, because fix rounds vary from 1 to 4. | Panel kept; time is 19–37 min, not 20 |
 | Article | Does everything in "Rethinking Claude Code best practices" improve 0.7.0? | No. 9 of 12 builds pass every outcome check against 12 of 12, the audit would merge 8 against 11, probes tie (59 against 58 of 66), at $2.14 against $1.18 a build. | No |
+| Article, split | Is it the freeze? Does `/code-review` alone pay? | The freeze: without it the article arm passes and merges 9 of 9 on fd-count, chi-mount-routes and click-duration (0.7.0: 9 and 8) at $1.64 against $1.03. 0.7.0 plus `/code-review` passes 8 and merges 8 at $1.59. | No |
 
 ### Earlier rounds (1–5)
 
@@ -631,6 +632,36 @@ What each piece did:
 
 **Recommendation.** Don't ship the variant. As one change it lowers quality on a task where tests-first goes wrong and costs 81% more. The one piece that clearly hurts is freezing in an unattended run, and the piece that might pay is the fresh `/code-review`. Next: the variant without the freeze (tests first, unfrozen), and 0.7.0 plus `/code-review` alone, at 3 or more builds on fd-count, chi-mount-routes and click-duration. If the freeze comes back, it should allow restoring a snapshot's lines and count an added skip or ignore as a change.
 
+### 23. The article split: without the freeze, and `/code-review` alone
+
+Section 22 left two questions: was the freeze what sank the article arm, and does the fresh review pay for itself? Two arms, three builds each on fd-count, chi-mount-routes and click-duration, run the same day on the same machine:
+
+- `lite-article-nofreeze` (`variants/article-nofreeze/`): the article arm with the freeze removed and nothing else changed. Acceptance tests are still written first and seen to fail, but a wrong one gets fixed and reported; there is no PreToolUse hook. The Stop hook, auto mode, deny rules, the sandbox, `REVIEW.md`, `check.sh`, `/code-review` and the PR-style report all stay.
+- `lite-0.7-codereview` (`variants/code-review/`): 0.7.0 with one paragraph added. After the try at breaking it, run the `code-review` skill on the diff once, and fix what it confirms. The harness settings are 0.7.0's (`acceptEdits`, no sandbox).
+
+Compared on the same three tasks with section 22's builds:
+
+| Arm | Pass every outcome check | Audit would merge | Must-fix per build | Probes (click, fd) | Cost per build | Time |
+|---|---|---|---|---|---|---|
+| 0.7.0 | **9 of 9** | 8 of 9 | 0.11 | 41/45 | **$1.03** | **4.1 min** |
+| 0.7.0 + `/code-review` | 8 of 9 | 8 of 9 | 0.11 | 42/45 | $1.59 | 6.4 min |
+| Article without the freeze | **9 of 9** | **9 of 9** | **0.00** | 42/45 | $1.64 | 6.9 min |
+| Article (section 22) | 7 of 9 | 6 of 9 | 1.11 | 44/45 | $2.13 | 9.8 min |
+
+- **The freeze was the problem.** Without it, all three fd-count builds pass every outcome check and the audit would merge them, where the frozen arm got 1 and 0. The Stop hook never sent a build back (0 of 9), and the cost fell by $0.49 a build, because no run fought its own frozen tests.
+- **The rest of the article matches 0.7.0 at about 60% more cost.** The one-build lead on the audit is chi-mount-routes. There, one 0.7.0 build missed routes registered on a mount's own `/*` pattern. In the no-freeze arm the review found the same gap, and the run reported it as open rather than fixing it, which the auditor accepted. So the lead comes from disclosure, not a fix. Probes tie (42 against 41 of 45).
+- **`/code-review` finds real but small things, and the scores don't move.** It led to a change in 5 of 9 builds on 0.7.0:
+  - a find-and-replace that had also edited `IntRange`'s shared base class;
+  - a crash on a huge integer;
+  - a `timedelta` default shown as `0:01:30` in help;
+  - a zsh completion still offering `--count` after `-x`;
+  - colour setup run for matches that are only counted.
+
+  None of these show up in the hidden checks, and one build still failed two hidden `--count` cases that the review didn't catch. It costs $0.56 a build and about 2 minutes more.
+- **The verify skill was written in 0 of 9 no-freeze builds.** That is 1 of 21 article-style builds in all, so the instruction is skipped, as the article warns.
+
+**Recommendation.** Keep 0.7.0. Nothing from the article measurably improves on it here at 3 builds per task, and every combination costs 55–60% more. Don't freeze tests in an unattended run. `/code-review` is the one piece that finds things the bench can't score, such as an accidental edit to shared code, so it could be an option a user turns on for risky changes, not a default. A bigger sample, or tasks where 0.7.0 misses more often, would be needed to show a gain.
+
 ### Open questions
 
 - Does v5 plus the screenshot reviewer alone (without v9's verify paragraph) keep the product gain and the tests?
@@ -721,6 +752,7 @@ Process checks (`kind: process`) apply only to skill arms. Outcome checks (hidde
 | `lite-review-panel`, `lite-review-panel-mod` | The `review-panel` variant (three gatekeepers at once by focus, batched fixes verified by `SendMessage`, a fresh final gate; check cache on, `SendMessage` allowed, session persistence kept), and `review-panel-mod`, the same plus `FEATURE_FLOW_EXTRAS=1` (base checks, checks ahead, request and `RULED ON` added to handoffs) |
 | `lite-0.3-*` | Section 21's cost cuts on top of `lite-shipped-0.3`: `lean-orch`, `orch-low` (`--effort low`), `sonnet-orch` (`--model sonnet`), `one-fix-round`, `two-panel`, `sonnet-repo-seat` (a Sonnet `repo-panelist`), and `combo` (lean-orch + one-fix-round at `low`). Their builds' data (gzipped traces, gradings, audits, probes, `threads.json`) is in `harness/cost-cuts-data/`. |
 | `lite-shipped-0.7`, `lite-article` | 0.7.0 as committed (`7208f57`), and section 22's `article` variant on it: auto mode (`permission_mode`), deny rules and the sandbox from `harness/settings/article.json` (`settings`), with `REVIEW.md`, `scripts/check.sh` and a misplaced `verify-SKILL.md` kept out of the diff (`tooling_files`). Their builds' data (gzipped traces, gradings, audits, probes, `threads.txt`, each run's `tooling/`) is in `harness/article-data/`. |
+| `lite-article-nofreeze`, `lite-0.7-codereview` | Section 23's split: the `article` variant without the freeze (same settings as `lite-article`), and 0.7.0 plus one `/code-review` pass (`variants/code-review/`, 0.7.0's harness settings). Data in `harness/article-data/followup/`. |
 
 The full feature-flow skill isn't in the tree any more, so its arms load it from history: an arm can pin any git `ref` of any skill `folder`, and the harness extracts that version with `git archive`. An arm can also lay a variant's files over the skill (`variant`: `harness/variants/<name>/`, which can replace SKILL.md or add and replace agents), pin every agent's model and effort or a single agent's (`agents`), set environment variables for its runs (`env`), and tell the grader which model every role should run on (`roster_model`). The skill's value claim is that `lite-v2` matches `baseline` on outcomes for no more money.
 
