@@ -117,11 +117,33 @@ def command(scenario, arm, prompt):
         "claude", "-p", prefix + prompt, *plugin,
         "--model", arm["model"], "--effort", arm["effort"],
         "--output-format", "stream-json", "--verbose", "--forward-subagent-text",
-        "--permission-mode", "acceptEdits", "--allowedTools", ",".join([TOOLS, *arm.get("extra_tools", ())]), "--permission-prompts", "none",
+        # an arm can run in another permission mode (e.g. "auto", whose classifier ignores broad
+        # allow rules, so it gets none), and load a settings file (deny rules, sandbox) from settings/
+        "--permission-mode", arm.get("permission_mode", "acceptEdits"),
+        *(() if arm.get("permission_mode") == "auto" else ("--allowedTools", ",".join([TOOLS, *arm.get("extra_tools", ())]))),
+        *(("--settings", str(HERE / "settings" / arm["settings"])) if arm.get("settings") else ()),
+        "--permission-prompts", "none",
         "--max-budget-usd", str(arm.get("budget_usd") or scenario.get("budget_usd", 5)),
         # continuing a finished subagent (SendMessage) needs its transcript on disk
         *(() if arm.get("persist_session") else ("--no-session-persistence",)),
     ]
+
+
+def move_tooling(workspace, run_dir, names):
+    """Keep repo files an arm's skill writes for itself and other tools (REVIEW.md, scripts/check.sh)
+    with the run, out of the build a judge sees, as FEATURE_FLOW.md is. Only files the run created:
+    one in the base commit stays in the diff. A run that staged one has it unstaged."""
+    for name in names:
+        path = workspace / name
+        in_base = subprocess.run(["git", "cat-file", "-e", f"HEAD:{name}"], cwd=workspace, capture_output=True).returncode == 0
+        if path.exists() and not in_base:
+            subprocess.run(["git", "rm", "-q", "--cached", "--ignore-unmatch", name], cwd=workspace, capture_output=True)
+            (run_dir / "tooling" / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(path, run_dir / "tooling" / name)
+            if path.parent != workspace and not any(path.parent.iterdir()):
+                path.parent.rmdir()
+    if names and (workspace / ".claude").exists():  # the skill's own state and any verify skill it wrote
+        shutil.copytree(workspace / ".claude", run_dir / "tooling" / ".claude", dirs_exist_ok=True)
 
 
 def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
@@ -151,8 +173,9 @@ def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
     project_file = workspace / "FEATURE_FLOW.md"
     if project_file.exists():
         shutil.move(project_file, run_dir / "FEATURE_FLOW.md")
+    move_tooling(workspace, run_dir, arm.get("tooling_files", ()))
     diff = subprocess.run(
-        "git add -A -N . ':!.claude' && git diff HEAD -- . ':!.claude'",
+        "git add -A -N . && git diff HEAD -- . ':!.claude'",
         shell=True, cwd=workspace, capture_output=True, text=True,
     ).stdout
     (run_dir / "diff.patch").write_text(diff)

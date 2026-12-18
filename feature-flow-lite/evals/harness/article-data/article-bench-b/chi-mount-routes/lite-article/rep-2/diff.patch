@@ -1,0 +1,288 @@
+diff --git a/tree.go b/tree.go
+index 74ff43d..69eae24 100644
+--- a/tree.go
++++ b/tree.go
+@@ -133,6 +133,10 @@ type endpoint struct {
+ 
+ 	// parameter keys recorded on handler nodes
+ 	paramKeys []string
++
++	// stub is set when the handler was registered by Mount on the node,
++	// rather than as a route of its own
++	stub bool
+ }
+ 
+ func (s endpoints) Value(method methodTyp) *endpoint {
+@@ -357,7 +361,8 @@ func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern strin
+ 
+ 	paramKeys := patParamKeys(pattern)
+ 
+-	if method&mSTUB == mSTUB {
++	stub := method&mSTUB == mSTUB
++	if stub {
+ 		n.endpoints.Value(mSTUB).handler = handler
+ 	}
+ 	if method&mALL == mALL {
+@@ -365,17 +370,20 @@ func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern strin
+ 		h.handler = handler
+ 		h.pattern = pattern
+ 		h.paramKeys = paramKeys
++		h.stub = stub
+ 		for _, m := range methodMap {
+ 			h := n.endpoints.Value(m)
+ 			h.handler = handler
+ 			h.pattern = pattern
+ 			h.paramKeys = paramKeys
++			h.stub = stub
+ 		}
+ 	} else {
+ 		h := n.endpoints.Value(method)
+ 		h.handler = handler
+ 		h.pattern = pattern
+ 		h.paramKeys = paramKeys
++		h.stub = stub
+ 	}
+ }
+ 
+@@ -629,15 +637,16 @@ func (n *node) routes() []Route {
+ 	rts := []Route{}
+ 
+ 	n.walk(func(eps endpoints, subroutes Routes) bool {
+-		if eps[mSTUB] != nil && eps[mSTUB].handler != nil && subroutes == nil {
+-			return false
+-		}
++		// A Mount stub (the pattern without its trailing "/*") is reported
++		// through its subroutes, but handlers registered on the same pattern
++		// after the Mount are routes of their own.
++		mountStub := eps[mSTUB] != nil && eps[mSTUB].handler != nil && subroutes == nil
+ 
+ 		// Group methodHandlers by unique patterns
+ 		pats := make(map[string]endpoints)
+ 
+ 		for mt, h := range eps {
+-			if h.pattern == "" {
++			if h.pattern == "" || (mountStub && h.stub) {
+ 				continue
+ 			}
+ 			p, ok := pats[h.pattern]
+diff --git a/tree_test.go b/tree_test.go
+index c07e830..4bd0638 100644
+--- a/tree_test.go
++++ b/tree_test.go
+@@ -4,6 +4,11 @@ import (
+ 	"fmt"
+ 	"log"
+ 	"net/http"
++	"net/http/httptest"
++	"regexp"
++	"slices"
++	"sort"
++	"strings"
+ 	"testing"
+ )
+ 
+@@ -577,3 +582,204 @@ func TestWalkInlineMiddlewaresAcrossSubrouter(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// walkRoutes returns the sorted "METHOD route" pairs reported by Walk, and
++// checks that each one routes back to the same pattern via Find.
++func walkRoutes(t *testing.T, r Router) []string {
++	t.Helper()
++	params := regexp.MustCompile(`\{[^}]*\}`)
++	var got []string
++	err := Walk(r, func(method, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
++		got = append(got, method+" "+route)
++		path := strings.ReplaceAll(params.ReplaceAllString(route, "x"), "*", "x")
++		if pattern := r.Find(NewRouteContext(), method, path); pattern != route {
++			t.Errorf("Walk reported %s %s, but %s %s routes to %q", method, route, method, path, pattern)
++		}
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	sort.Strings(got)
++	return got
++}
++
++func allMethods(route string) []string {
++	var out []string
++	for m := range methodMap {
++		out = append(out, m+" "+route)
++	}
++	return out
++}
++
++func TestWalkRouteOnMountPattern(t *testing.T) {
++	handler := func(w http.ResponseWriter, r *http.Request) {}
++
++	tests := []struct {
++		name     string
++		setup    func() Router
++		expected []string
++	}{
++		{
++			name: "Get after Route on the same pattern",
++			setup: func() Router {
++				r := NewRouter()
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", func(r Router) {
++						r.Get("/{id}", handler)
++					})
++					r.Get("/bar", handler)
++				})
++				return r
++			},
++			expected: []string{"GET /foo/bar", "GET /foo/bar/{id}"},
++		},
++		{
++			name: "Get before Route is shadowed by the mount",
++			setup: func() Router {
++				r := NewRouter()
++				r.Get("/bar", handler)
++				r.Route("/bar", func(r Router) {
++					r.Get("/{id}", handler)
++				})
++				return r
++			},
++			expected: []string{"GET /bar/{id}"},
++		},
++		{
++			name: "Post and trailing-slash Get after Mount of a subrouter",
++			setup: func() Router {
++				sub := NewRouter()
++				sub.Get("/users", handler)
++				r := NewRouter()
++				r.Mount("/admin", sub)
++				r.Post("/admin", handler)
++				r.Get("/admin/", handler)
++				return r
++			},
++			expected: []string{"GET /admin/", "GET /admin/users", "POST /admin"},
++		},
++		{
++			name: "Get after Mount of a plain handler",
++			setup: func() Router {
++				r := NewRouter()
++				r.Mount("/static", http.HandlerFunc(handler))
++				r.Get("/static", handler)
++				return r
++			},
++			expected: append(allMethods("/static/*"), "GET /static"),
++		},
++		{
++			name: "Handle for every method after Route",
++			setup: func() Router {
++				r := NewRouter()
++				r.Route("/x", func(r Router) {
++					r.Get("/y", handler)
++				})
++				r.Handle("/x", http.HandlerFunc(handler))
++				return r
++			},
++			expected: append(allMethods("/x"), "GET /x/y"),
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := walkRoutes(t, tt.setup())
++			sort.Strings(tt.expected)
++			if strings.Join(got, "\n") != strings.Join(tt.expected, "\n") {
++				t.Fatalf("expected routes:\n%s\ngot:\n%s", strings.Join(tt.expected, "\n"), strings.Join(got, "\n"))
++			}
++		})
++	}
++}
++
++func TestRoutesRouteOnMountPattern(t *testing.T) {
++	handler := func(w http.ResponseWriter, r *http.Request) {}
++	mw := func(next http.Handler) http.Handler { return next }
++
++	r := NewRouter()
++	r.Route("/bar", func(r Router) {
++		r.Get("/{id}", handler)
++	})
++	r.With(mw).Get("/bar", handler)
++
++	var stub *Route
++	var mounted bool
++	for _, rt := range r.Routes() {
++		switch rt.Pattern {
++		case "/bar":
++			rt := rt
++			stub = &rt
++		case "/bar/*":
++			mounted = rt.SubRoutes != nil
++		}
++	}
++	if !mounted {
++		t.Fatal("expected /bar/* with SubRoutes in Routes()")
++	}
++	if stub == nil {
++		t.Fatal("expected /bar in Routes()")
++	}
++	if stub.SubRoutes != nil || len(stub.Handlers) != 1 || stub.Handlers[http.MethodGet] == nil {
++		t.Fatalf("expected /bar with only a GET handler and no SubRoutes, got %+v", *stub)
++	}
++
++	var middlewares int
++	Walk(r, func(method, route string, handler http.Handler, mws ...func(http.Handler) http.Handler) error {
++		if method == http.MethodGet && route == "/bar" {
++			middlewares = len(mws)
++		}
++		return nil
++	})
++	if middlewares != 1 {
++		t.Fatalf("expected 1 middleware on GET /bar, got %d", middlewares)
++	}
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++	if resp, _ := testRequest(t, ts, "GET", "/bar", nil); resp.StatusCode != http.StatusOK {
++		t.Fatalf("expected GET /bar to be served, got %d", resp.StatusCode)
++	}
++}
++
++func TestWalkUnchangedWithoutMountCollision(t *testing.T) {
++	var got []string
++	Walk(bigMux(), func(method, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
++		got = append(got, fmt.Sprintf("%s %s %d", method, route, len(middlewares)))
++		return nil
++	})
++	sort.Strings(got)
++
++	// TestMuxRegisterMethod registers "BOO" globally, which adds it to every mount.
++	got = slices.DeleteFunc(got, func(s string) bool { return strings.HasPrefix(s, "BOO ") })
++
++	// Captured from Walk before routes() reported endpoints on mount stubs.
++	expected := []string{
++		"CONNECT /hubs/{hubID}/webhooks/* 3",
++		"DELETE /hubs/{hubID}/webhooks/* 3",
++		"GET / 3",
++		"GET /favicon.ico 3",
++		"GET /folders/ 3",
++		"GET /folders/public 3",
++		"GET /hubs/{hubID}/ 3",
++		"GET /hubs/{hubID}/posts/ 3",
++		"GET /hubs/{hubID}/touch 3",
++		"GET /hubs/{hubID}/view 3",
++		"GET /hubs/{hubID}/view/* 3",
++		"GET /hubs/{hubID}/webhooks/* 3",
++		"GET /suggestions 3",
++		"GET /woot/{wootID}/* 3",
++		"HEAD /hubs/{hubID}/webhooks/* 3",
++		"OPTIONS /hubs/{hubID}/webhooks/* 3",
++		"PATCH /hubs/{hubID}/webhooks/* 3",
++		"POST /hubs/{hubID}/webhooks/* 3",
++		"POST /hubs/{hubSlug}/view/* 3",
++		"PUT /hubs/{hubID}/webhooks/* 3",
++		"QUERY /hubs/{hubID}/webhooks/* 3",
++		"TRACE /hubs/{hubID}/webhooks/* 3",
++	}
++	if strings.Join(got, "\n") != strings.Join(expected, "\n") {
++		t.Fatalf("expected routes:\n%s\ngot:\n%s", strings.Join(expected, "\n"), strings.Join(got, "\n"))
++	}
++}

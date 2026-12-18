@@ -28,6 +28,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
   - More reviewers (v6, v7): cost more without a reliable gain.
   - Opus triage of findings (v8): twice the cost, and the gain vanished on a held-out site.
   - The article learnings plus a screenshot reviewer (v9): no better than v5, and it stopped writing tests for websites.
+  - Everything in "Rethinking Claude Code best practices" (section 22): frozen tests-first acceptance tests, a Stop hook on `scripts/check.sh`, `/code-review`, auto mode, deny rules and the sandbox. On 12 builds against 0.7.0 it cost 81% more and took 1.8× as long; the auditor would merge 8 builds against 11. Frozen tests with wrong expectations sank all 3 fd-count builds.
 - **What was removed:** the Opus reviewer on risky paths. On 30 builds of auth, payments and concurrency tasks, a Haiku reviewer matched it on every hidden case for 21% less. Haiku also reproduced the token and refund races itself.
 - **On websites, plain Opus still builds the best-looking product**, but it barely tests it. That pattern holds on every task so far.
 - **For Figma component work the pipeline doesn't pay.** With an exact-value test in the repo, plain Opus or plain Sonnet matched every value at a fraction of the cost. figma-flow now builds directly.
@@ -54,6 +55,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Check queue | Background checks queued for one low-priority, one-thread worker that agents can preempt | On react-aria, same load: panel + queued mod 25.2 min, panel alone 27.9 min; both pass everything and the audit would merge both (against 51–64 min for the unqueued mod). Also fixed two base-check bugs. | Keep (1 build per arm) |
 | Heavy limiter | The queued mod with heavy-limiter (one machine-wide pool of cores and memory), on the final code, the macOS port included | One react-aria build alone: 30.2 min, every outcome check and the probe pass; the audit wanted two new eslint nesting warnings fixed. Base checks, agents' checks and queued checks all ran through the pool; nothing waited. | Works end to end (1 build) |
 | Panel repeats | Do the panel's time and quality hold over more builds? | Quality held: all 4 new builds pass every outcome check, and the audit would merge all 4. Time didn't: chi-etag took 25.4 and 37.0 min against 18.8, because fix rounds vary from 1 to 4. | Panel kept; time is 19–37 min, not 20 |
+| Article | Does everything in "Rethinking Claude Code best practices" improve 0.7.0? | No. 9 of 12 builds pass every outcome check against 12 of 12, the audit would merge 8 against 11, probes tie (59 against 58 of 66), at $2.14 against $1.18 a build. | No |
 
 ### Earlier rounds (1–5)
 
@@ -582,6 +584,53 @@ What to take from it:
 
 On chi-etag that is about $3.00 a build against $6.68–7.67 for the Opus panel (55–60% less) and about 20 minutes against 31–40; on rac-shadow-hide about $3.94 against $6.21 for shipped 0.3 and $4.88–5.98 for the Opus panel (25–35% less), in about the same 26 minutes. It's 3 builds on one task and 2 on the other: repeat the combo at 5+ builds per task before reading a quality difference into it.
 
+### 22. "Rethinking Claude Code best practices", applied to 0.7.0
+
+The article ([claude.dev](https://claude.dev/blog/rethinking-claude-code-best-practices/), December 2026) argues that best practice has moved from the prompt to the setup: strip instructions the model no longer needs, let auto mode approve commands, deny what can't be undone, sandbox commands, and enforce must-happen checks with hooks and CI instead of instructions. The `article` variant (`harness/variants/article/`) is 0.7.0 with every piece of that advice that applies to one feature run. Arm `lite-article` runs it against `lite-shipped-0.7` (0.7.0 at `7208f57`).
+
+| Article advice | What `lite-article` does |
+|---|---|
+| Let auto mode approve commands; remove old allow rules | `--permission-mode auto`, no `--allowedTools` |
+| Set deny rules for what you can't undo | `harness/settings/article.json`: `.env`, `~/.ssh`, `~/.aws`, `git … --hard`, `checkout --`, `clean`, `restore`, `stash drop`, PR merges |
+| Run commands in a sandbox | The same settings file: sandbox on, `allowUnsandboxedCommands: false`, writes allowed to the build caches (`~/.cache`, `~/.cargo`, `~/go`), network to package registries and GitHub only |
+| Write the tests first, review them, then freeze them | Acceptance tests come first: a small, user-level set, with property or differential tests where they fit. They are seen to fail, then frozen with `hooks/freeze.sh`. A PreToolUse hook blocks edits that change or remove a frozen line (adding tests is allowed), and the Stop hook checks every frozen file against its snapshot |
+| Run your checks in a Stop hook | The run writes `scripts/check.sh` (every check CI runs). A plugin Stop hook runs it whenever the session tries to finish and sends it back with the failure (exit 2). It gives up after 3 tries and runs only when `CLAUDE_CODE_REMOTE=true`, as the article advises |
+| A `verify` skill that runs the project like a user | The run is asked to write `.claude/skills/verify/SKILL.md` and probe with it |
+| `CLAUDE.md` holds only what code can't show | `FEATURE_FLOW.md` keeps kind, conventions and standing criteria; checks move to `check.sh`, the reviewer checklist to `REVIEW.md` (file and line as evidence, five nits at most) |
+| A fresh session reviews; the author doesn't approve its own work; one round | The `code-review` skill (or a finder subagent plus a verifier subagent) replaces the orchestrator's own final read, with one fix round |
+| The PR says how it was tested, the decisions, the risk and how to revert | The report is written as that PR description, and the merge is left to the user |
+| Write rules as plain sentences with their reason | The skill already did; the variant adds reasons where it adds rules |
+
+Not tested, because they don't fit a single headless feature run: cloud sessions (the harness already runs in one), CI on every PR, CODEOWNERS and branch rules (no GitHub here; hidden tests and `audit.py` play that part), a coordinator session starting threads (these are single-PR tasks), mining the last 50 merged PRs (a periodic habit, not a per-run step), and `/goal`.
+
+The run writes `REVIEW.md`, `scripts/check.sh` and the verify skill for the user to commit, so the harness keeps them with the run and out of the diff a judge or auditor sees, as it does `FEATURE_FLOW.md` (arm setting `tooling_files`). That needed two harness fixes. A tooling file the run had `git add`-ed looked tracked, so it is now compared with the base commit. And `run.py`'s diff command failed when `.claude/` existed, because `git add -A -N . ':!.claude'` names an ignored path, which left every article build's `diff.patch` empty until the patches were rewritten (grading and audits read the workspace and were unaffected).
+
+Three builds per arm on four tasks, two or three at a time on one 4-CPU machine. Scored by the hidden outcome checks, the scripted probes and `audit.py` (Opus at medium).
+
+| Task | Arm | Pass every outcome check | Audit would merge | Must-fix per build | Probes | Cost per build | Time |
+|---|---|---|---|---|---|---|---|
+| chi-etag | 0.7.0 | 3 of 3 | 3 of 3 | 0.00 | 17/21 | $1.62 | 10.1 min |
+| chi-etag | article | 2 of 3 | 2 of 3 | 0.33 | 15/21 | $2.18 | 10.9 min |
+| chi-mount-routes | 0.7.0 | 3 of 3 | 2 of 3 | 0.33 | – | $0.62 | 2.5 min |
+| chi-mount-routes | article | 3 of 3 | 3 of 3 | 0.00 | – | $1.87 | 11.5 min |
+| click-duration | 0.7.0 | 3 of 3 | 3 of 3 | 0.00 | 20/24 | $1.27 | 4.9 min |
+| click-duration | article | 3 of 3 | 3 of 3 | 0.00 | 23/24 | $2.22 | 7.4 min |
+| fd-count | 0.7.0 | 3 of 3 | 3 of 3 | 0.00 | 21/21 | $1.20 | 4.8 min |
+| fd-count | article | 1 of 3 | 0 of 3 | 3.33 | 21/21 | $2.29 | 10.6 min |
+| **All** | **0.7.0** | **12 of 12** | **11 of 12** | **0.08** | 58/66 | **$1.18** | **5.6 min** |
+| **All** | **article** | 9 of 12 | 8 of 12 | 0.92 | 59/66 | $2.14 | 10.1 min |
+
+What each piece did:
+
+- **Frozen acceptance tests: the cause of every fd-count failure.** All three fd builds froze tests with wrong expectations, written before the code against helpers the run hadn't read closely: an "empty" `TestEnv` still holds a symlink, `assert_error` matches whole lines, and `-x echo --count` hands `--count` to `echo`. Two builds couldn't fix them, failed the suite, and shipped red with a note asking the user to delete the bad tests. The third added `#[ignore]` above them, which the freeze allows because it only adds lines, and wrote `_corrected` copies; the audit rejected the leftovers. In one build `cargo fmt` reformatted a frozen line and the hook then blocked putting it back, because restoring the snapshot counts as changing a line. The article has a person read every test before freezing; an unattended run freezes its own mistakes.
+- **The Stop hook never changed an outcome for the better.** It sent a run back only on the two fd builds, three times each, where the freeze made `check.sh` impossible to pass, then gave up as designed. 0.7.0 ran the full checks itself on every build and never shipped a failing check, so there was nothing for the hook to catch. Both give-ups were reported honestly rather than claimed as done.
+- **`/code-review` ran in all 12 builds** and is most of the extra cost: subagents cost $0.45 a build against $0.02 for 0.7.0's Haiku helpers, and the main thread $1.65 against $1.15. It may be behind the two places the article arm did better: chi-mount-routes, where one 0.7.0 build missed routes on a mount's own wildcard pattern, and click-duration's probes (the default shown in duration syntax, docs prose). Each is one or two builds, within noise.
+- **The verify skill was written in 1 of 12 builds,** and that one landed at the repo root as `verify-SKILL.md`: the sandbox blocks Bash writes to `.claude/`, and the run asked the user to move it. The article notes that `verify` is still an instruction Claude can skip, and here it was skipped.
+- **Auto mode, deny rules and the sandbox blocked nothing a build needed** once the build caches and registries were allowed (without that, `go test` and `cargo` fail in the sandbox). They are safety settings with no measured effect on quality, and they belong in the user's own settings, not in the skill.
+- **One article build left `PR_DESCRIPTION.md` in the repo** after being told to write the report as a PR description.
+
+**Recommendation.** Don't ship the variant. As one change it lowers quality on a task where tests-first goes wrong and costs 81% more. The one piece that clearly hurts is freezing in an unattended run, and the piece that might pay is the fresh `/code-review`. Next: the variant without the freeze (tests first, unfrozen), and 0.7.0 plus `/code-review` alone, at 3 or more builds on fd-count, chi-mount-routes and click-duration. If the freeze comes back, it should allow restoring a snapshot's lines and count an added skip or ignore as a change.
+
 ### Open questions
 
 - Does v5 plus the screenshot reviewer alone (without v9's verify paragraph) keep the product gain and the tests?
@@ -671,6 +720,7 @@ Process checks (`kind: process`) apply only to skill arms. Outcome checks (hidde
 | `lite-review-gate`, `lite-review-gate-cache` | The `review-gate` variant (one Opus gatekeeper that reviews and decides, a criteria check before the implementor, the investigator started at once); the second arm sets `FEATURE_FLOW_CHECK_CACHE=1` through its `env` |
 | `lite-review-panel`, `lite-review-panel-mod` | The `review-panel` variant (three gatekeepers at once by focus, batched fixes verified by `SendMessage`, a fresh final gate; check cache on, `SendMessage` allowed, session persistence kept), and `review-panel-mod`, the same plus `FEATURE_FLOW_EXTRAS=1` (base checks, checks ahead, request and `RULED ON` added to handoffs) |
 | `lite-0.3-*` | Section 21's cost cuts on top of `lite-shipped-0.3`: `lean-orch`, `orch-low` (`--effort low`), `sonnet-orch` (`--model sonnet`), `one-fix-round`, `two-panel`, `sonnet-repo-seat` (a Sonnet `repo-panelist`), and `combo` (lean-orch + one-fix-round at `low`). Their builds' data (gzipped traces, gradings, audits, probes, `threads.json`) is in `harness/cost-cuts-data/`. |
+| `lite-shipped-0.7`, `lite-article` | 0.7.0 as committed (`7208f57`), and section 22's `article` variant on it: auto mode (`permission_mode`), deny rules and the sandbox from `harness/settings/article.json` (`settings`), with `REVIEW.md`, `scripts/check.sh` and a misplaced `verify-SKILL.md` kept out of the diff (`tooling_files`). Their builds' data (gzipped traces, gradings, audits, probes, `threads.txt`, each run's `tooling/`) is in `harness/article-data/`. |
 
 The full feature-flow skill isn't in the tree any more, so its arms load it from history: an arm can pin any git `ref` of any skill `folder`, and the harness extracts that version with `git archive`. An arm can also lay a variant's files over the skill (`variant`: `harness/variants/<name>/`, which can replace SKILL.md or add and replace agents), pin every agent's model and effort or a single agent's (`agents`), set environment variables for its runs (`env`), and tell the grader which model every role should run on (`roster_model`). The skill's value claim is that `lite-v2` matches `baseline` on outcomes for no more money.
 
