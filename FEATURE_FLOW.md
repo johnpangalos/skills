@@ -18,6 +18,11 @@ type stripping, Claude Code mods), with evals. No CI: the checks below are run b
 - Full, when the setup skill's templates (`figma-flow/skills/setup/templates`) or figma-flow's scripts change: in `evals/workers-comp-pages`,
   `pnpm install`, `pnpm typecheck`, `pnpm build`, `pnpm test:figma` (set
   `PW_CHROMIUM=/opt/pw-browsers/chromium` where Playwright's own browser build isn't installed)
+- Full: `node --test "brute-force-wall/scripts/*.test.ts"` (the ledger and cleanup engine against
+  temp git repos with fake `gh` and `claude`, the Stop hook template, the setup skill's templates).
+  Run it once outside the sandbox too: the sandbox blocks `ps`, and the process tests check both
+  cases
+- Full: `cd brute-force-wall/scripts && pnpm install && pnpm typecheck`
 - Targeted: `node --test figma-flow/scripts/export-node.test.ts`
 - Run it: a script prints as Figma plugin code with `node figma-flow/scripts/print.ts <script> <ids>`
   and runs through the Figma MCP's `use_figma`; the eval app runs with `pnpm dev` (port 5174).

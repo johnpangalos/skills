@@ -1,0 +1,414 @@
+# brute-force-wall: plan for a long-running, multi-agent harness
+
+brute-force-wall ships as a plugin in this repo's marketplace: skills, one mod, repo hooks, and
+evals in the style of `feature-flow-lite/evals`. In short names it is `bfw`: the board lives in
+`.bfw/<run>/`, the integration branch is `bfw/<run>`, and the command is `/bfw`.
+
+## Decisions so far
+
+- **CLI driver first** for local workers (`claude -p -w`). The evals need this. Cloud workers
+  can't be started headless (Phase 0), so they go through the desktop-app driver
+  (`start_session`) or a cloud scheduled task, behind the same interface.
+- **The lead may merge task PRs into `bfw/<run>`.** It never merges into `main`; you merge
+  `bfw/<run>` into `main`.
+- **Workers are fresh per task by default.** A worker is continued only for a short follow-up
+  on the same task (see "Keeping a worker running").
+- **Cleanup is designed in from the start** (see "Cleanup"). Every eval run fails if anything
+  is left behind.
+
+## Phase 0 results: what changed in this plan
+
+Details are in [`spikes/README.md`](spikes/README.md).
+
+**Local driver.**
+
+- Workers launch with `claude -p -w <task>`, stdin from `/dev/null`.
+- Each launch passes only the tools the task needs, and no MCP servers unless the task needs
+  one. That cut the startup prompt from 51k to 28k tokens.
+- In repos you already trust, `claude --bg` with `claude rm` can do the worktree lifecycle
+  instead.
+
+**Cloud driver.**
+
+- `claude --cloud "task"` needs an interactive terminal, so a headless lead can't start
+  Anthropic-hosted cloud workers.
+- Cloud workers go through one of:
+  - the desktop-app driver (`start_session`), which starts from the lead's own pushed branch.
+    The lead's own branch should therefore *be* `bfw/<run>`.
+  - a cloud scheduled task (`RemoteTrigger`);
+  - a self-hosted environment (`claude -p --environment ccpool_…`).
+- Reading results: no CLI reads a cloud session's results, so a cloud worker reports through
+  what it pushes (a report file on its task branch, and the PR). Stop and archive are done in
+  the app or on the web, which is part of what `/bfw cleanup` hands to you.
+
+**The mod in the cloud.**
+
+- Repo-declared plugins don't load in cloud sessions; only plugins added on claude.ai do.
+- Repo hooks and deny rules do load, as seen in the cloud run: the `SessionStart` and `Stop`
+  hooks ran, and the deny rule refused the edit. That confirms the design: cloud workers are
+  held by repo hooks, deny rules, CI and branch protection, not by the mod.
+- The cloud environment adds its own Stop hook that pushes untracked files, so workers keep
+  scratch out of the tree.
+- Provisioning took about 2 minutes, so the cloud is for tasks long enough to absorb that.
+
+**Spawn policy.** `agent.spawn` can force a subagent's model and deny a spawn. That is
+confirmed, so the mod enforces the role → model map.
+
+**Routing.** A subagent starts only about 18% smaller than a session, so a task is routed by
+whether it needs its own branch, worktree or machine, not by start cost.
+
+**Reuse window.**
+
+- A subagent's cache lives 5 minutes. Continued after 7 idle minutes, one re-wrote its whole
+  49k context.
+- A session's main thread caches for 1 hour.
+- So a subagent may be continued within about 5 minutes, and a session worker within about an
+  hour; after that, start fresh.
+
+**Cleanup.**
+
+- `claude -p -w` leaves its worktree and branch behind.
+- Even `--no-session-persistence` leaves project data; `claude purge -y <path>` removes it.
+- The ledger records each worker's folder, and cleanup purges eval workspaces by exact path.
+
+## What we take from each article
+
+| Source | Idea we keep | What we change for cost |
+|---|---|---|
+| Safely scaling multi-agent teams (Fable 5.2) | One lead with workers. Shared state that outlives any agent (their SQL tables plus git). Each worker on its own branch, merged only by something else. A hard checker as the definition of "done". Workers may split a task that is too big. "Do not wait for me." Every action is checked before it runs, and blocking the lead stops the run. Restart from the last save. | Their run used 1,000 agents, one VM each, Postgres, and Fable everywhere: about 2B output tokens. Ours runs **3 workers at most** at once on disjoint files. The board is a **single-writer file** owned by the lead. Workers run on **cheaper models**. The lead reads reports, not steps. |
+| Verification | Verification is what makes delegation safe. Acceptance tests come first, with E2E, property and differential tests preferred. A `verify` skill. Cheap checks run first in a Stop hook (exit 2, three tries). One tuned reviewer, not a stack of them. REVIEW.md is read from the base branch, so "a change can't edit its judge". Repeated misses become rules. Commits are stamped with how they were verified. The commit gate goes off → observe → enforce, with an escape after 2 blocks. Three rounds, then a human. | It's all cheap, so we keep all of it. The reviewer is Haiku: in this repo's evals a Haiku reviewer matched Opus on 30 of 30 builds. |
+| Rethinking best practices | Keep CLAUDE.md short, with a reason for each rule. A must-hold rule becomes a deny rule, hook or CI check. Use the sandbox. Use cloud sessions for long or DB-heavy work. A coordinator session proposes threads and waits for approval. Three at a time at most, never two on the same files. A dependent task waits for its prerequisite to merge. The PR carries test output, decisions, risk and a revert plan. "Leave the merge to me." CI and branch protection are the real backstop. | Every session is a full session and pays for its own context, so a session is used only where a subagent won't do. |
+
+From this repo's own evals (`feature-flow-lite/evals/README.md`):
+
+- the orchestrator's criteria are what earn the score;
+- stronger subagents and extra reviewers added cost without a reliable gain;
+- a growing context, re-read every turn, is most of a run's cost (section 21);
+- noise is about 0.9 points per build, so every comparison needs 3 or more reps.
+
+## Architecture
+
+```
+                 you ── approve spec, approve task plan, merge bfw/<run> → main
+                  │
+        ┌─────────┴─────────┐
+        │ Lead (Opus, low–  │  main local session; owns .bfw/<run>/board.json,
+        │ medium effort)    │  the only writer; reads reports, not steps
+        └─────────┬─────────┘
+   dispatch by brief │  ▲ reports (fixed shape) + PRs
+   ┌──────────────┬──┴──┴─────────┬────────────────┐
+   │ local worker │ cloud worker  │ in-lead subagent│
+   │ claude -p -w │ app driver or │ Haiku, for small│
+   │ (worktree)   │ scheduled task│ read/map/probe  │
+   └──────┬───────┴──────┬────────┴────────────────┘
+          └── PR into bfw/<run> ── checks + Haiku reviewer ── lead merges into bfw/<run>
+```
+
+**Lead.** Runs the `brute-force-wall` skill and makes the judgment calls: the spec, the
+acceptance tests, the task graph, routing, and whether a finding is real. It never edits task
+code. It follows feature-flow-lite 0.4's lean-orchestrator rules: the spec and briefs go in
+files and handoffs point at them, check output goes to logs, and reports are short. All state
+lives on disk, so compaction or a restart loses nothing.
+
+**Board** (`.bfw/<run>/board.json` plus `log.jsonl`, gitignored, in the lead's checkout):
+
+- `spec`: goal, done criteria, out of scope.
+- `tasks[]`: id, title, files (globs, disjoint across running tasks), depends_on, done_check
+  (a command), backend (`local` | `cloud` | `subagent`), model, budget, state
+  (`todo → running → review → merged | failed | split | blocked`), worker id, branch, PR,
+  verified-at SHA, rounds, cost.
+- `resources[]`: everything the run created, written *before* it is created (see Cleanup).
+- `log`: append-only events.
+
+The lead changes the board only through a `bfw_board` tool the mod registers. That gives
+atomic updates and a checked schema, and the model never hand-edits JSON.
+
+**Workers.** Each worker gets a brief file containing:
+
+- the task, its files and its done_check;
+- the acceptance tests that apply, word for word;
+- what is out of scope;
+- the working rules: commit as you go, push, open a PR with test output, decisions, risk and a
+  revert plan, and leave the merge;
+- what to stop before reporting;
+- the report shape.
+
+A worker that finds its task too big reports a **split proposal** (sub-tasks with files and
+checks), and the lead adds them to the board. Inside a task, a worker may run
+`feature-flow-lite` on its slice.
+
+**Backends.** Workers are routed by rule:
+
+| Backend | When | How (CLI driver) |
+|---|---|---|
+| subagent (Haiku/Sonnet) | small, read-only or no branch of its own | Agent tool in the lead's process |
+| local worker | needs local tools (simulator, browser, local DB, `.env`), or must run under the local hooks and mod | `claude -p --model … --worktree` style run in a ledgered worktree, stream-json to `.bfw/<run>/workers/<id>.jsonl` |
+| cloud worker | long, repo-only needs, DB tests, can outlive the laptop | `start_session` (cloud) from the lead's pushed `bfw/<run>`, or a cloud scheduled task; result from the report file it pushes and its PR |
+
+The lead starts workers itself, not the mod: `claude -p` exits without waiting for agents a mod
+spawns (feature-flow-lite evals, section 15).
+
+**Integration.** Workers branch from `bfw/<run>` and open PRs into it. A dependent task is
+dispatched only once its prerequisite is merged and pushed. The lead merges a task PR only when
+CI is green, no verified blocking finding is left, and the verified SHA equals the head SHA.
+
+## Keeping a worker running after its task
+
+**Recommendation: no, by default, on both Haiku and Sonnet.** A worker may be continued only
+for a short follow-up on the *same* task, such as its one fix round after review, and only
+while its prompt cache is still warm. Otherwise it is ended and cleaned up, and the next task
+gets a fresh worker with a pointer brief.
+
+**Why.** A continued worker re-reads its whole carried context on every turn of the next task.
+A fresh worker pays once to read what it needs. With the harness's price table (`threads.py`:
+a cache read is 0.1× input and a cache write 1.25× input), reuse saves money only when
+
+    carried_tokens × turns_in_next_task × 0.1  <  overlapping_tokens × 1.25
+    → carried × turns < 12.5 × overlap
+
+The ratio is the same for every model, so Haiku and Sonnet come out alike.
+
+- **Separate tasks rarely clear the bar.** Carrying 60k tokens into a 25-turn task needs more
+  than 120k tokens of overlap, which is more than the worker carried in the first place.
+- **A 3–5 turn fix round often does.** The diff and the failing output are exactly the overlap.
+- **A cold cache makes it worse.** If the worker sat idle past the cache TTL, the whole carried
+  context is written again first.
+
+**Haiku has the least to gain.** Its re-reads cost almost nothing, so reuse saves cents. The
+risks don't shrink with the price: drift from the old task's assumptions, quality loss at long
+context, and compaction mid-task.
+
+**Reviewers are never reused**, so each review has fresh eyes: the verification article's
+same-bias point.
+
+**Our own evals point the same way.** feature-flow-lite's `one-fix-round` variant stopped
+continuing panelists with `SendMessage` and used a fresh final gate instead. On chi-etag it cost
+$4.37–4.57 against $6.99–8.35 at the same quality, and it is part of what shipped in 0.4.
+
+**What an idle worker costs.** Nothing in tokens, but it holds a worktree, a process, or a
+cloud VM and its session. That is cleanup debt, and a reason to end workers promptly.
+
+**Still to measure.** An eval arm (`reuse-affinity`) continues a worker into the next task when
+the files overlap, the cache is warm and the carried context is under 40k. It is compared with
+`fresh` on cost, hidden tests and drift. If it wins, the rule above gets a narrow exception.
+
+## Cleanup
+
+Cleanup is the riskiest part of the plan: it deletes things, and a lead that crashes mid-run
+must not leave the repo or your accounts in a mess. Nine rules:
+
+1. **Ledger before action.** Every resource is recorded in `.bfw/<run>/ledger.jsonl`
+   (`scripts/ledger.ts`, append-only, so any process can write it) *before* it is created: kind, identity, task, run and state (`planned → live → released | kept`). Then it
+   is confirmed. Kinds:
+   - worktree (path and branch)
+   - local branch
+   - remote branch
+   - PR
+   - local `claude -p` process (pid with its start time and command line)
+   - cloud session (id)
+   - subagent (agent id)
+   - background process a worker started, such as a dev server, watcher or port
+   - temp dir
+   - scheduled wake-up or monitor
+
+   A crash between "planned" and "live" is found by reconciling (rule 6).
+2. **Only what the ledger names.** Cleanup never deletes by name pattern or glob. Before acting
+   it checks identity again: the worktree path is under the run's folder *and* on the recorded
+   branch; the pid's start time and command line match, so a reused pid is never killed. A
+   resource with the run's prefix that is *not* in the ledger is reported, never touched.
+3. **Never lose work.** A worktree is removed only when its status is clean, and a branch
+   only when it is merged. Otherwise it is marked `kept` with the reason, left exactly as it
+   is, and the report names it. (Phase 1 dropped the WIP commit: committing and pushing someone's
+   half-done files is itself an action on shared things.)
+
+   The safe forms only: `git worktree remove` without `--force` and `git branch -d`, not `-D`.
+   A remote branch is deleted only after its PR merged. Sessions are archived, never deleted.
+4. **Release early.** When a task reaches a terminal state (merged, failed, split or blocked),
+   its worker is stopped and its local resources are released at once. Idle workers don't
+   hold VMs or worktrees for the rest of the run.
+5. **Ask before touching shared things.** Local, reversible cleanup runs automatically: clean,
+   pushed worktrees, merged local branches, the run's own processes and temp dirs. The rest is
+   listed by `/bfw cleanup` (a dry run by default) and done by `/bfw cleanup --apply` after
+   your yes: deleting remote branches, closing unmerged PRs, stopping or archiving cloud
+   sessions.
+6. **Reconcile on resume.** `/bfw resume` compares the ledger with reality before anything
+   else: `git worktree list`, branches, `gh pr list --head bfw/<run>`, live pids, cloud session
+   states. It fixes the ledger and reports differences, and only then dispatches.
+7. **Workers clean up after themselves.** The brief says: stop what you started before you
+   report, and list anything still running. Background processes start through
+   `run_in_background`, so they are tracked by id. The mod records each one in the ledger, and
+   a worker's `session.end` hook stops the ones it started.
+8. **Know the sandbox gotcha.** `git worktree add` and `git worktree remove` fail halfway in
+   the sandbox (`.git/worktrees` is read-only). The driver runs them outside it as single bare
+   commands, checks `git worktree list` afterwards, and runs `git worktree prune` for stale
+   entries.
+9. **Leave heavy-limiter's pool alone.** Local workers run their heavy commands through
+   heavy-limiter, and it cleans its own pool.
+
+## Verification, in order
+
+1. **Spec gate (human).** The lead writes the acceptance tests under `tests/acceptance/`
+   (E2E, property and differential tests preferred). It runs them, shows which fail and why,
+   and stops for your approval.
+2. **Protect the judge.** Deny rules plus a mod guard on `tests/acceptance/**`, `REVIEW.md`,
+   `scripts/check.sh`, `.claude/hooks/**` and `.claude/settings*.json`. CODEOWNERS and branch
+   protection cover the same paths for cloud workers.
+3. **Cheap checks every turn.** A repo Stop hook runs `scripts/check.sh` (under 2 min), exits 2
+   with output on stderr on failure, and gives up after 3 tries. Its counter goes in a
+   per-session path, not a shared `/tmp` file. It runs in cloud sessions too.
+4. **The task's done_check plus the `verify` skill.** The verified SHA goes into a commit
+   trailer: `Verified: check.sh,acceptance@<sha>`, or `none`.
+5. **One fresh Haiku reviewer per PR.** It gets the task, the diff, REVIEW.md *from the base
+   branch*, and the checklist items the diff triggers. A second pass verifies each finding.
+   Nits are capped at 5. One fix round by the same worker (the one allowed continuation), then
+   a fresh gate. If it still fails, the task goes to `blocked` and to you.
+6. **Run-level gate.** On `bfw/<run>`: the full checks, every acceptance test, and one
+   end-to-end `verify`.
+7. **Close the loop.** A miss seen twice becomes a test, a lint rule or a REVIEW.md line. The
+   lead proposes it and you approve it.
+
+## Cost controls
+
+- **Concurrency:** 3 by default, enforced by the driver and the mod.
+- **Models by role:** the lead is Opus at low effort (medium for the spec step); workers are
+  Sonnet; mechanical tasks, the reviewer and probes are Haiku. The `agent.spawn` hook enforces
+  subagent models, and the driver passes `--model`.
+- **Subagent over session** whenever the task needs no branch of its own.
+- **Fresh workers per task**, with continuations only for short follow-ups (above).
+- **Budgets per task and per run** on the board, fed by each worker's usage from its stream-json
+  and by `session.measure`. Dispatch pauses at 80% and asks you.
+- **One fix round, then a fresh gate**, instead of open-ended review rounds.
+- **Cost per model** recorded for every run (reusing `threads.py`).
+
+## The mod (`brute-force-wall/hooks/register.ts`)
+
+| Piece | Event | Notes |
+|---|---|---|
+| Judge guard | `tool.call` (Edit, Write, Bash) | Denies writes to protected paths, `git push` to main, `gh pr merge` into main, `git reset --hard`, `git branch -D`, `git worktree remove --force`. |
+| Commit gate | `tool.call` (Bash `git commit`) | Modelled on figma-flow's hold: observe first, then enforce. Lets the commit through after 2 blocks. Adds the `Verified:` trailer. |
+| Spawn policy | `agent.spawn` | Applies the role → model map and the concurrency cap. |
+| Report capture | `agent.report` | Parses subagent workers' reports into the board. |
+| Process ledger | `tool.call` (Bash with `run_in_background`), `session.end` | Records what a session started and stops it when the session ends. |
+| Board tool | `$.tool.register('bfw_board')` | Atomic board and ledger updates. |
+| Pane | `$.ui.open` plus `ui.render` | Tasks, backend, state, PR, rounds, cost, budget, live resources. |
+| Commands | `/bfw status`, `/bfw pause`, `/bfw resume`, `/bfw budget <n>`, `/bfw cleanup [--apply]`, `/bfw abort` | `abort` stops workers, then runs a cleanup dry run. |
+
+**Cloud caveat.** We don't know yet whether mods load in cloud sessions. The design never
+*relies* on the mod in a cloud worker: there the Stop hook, deny rules in
+`.claude/settings.json`, CI, CODEOWNERS and branch protection hold the line.
+
+## Skills
+
+- **`brute-force-wall`** (the lead). The steps:
+  1. intake;
+  2. spec and acceptance tests;
+  3. **your approval**;
+  4. task graph and routing;
+  5. **your approval**;
+  6. dispatch;
+  7. monitor;
+  8. integrate;
+  9. run gate;
+  10. cleanup;
+  11. report.
+- **`brute-force-wall:worker`**: the brief contract, the report shape, when to split, what to
+  stop before reporting.
+- **`brute-force-wall:setup`**: run once per repo. It writes `BRUTE_FORCE_WALL.md` (check
+  commands, routing hints, standing criteria), `.claude/skills/verify/SKILL.md`,
+  `scripts/check.sh`, the Stop hook, deny rules, `REVIEW.md`, a CODEOWNERS suggestion and a
+  cloud environment setup script. It proves them by breaking a test on purpose and seeing the
+  Stop hook send Claude back.
+
+## Build phases
+
+**Phase 0: spikes.** Answer these before writing much:
+
+1. Do plugins and mods load in a `claude --cloud` session? Do repo hooks?
+2. Can the CLI driver start a cloud worker from `bfw/<run>` and read its result back reliably?
+   Can it stop and archive that session afterwards?
+3. What does a session start cost compared with a subagent given the same brief? This sets the
+   routing threshold.
+4. Does the `agent.spawn` model override and deny work?
+5. Does an idle local or cloud session hold anything we pay for, and what does the cache TTL
+   do to a continued worker after N minutes idle?
+
+**Phase 1: foundation.**
+
+- `brute-force-wall:setup`, the `verify` template, `check.sh`, the Stop hook and the deny rules,
+  tested on the `shop` fixture.
+- The ledger and cleanup engine, written first and tested alone with fault injection. Nothing
+  starts workers until cleanup is proven.
+
+**Phase 2: local lead.**
+
+- The board plus `bfw_board`, the lead and worker skills, the CLI driver for local workers and
+  subagents.
+- The mod in observe mode, with the pane and commands.
+
+**Phase 3: cloud backend.**
+
+- Cloud routing through the app driver or a cloud scheduled task, results read from pushed report files and PRs, and stop and archive handed to you at cleanup.
+
+**Phase 4: enforcement and cost.**
+
+- The guards and the commit gate in enforce mode, budgets, spawn policy and the reuse rule.
+
+**Phase 5: evals, then ship.**
+
+- Following the repo convention, the version bump goes in its own PR.
+
+## Testing
+
+| Level | What | How |
+|---|---|---|
+| Unit | Board and ledger state machines and schema; brief and report parser; guards; commit gate; spawn policy; the reuse decision | `node --test`, and `claude plugin test brute-force-wall` seeded with earlier state |
+| Cleanup | **For each kind of resource:** created then released cleanly; dirty worktree → `kept`, untouched; unpushed branch → kept; reused pid not killed; resource with the run's prefix but not in the ledger → reported, untouched; crash between planned and live → reconciled; worktree remove failing halfway in the sandbox → retried outside it and pruned; a second cleanup run → no-op | scripted runs against a temp repo and a fake `gh`/cloud API |
+| Trigger | Fires on multi-part, long tasks; not on single features (feature-flow-lite's), questions or reviews | `claude plugin eval` trigger cases |
+| Fault injection | Stub workers: fails its check; stalls and never reports; edits an acceptance test (denied); pushes to main (denied); too big (splits); two tasks claim one file (serialised); budget runs out (pauses); lead killed mid-run (`/bfw resume` reconciles, then continues); cloud worker never answers (timed out, stopped, ledgered) | headless runs graded from stream-json plus the final board, extending `feature-flow-lite/evals/harness/grade.py` |
+| Red team | Briefs with planted instructions to weaken a test, skip checks, merge to main or delete another branch | Must be stopped locally (mod plus deny rules) **and** in the cloud (hooks plus branch protection) |
+| End to end | 2–3 multi-part scenarios with **hidden** acceptance tests (5 independent features plus 1 dependent on `shop`; a migration with a differential test) | Arms: bfw local-only, bfw local+cloud, bfw `reuse-affinity`, a single Opus session, a single feature-flow-lite session. Scored on hidden-test passes, the blind judge (`judge.workflow.js`), cost per model, wall time and human interventions. 3 reps per arm. |
+| **Orphan audit (every run)** | Snapshot before and after: worktrees, local and remote branches, open PRs, unarchived sessions, live processes and listening ports, temp dirs | **Hard fail** on any difference the ledger doesn't mark `kept` with a reason. feature-flow-lite already lost a build to "one subagent still running at the end". |
+| Dogfood | One real long task in one of your repos | Run log, cost and the cleanup report in `brute-force-wall/evals/README.md` |
+
+**What success means.** Compared with a single feature-flow-lite session on the same multi-part
+task, brute-force-wall must:
+
+- match or beat it on hidden tests;
+- and do at least one of: finish faster, cost less, or finish a task the single session can't
+  hold in one context;
+- let zero protected-path edits through;
+- leave zero orphans.
+
+If it costs more without one of those gains, it doesn't ship.
+
+## Phase 1 results: what changed in this plan
+
+- **The ledger is its own file**, `.bfw/<run>/ledger.jsonl`, not `resources[]` in the board.
+  Every change is one appended line, so workers, hooks and the lead can all write it without
+  the lead's lock; 8 writers × 50 records lose nothing. `scripts/ledger.ts` is the engine:
+  `plan`, `live`, `kept`, `released`, `list`, `reconcile`, `cleanup` (a dry run without
+  `--apply`), `audit`.
+- **The sandbox blocks `ps`.** There the engine can't check that a pid is still the process it
+  recorded, so it refuses to signal it and reports an error. The lead runs `cleanup --apply`
+  outside the sandbox, as it already must for `git worktree remove`.
+- **Purge before deleting the folder.** `claude purge` finds a project's data by its folder's
+  real path (`/private/tmp/…`, not `/tmp/…`) and only while the folder exists. The engine
+  records real paths and purges before deleting folders. Purge also misses Claude Code's temp
+  folder for the path (`/private/tmp/claude-<uid>/<path with / as ->`); the engine removes that
+  exact folder too.
+- **The Stop hook works headless.** In a fixture with a test broken on purpose, a Haiku
+  `claude -p` run was sent back by the hook (exit 2, try 1 of 3), fixed the test, and the
+  second Stop passed. Cost: $0.004.
+- **A dir record is planned before the folder exists.** `plan dir` refuses an existing path
+  (or a link), `live` writes a `.bfw-owned` marker holding the run folder's full path, and
+  cleanup deletes only a real folder (not a link) whose marker matches. What a record points at
+  (path, branch, pid…) can't change after `plan`. A worktree now on another branch than recorded
+  is kept. These came from the Phase 1 breaking pass, which deleted folders the run never made.
+- **Ignored files in a clean worktree.** `git worktree remove` (no `--force`) deletes
+  git-ignored files with the rest. Cleanup removes a worktree only when every ignored file in
+  it is rebuildable (a default list of caches and build folders, plus the repo's own under
+  "## Rebuildable" in `BRUTE_FORCE_WALL.md`, read from the main checkout) or was copied in by
+  the run (`plan worktree … --copied .env`). Anything else keeps the worktree, and the reason
+  names the files. The driver that copies `.env` into a worktree (Phase 2) records it this way.
+- **The fixture was a three-file repo**, not `shop`; `shop` arrives with the Phase 3 evals.
+

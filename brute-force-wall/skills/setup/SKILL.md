@@ -1,0 +1,80 @@
+---
+name: setup
+description: Use once per repo before a brute-force-wall run, or when asked to set a repo up for long multi-agent runs. Installs the checks the workers can't edit: a Stop hook that runs the repo's cheap checks every turn, deny rules on the files that judge a change, a verify skill, REVIEW.md and the repo's BRUTE_FORCE_WALL.md, then proves the hook by breaking a test on purpose.
+---
+
+# brute-force-wall setup
+
+A brute-force-wall run hands work to agents you don't watch. What keeps them honest is checks
+that run every time and that they can't edit, not instructions, which an agent can skip or lose
+after compaction. This skill installs those checks in one repo and proves the main one works. It
+builds no features and changes no product code.
+
+The templates are in `templates/` beside this file. Fill each `{{…}}` from the repo itself: its
+CI workflow, package scripts or Makefile, and how its last few changes were tested
+(`git log --stat`). Don't ask about what the repo answers. Where it doesn't, write your best guess
+and list it in the report.
+
+## What it installs
+
+| Template | Installed as | What it does |
+|---|---|---|
+| `check.sh` | `scripts/check.sh` | The repo's cheap checks: lint, typecheck, fast tests. Under about 2 minutes, since it runs every turn. Slow suites stay in CI. |
+| `stop-hook.sh` | `.claude/hooks/bfw-stop.sh` | Runs `scripts/check.sh` when Claude tries to end a turn. A failure exits 2 with the check's last 40 lines on stderr, so Claude keeps working. After 3 failures in one session it lets the turn end with a note; CI catches what gets through. It keeps its counter in `$TMPDIR`, never in the repo. With no `check.sh` it lets Claude stop. |
+| `settings.json` | merged into `.claude/settings.json` | Denies Claude's Edit and Write tools on `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings.json`. Denies `git reset --hard`, `git clean`, `git branch -D`, `git worktree remove --force`, force pushes and `gh pr merge`. Registers the Stop hook with a 180 s timeout. |
+| `verify/SKILL.md` | `.claude/skills/verify/SKILL.md` | How to install, start and seed the app from a fresh clone with no screen, exercise a change, try one input that should fail, and keep the output. |
+| `REVIEW.md` | `REVIEW.md` | What the reviewer counts as a failure, the evidence it needs, the patterns that recur here, what CI already checks, and a cap of 5 nits. |
+| `BRUTE_FORCE_WALL.md` | `BRUTE_FORCE_WALL.md` | What holds for every run here: the checks, what must run on this machine and what can run in the cloud, the protected paths, the standing criteria. |
+| `cloud-setup.sh` | `scripts/cloud-setup.sh` | The cloud environment's setup script: installs dependencies, holds no secrets. |
+
+**Merge, never overwrite.** Into an existing `.claude/settings.json`, add the deny rules and the
+Stop hook beside what is there. Keep every existing rule and hook, and drop exact duplicates.
+
+**Why each piece:**
+
+- **The deny rules bind tools.** A shell command that writes a protected file can still get past
+  them. That is why the Stop hook, CI and branch protection back them up.
+- **Writes to `.claude/` ask first.** They usually ask for your approval; that is expected.
+
+## Steps
+
+1. Read the CI workflow, package scripts or Makefile, and `git log --stat -10`. Settle the
+   cheap checks and the full checks.
+2. Write `scripts/check.sh`. Run it. It must pass on the current tree and take under about
+   2 minutes. If the tree fails it, stop and report: the hook would trap every session.
+3. Install the hook and merge the settings.
+4. Write the verify skill. Run its steps once from a clean checkout (`git worktree add` into
+   `$TMPDIR`). Note what was slow or flaky, then remove the worktree.
+5. Write `REVIEW.md` and `BRUTE_FORCE_WALL.md`. For the cloud routing, note what needs secrets,
+   a simulator, a local database or a browser. Under Rebuildable, list the folders in
+   `.gitignore` that a build or install recreates and that the default list (in the template)
+   lacks, such as a generated-code folder. Never list what holds work or secrets: `.env`, a
+   local database, notes.
+6. **Prove the hook.**
+   1. Break one fast test on purpose.
+   2. Run `printf '{"session_id":"bfw-setup-proof"}' | CLAUDE_PROJECT_DIR=$PWD sh .claude/hooks/bfw-stop.sh`
+      and see exit 2 with the failure on stderr.
+   3. Restore the test, run it again, and see exit 0.
+   4. Remove `$TMPDIR/bfw-stop-bfw-setup-proof*`.
+   5. Check that `git status` shows only the files this skill added.
+
+## Outside the repo
+
+You do these, since they live on GitHub. Suggest them in the report with the exact settings:
+
+- **CODEOWNERS** on `.github/`, `.claude/`, `scripts/check.sh`, `tests/acceptance/`, `REVIEW.md`
+  and the build manifests. Use the user's own handle, never a guess.
+- **Branch protection on the default branch:**
+  - require a PR, the CI job by name, and code-owner review;
+  - require conversations resolved and an up-to-date branch;
+  - dismiss approvals on new commits;
+  - no admin bypass.
+
+  The deny rules don't reach every cloud session, so branch protection is what actually stops a
+  merge.
+
+## Report
+
+What was installed where, the checks `scripts/check.sh` runs and how long it took, the proof
+(exit 2 on the broken test, exit 0 after), every `{{…}}` you had to guess, and the two GitHub
+settings above. Leave committing to the user.

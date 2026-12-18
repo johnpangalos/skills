@@ -1,0 +1,637 @@
+// brute-force-wall's ledger: every resource a run creates is written here *before* it is created,
+// and cleanup acts only on what the ledger names. Run with Node (type stripping), from anywhere:
+//
+//   node ledger.ts plan <kind> --<field> <value>... --dir .bfw/<run>   → prints the record's id
+//                                       (a worktree may add --copied <path,...>: ignored files
+//                                        the run copies in, such as .env, which cleanup may delete)
+//   node ledger.ts live <id> [--<field> <value>...] --dir …            (process: records start time
+//                                                                       and command; dir: writes a
+//                                                                       .bfw-owned marker)
+//   node ledger.ts kept <id> --reason <why> --dir …
+//   node ledger.ts released <id> --dir …
+//   node ledger.ts list [--json] --dir …
+//   node ledger.ts reconcile [--repo <path>] [--json] --dir …        compare with what exists
+//   node ledger.ts cleanup [--apply] [--include-remote] [--json] --dir …   dry run without --apply
+//   node ledger.ts audit [--repo <path>] [--json] --dir …            exit 1 if anything is left
+//
+// The ledger is <dir>/ledger.jsonl, one JSON event per line, only ever appended to, so writers
+// in several processes never overwrite each other. The run id is the folder's name. Orphans are
+// worktrees and branches named bfw/<run>/… that the ledger doesn't hold: reported, never touched.
+// git, gh and claude run as $BFW_GIT, $BFW_GH and $BFW_CLAUDE when set.
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+
+const KINDS: Record<string, string[]> = {
+  process: ["pid"],
+  worktree: ["repo", "path", "branch"],
+  branch: ["repo", "name"],
+  "remote-branch": ["repo", "remote", "name"],
+  pr: ["repo", "number"],
+  "claude-data": ["path"],
+  dir: ["path"],
+  "cloud-session": ["session"],
+};
+// Cleanup order: stop writers first; purge Claude's data while its folder still exists (purge
+// finds it by the folder's real path); folders last.
+const ORDER = Object.keys(KINDS);
+const FLAGS = new Set(["apply", "include-remote", "json", "help"]);
+const DONE = new Set(["released", "gone"]);
+const MARKER = ".bfw-owned";
+// Ignored folders and files that a build or install recreates, matched by name anywhere in a
+// worktree. A repo adds its own under "## Rebuildable" in BRUTE_FORCE_WALL.md.
+const REBUILDABLE = ["node_modules", "dist", "build", "out", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".gradle", "coverage", ".DS_Store"];
+
+type Rec = { id: string; kind: string; state: string; reason?: string; error?: string; [field: string]: unknown };
+type Event = { op: "plan" | "state" | "update"; id: string; at: string; kind?: string; state?: string; reason?: string; fields?: Record<string, unknown> };
+type Args = { cmd: string; pos: string[]; opts: Record<string, string>; flags: Set<string> };
+
+const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
+  plan <kind> --<field> <value>...   record a resource before creating it; prints its id
+                                     (worktree: --copied <path,...> for ignored files the run
+                                     copies in; dir: the folder must not exist yet)
+                                     kinds: ${Object.entries(KINDS).map(([k, f]) => `${k} (${f.join(", ")})`).join("; ")}
+  live <id> [--<field> <value>...]   it exists now
+  kept <id> --reason <why>           left in place on purpose
+  released <id>                      cleaned up
+  list [--json]                      every record and its state
+  reconcile [--repo <path>] [--json] compare the ledger with what exists; report orphans
+  cleanup [--apply] [--include-remote] [--json]
+                                     release what is safe; a dry run without --apply
+  audit [--repo <path>] [--json]     exit 1 if anything is still live or orphaned`;
+
+class Fail extends Error {}
+
+function main(argv: string[]): number {
+  const a = parse(argv);
+  if (a.flags.has("help") || a.cmd === "help") return out(`${USAGE}\n`);
+  const cmds: Record<string, (l: Ledger, a: Args) => number> = { plan, live, kept, released, list, reconcile, cleanup, audit };
+  const fn = cmds[a.cmd];
+  if (fn === undefined) throw new Fail(`unknown command ${JSON.stringify(a.cmd)}\n${USAGE}`);
+  if (!a.opts.dir) throw new Fail(`--dir <run folder> is required\n${USAGE}`);
+  return fn(new Ledger(resolve(a.opts.dir)), a);
+}
+
+function parse(argv: string[]): Args {
+  const pos: string[] = [];
+  const opts: Record<string, string> = {};
+  const flags = new Set<string>();
+  for (let i = 0; i < argv.length; i++) {
+    const t = argv[i]!;
+    if (!t.startsWith("--")) {
+      pos.push(t);
+      continue;
+    }
+    const key = t.slice(2);
+    if (FLAGS.has(key)) {
+      flags.add(key);
+      continue;
+    }
+    const v = argv[i + 1];
+    if (v === undefined || v === "" || v.startsWith("--")) throw new Fail(`--${key} needs a value`);
+    opts[key] = v;
+    i++;
+  }
+  return { cmd: pos.shift() ?? "", pos, opts, flags };
+}
+
+class Ledger {
+  readonly dir: string;
+  readonly run: string;
+  readonly file: string;
+  constructor(dir: string) {
+    this.dir = realOrResolved(dir);
+    this.run = basename(dir);
+    this.file = join(dir, "ledger.jsonl");
+  }
+
+  records(): Rec[] {
+    const byId = new Map<string, Rec>();
+    if (!existsSync(this.file)) return [];
+    const lines = readFileSync(this.file, "utf8").split("\n");
+    lines.forEach((line, n) => {
+      if (line.trim() === "") return;
+      let e: Event | undefined;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        // a line cut short by a crash mid-write
+      }
+      if (typeof e !== "object" || e === null || typeof e.op !== "string" || typeof e.id !== "string") {
+        process.stderr.write(`ledger: skipped unreadable line ${n + 1} of ${this.file}\n`);
+        return;
+      }
+      if (e.op === "plan" && KINDS[e.kind ?? ""] !== undefined) byId.set(e.id, { ...e.fields, id: e.id, kind: e.kind!, state: "planned" });
+      const r = byId.get(e.id);
+      if (r === undefined) return;
+      if (e.op === "update") {
+        // what a record points at is fixed when it is planned
+        const fixed = identityFields(r.kind);
+        Object.assign(r, Object.fromEntries(Object.entries(e.fields ?? {}).filter(([k]) => !fixed.has(k))));
+      }
+      if (e.op === "state") {
+        r.state = e.state!;
+        if (e.reason !== undefined) r.reason = e.reason;
+        if (e.state !== "live") delete r.error;
+      }
+    });
+    return [...byId.values()];
+  }
+
+  get(id: string): Rec {
+    const r = this.records().find(x => x.id === id);
+    if (r === undefined) throw new Fail(`no record ${id} in ${this.file}`);
+    return r;
+  }
+
+  append(e: Omit<Event, "at">): void {
+    mkdirSync(this.dir, { recursive: true });
+    // One write per event, with O_APPEND, so concurrent writers interleave whole lines. If a
+    // crash left the last line unfinished, start on a fresh line so this one isn't glued to it.
+    const line = `${JSON.stringify({ ...e, at: new Date().toISOString() })}\n`;
+    appendFileSync(this.file, endsMidLine(this.file) ? `\n${line}` : line);
+  }
+
+  setState(r: Rec, state: string, reason?: string): void {
+    this.append({ op: "state", id: r.id, state, ...(reason === undefined ? {} : { reason }) });
+    r.state = state;
+    if (reason !== undefined) r.reason = reason;
+  }
+
+  update(r: Rec, fields: Record<string, unknown>): void {
+    this.append({ op: "update", id: r.id, fields });
+    Object.assign(r, fields);
+  }
+}
+
+// ---------- commands ----------
+
+function plan(l: Ledger, a: Args): number {
+  const kind = a.pos[0] ?? "";
+  const need = KINDS[kind];
+  if (need === undefined) throw new Fail(`unknown kind ${JSON.stringify(kind)}; kinds: ${ORDER.join(", ")}`);
+  const fields: Record<string, unknown> = { ...a.opts };
+  delete fields.dir;
+  const missing = need.filter(f => !fields[f]);
+  if (missing.length > 0) throw new Fail(`${kind} needs --${missing.join(", --")}`);
+  // Real paths, so a /tmp → /private/tmp link can't make the same folder look like two.
+  for (const f of ["repo", "path"]) if (typeof fields[f] === "string") fields[f] = realOrResolved(fields[f] as string);
+  // A dir record means "this run makes this folder, and cleanup may delete it", so the folder
+  // must not exist yet: adopting an existing one would let cleanup delete someone's files.
+  if (kind === "dir" && lexists(a.opts.path!)) throw new Fail(`${a.opts.path} already exists; a dir record is for a folder the run is about to create`);
+  const id = `${kind}-${randomBytes(4).toString("hex")}`;
+  l.append({ op: "plan", id, kind, fields });
+  return out(`${id}\n`);
+}
+
+function live(l: Ledger, a: Args): number {
+  const r = movable(l, a);
+  const fields: Record<string, unknown> = { ...a.opts };
+  delete fields.dir;
+  const fixed = Object.keys(fields).filter(k => identityFields(r.kind).has(k));
+  if (fixed.length > 0) throw new Fail(`--${fixed.join(", --")} can't change after plan; plan a new record instead`);
+  if (r.kind === "process") {
+    const who = identity(Number(r.pid));
+    if (who === undefined) throw new Fail(`process ${r.pid} is not running`);
+    if (who === UNVERIFIABLE) process.stderr.write(`ledger: ps is unavailable here, so process ${r.pid} is recorded without its start time; cleanup will refuse to signal it\n`);
+    else Object.assign(fields, who);
+  }
+  if (r.kind === "dir") {
+    const st = lexists(String(r.path)) ? lstatSync(String(r.path)) : undefined;
+    if (st === undefined || !st.isDirectory()) throw new Fail(`${r.path} is not a folder${st?.isSymbolicLink() ? " (it is a link)" : ""}; no marker written`);
+    const marker = join(String(r.path), MARKER);
+    const owner = existsSync(marker) ? readFileSync(marker, "utf8").trim() : undefined;
+    if (owner === undefined) writeFileSync(marker, `${l.dir}\n`);
+    else if (owner !== l.dir) process.stderr.write(`ledger: ${r.path} belongs to run ${owner}; no marker written\n`);
+  }
+  if (Object.keys(fields).length > 0) l.update(r, fields);
+  l.setState(r, "live");
+  return 0;
+}
+
+function kept(l: Ledger, a: Args): number {
+  const r = movable(l, a);
+  if (!a.opts.reason) throw new Fail("kept needs --reason");
+  l.setState(r, "kept", a.opts.reason);
+  return 0;
+}
+
+function released(l: Ledger, a: Args): number {
+  l.setState(movable(l, a), "released");
+  return 0;
+}
+
+function movable(l: Ledger, a: Args): Rec {
+  const r = l.get(a.pos[0] ?? "");
+  if (DONE.has(r.state)) throw new Fail(`${r.id} is ${r.state}; it can't change state again`);
+  return r;
+}
+
+function list(l: Ledger, a: Args): number {
+  const rs = l.records();
+  if (a.flags.has("json")) return out(`${JSON.stringify(rs, null, 2)}\n`);
+  return out(rs.map(r => `${r.id}\t${r.state}\t${describe(r)}${r.reason ? `\t(${r.reason})` : ""}${r.error ? `\terror: ${r.error}` : ""}\n`).join(""));
+}
+
+type Report = { changes: Array<{ id: string; from: string; to: string }>; dirty: string[]; orphans: Array<Record<string, string>> };
+type Compared = Report & { records: Rec[] };
+
+function reconcile(l: Ledger, a: Args): number {
+  const { records: _, ...rep } = compare(l, a.opts.repo, true);
+  if (a.flags.has("json")) return out(`${JSON.stringify(rep, null, 2)}\n`);
+  return out(
+    [
+      ...rep.changes.map(c => `${c.id}: ${c.from} → ${c.to}\n`),
+      ...rep.dirty.map(id => `${id}: worktree has uncommitted changes\n`),
+      ...rep.orphans.map(o => `orphan (not in the ledger, left alone): ${o.kind} ${o.branch ?? o.name} ${o.path ?? ""}\n`),
+    ].join("") || "ledger matches what exists\n",
+  );
+}
+
+// Brings planned/live records in line with what exists (in the ledger only when write is set),
+// and lists the dirty worktrees and the orphans. The records come back with their new states.
+function compare(l: Ledger, repo: string | undefined, write: boolean): Compared {
+  const rs = l.records();
+  const rep: Compared = { changes: [], dirty: [], orphans: [], records: rs };
+  for (const r of rs) {
+    if (r.state !== "planned" && r.state !== "live") continue;
+    const there = exists(r);
+    const to = there === true && r.state === "planned" ? "live" : there === false && r.state === "live" ? "gone" : undefined;
+    if (to !== undefined) {
+      rep.changes.push({ id: r.id, from: r.state, to });
+      if (write) l.setState(r, to);
+      else r.state = to;
+    }
+    if (r.kind === "worktree" && there === true && dirty(String(r.path))) rep.dirty.push(r.id);
+  }
+  const repos = new Set(rs.filter(r => typeof r.repo === "string").map(r => String(r.repo)));
+  if (repo !== undefined) repos.add(realOrResolved(repo));
+  const known = new Set(rs.flatMap(r => (r.kind === "worktree" ? [String(r.branch)] : r.kind === "branch" ? [String(r.name)] : [])));
+  const prefix = `bfw/${l.run}/`;
+  for (const rp of repos) {
+    const seen = new Set<string>();
+    for (const w of worktrees(rp)) {
+      if (!w.branch?.startsWith(prefix)) continue;
+      seen.add(w.branch);
+      if (!known.has(w.branch)) rep.orphans.push({ kind: "worktree", repo: rp, path: w.path, branch: w.branch });
+    }
+    const refs = git(rp, "for-each-ref", "--format=%(refname:short)", `refs/heads/${prefix}`);
+    for (const b of refs.code === 0 ? refs.out.split("\n").filter(Boolean) : []) {
+      if (!known.has(b) && !seen.has(b)) rep.orphans.push({ kind: "branch", repo: rp, name: b });
+    }
+  }
+  return rep;
+}
+
+type Action = { id: string; kind: string; what: string; result: "released" | "kept" | "gone" | "error" | "manual" | "skipped" | "would"; detail?: string };
+
+function cleanup(l: Ledger, a: Args): number {
+  const apply = a.flags.has("apply");
+  const remote = a.flags.has("include-remote");
+  const rs = compare(l, undefined, apply).records.filter(r => r.state === "planned" || r.state === "live");
+  rs.sort((x, y) => ORDER.indexOf(x.kind) - ORDER.indexOf(y.kind));
+  const actions: Action[] = [];
+  const pruned = new Set<string>();
+  for (const r of rs) {
+    const act = (what: string, result: Action["result"], detail?: string) => actions.push({ id: r.id, kind: r.kind, what, result, ...(detail ? { detail } : {}) });
+    if (r.state === "planned") {
+      // reconcile found nothing there: it was never created
+      if (apply) l.setState(r, "gone");
+      act(`never created ${describe(r)}`, apply ? "gone" : "would");
+      continue;
+    }
+    if (r.kind === "cloud-session") {
+      act(`archive cloud session ${String(r.session)} in the app or at https://claude.ai/code/${String(r.session)}`, "manual");
+      continue;
+    }
+    if ((r.kind === "remote-branch" || r.kind === "pr") && !remote) {
+      act(`${describe(r)}: needs --include-remote`, "skipped");
+      continue;
+    }
+    if (!apply) {
+      act(plannedAction(r), "would");
+      continue;
+    }
+    const res = release(l, r);
+    if (res.result === "error") {
+      if (r.error !== res.detail) l.update(r, { error: res.detail }); // a repeat run adds nothing
+      if (r.kind === "worktree") pruned.add(String(r.repo));
+    } else {
+      if (r.kind === "worktree") pruned.add(String(r.repo));
+      l.setState(r, res.result, res.result === "kept" ? res.detail : undefined);
+    }
+    act(res.what, res.result, res.detail);
+  }
+  for (const rp of pruned) git(rp, "worktree", "prune");
+  const errors = actions.filter(x => x.result === "error").length;
+  if (a.flags.has("json")) out(`${JSON.stringify({ apply, actions, errors }, null, 2)}\n`);
+  else {
+    const head = apply ? "" : "dry run: nothing changed; run with --apply to do this\n";
+    out(head + (actions.map(x => `${x.result}\t${x.what}${x.detail ? ` (${x.detail})` : ""}\n`).join("") || "nothing to clean up\n"));
+  }
+  return errors > 0 ? 1 : 0;
+}
+
+function plannedAction(r: Rec): string {
+  const verbs: Record<string, string> = {
+    process: "stop",
+    worktree: "remove (if clean)",
+    branch: "delete (if merged)",
+    "remote-branch": "delete (if merged)",
+    pr: "close",
+    dir: "delete (if ours)",
+    "claude-data": "purge",
+  };
+  return `${verbs[r.kind]} ${describe(r)}`;
+}
+
+function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; detail?: string } {
+  const what = `${plannedAction(r)}`;
+  const failed = (cmd: { err: string; out: string }) => ({ what, result: "error" as const, detail: (cmd.err || cmd.out).trim().split("\n")[0] });
+  switch (r.kind) {
+    case "process": {
+      const pid = Number(r.pid);
+      const now = identity(pid);
+      if (r.started === undefined) return { what, result: "error", detail: "recorded without its start time (ps was unavailable at live), so it can't be checked: stop it yourself, then run released on it" };
+      if (now === UNVERIFIABLE) return { what, result: "error", detail: "can't check that this pid is still the recorded process (ps is unavailable, e.g. in the sandbox); run cleanup where ps works" };
+      if (now === undefined || now.started !== r.started || now.command !== r.command) return { what, result: "gone", detail: "not running, or its pid now belongs to another process" };
+      stop(pid);
+      return { what, result: "released" };
+    }
+    case "worktree": {
+      const w = worktrees(String(r.repo)).find(x => samePath(x.path, String(r.path)));
+      if (w === undefined) return { what, result: "gone" };
+      if (w.branch !== r.branch) return { what, result: "kept", detail: `not ours: on ${w.branch ?? "a detached HEAD"}, not ${String(r.branch)}` };
+      if (dirty(String(r.path))) return { what, result: "kept", detail: "uncommitted changes" };
+      // git counts ignored files as clean, and `git worktree remove` deletes them with the rest.
+      const precious = ignoredWork(r);
+      if (precious === undefined) return failed({ err: "couldn't list the worktree's ignored files", out: "" });
+      if (precious.length > 0) {
+        const named = precious.slice(0, 5).join(", ") + (precious.length > 5 ? ` and ${precious.length - 5} more` : "");
+        return { what, result: "kept", detail: `ignored files that aren't rebuildable: ${named}` };
+      }
+      const c = git(String(r.repo), "worktree", "remove", String(r.path));
+      return c.code === 0 ? { what, result: "released" } : failed(c);
+    }
+    case "branch": {
+      const c = git(String(r.repo), "branch", "-d", String(r.name));
+      if (c.code === 0) return { what, result: "released" };
+      if (/not fully merged/.test(c.err)) return { what, result: "kept", detail: "unmerged" };
+      if (/checked out|used by worktree/.test(c.err)) return { what, result: "kept", detail: "checked out in a worktree" };
+      return failed(c);
+    }
+    case "remote-branch": {
+      const repo = String(r.repo);
+      const ls = git(repo, "ls-remote", String(r.remote), `refs/heads/${r.name}`);
+      if (ls.code !== 0) return failed(ls);
+      const sha = ls.out.split(/\s/)[0];
+      if (!sha) return { what, result: "gone" };
+      const f = git(repo, "fetch", "-q", String(r.remote), `refs/heads/${r.name}`);
+      if (f.code !== 0) return failed(f);
+      if (git(repo, "merge-base", "--is-ancestor", sha, "HEAD").code !== 0) return { what, result: "kept", detail: "unmerged" };
+      const d = git(repo, "push", "-q", String(r.remote), "--delete", String(r.name));
+      return d.code === 0 ? { what, result: "released" } : failed(d);
+    }
+    case "pr": {
+      const c = run(process.env.BFW_GH || "gh", ["pr", "close", String(r.number)], String(r.repo));
+      return c.code === 0 ? { what, result: "released" } : failed(c);
+    }
+    case "dir": {
+      const path = String(r.path);
+      if (!existsSync(path)) return { what, result: "gone" };
+      const marker = join(path, MARKER);
+      const owner = existsSync(marker) ? readFileSync(marker, "utf8").trim() : undefined;
+      if (owner !== l.dir || lstatSync(path).isSymbolicLink()) return { what, result: "kept", detail: `not ours (marker: ${owner ?? "none"})` };
+      rmSync(path, { recursive: true, force: true });
+      return { what, result: "released" };
+    }
+    case "claude-data": {
+      const c = run(process.env.BFW_CLAUDE || "claude", ["purge", "-y", String(r.path)]);
+      if (c.code !== 0) return failed(c);
+      // purge leaves Claude Code's temp folder for the path (task output, a session's started
+      // marker). Its name is the path with every character but letters, digits and - made -.
+      const tmp = join(claudeTmp(), String(r.path).replace(/[^A-Za-z0-9-]/g, "-"));
+      if (String(r.path).startsWith("/") && existsSync(tmp)) rmSync(tmp, { recursive: true, force: true });
+      return { what, result: "released" };
+    }
+  }
+  return { what, result: "skipped" };
+}
+
+function audit(l: Ledger, a: Args): number {
+  const rep = compare(l, a.opts.repo, false);
+  const left = rep.records.filter(r => r.state === "planned" || r.state === "live" || (r.state === "kept" && !r.reason));
+  const ok = left.length === 0 && rep.orphans.length === 0;
+  if (a.flags.has("json")) out(`${JSON.stringify({ ok, left, orphans: rep.orphans }, null, 2)}\n`);
+  else
+    out(
+      ok
+        ? "audit: nothing left behind\n"
+        : [...left.map(r => `left: ${r.id} ${r.state} ${describe(r)}\n`), ...rep.orphans.map(o => `orphan: ${o.kind} ${o.branch ?? o.name} ${o.path ?? ""}\n`)].join(""),
+    );
+  return ok ? 0 : 1;
+}
+
+// ---------- what exists ----------
+
+function exists(r: Rec): boolean | undefined {
+  switch (r.kind) {
+    case "process": {
+      const now = identity(Number(r.pid));
+      if (now === undefined) return false;
+      if (now === UNVERIFIABLE) return r.state === "planned" ? true : undefined;
+      if (r.started === undefined) return true; // planned: nothing to compare yet
+      return now.started === r.started && now.command === r.command;
+    }
+    case "worktree":
+      return worktrees(String(r.repo)).some(w => samePath(w.path, String(r.path)));
+    case "branch":
+      return git(String(r.repo), "rev-parse", "--verify", "--quiet", `refs/heads/${r.name}`).code === 0;
+    case "dir":
+      return existsSync(String(r.path));
+  }
+  return undefined; // remote branches, prs, claude data, cloud sessions: not checked offline
+}
+
+const UNVERIFIABLE = "unverifiable";
+
+// Start time and command line; undefined if the pid isn't a live process (zombies count as gone);
+// UNVERIFIABLE if it is alive but ps can't be run (the macOS sandbox blocks it).
+function identity(pid: number): { started: string; command: string } | undefined | typeof UNVERIFIABLE {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EPERM") return undefined;
+  }
+  const st = run("ps", ["-o", "stat=", "-p", String(pid)]);
+  if (st.code === 127 || /not permitted/i.test(st.err)) return UNVERIFIABLE;
+  if (st.code !== 0 || st.out.trim() === "" || st.out.trim().startsWith("Z")) return undefined;
+  const started = run("ps", ["-o", "lstart=", "-p", String(pid)]).out.trim();
+  const command = run("ps", ["-o", "command=", "-p", String(pid)]).out.trim();
+  return started && command ? { started, command } : undefined;
+}
+
+function stop(pid: number): void {
+  const grace = Number(process.env.BFW_GRACE_MS) || 5000;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const until = Date.now() + grace;
+  while (Date.now() < until) {
+    if (identity(pid) === undefined) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // already gone
+  }
+}
+
+function worktrees(repo: string): Array<{ path: string; branch?: string }> {
+  const c = git(repo, "worktree", "list", "--porcelain");
+  if (c.code !== 0) return [];
+  return c.out
+    .split("\n\n")
+    .map(block => {
+      const path = /^worktree (.+)$/m.exec(block)?.[1];
+      const branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
+      return { path: path ?? "", ...(branch ? { branch } : {}) };
+    })
+    .filter(w => w.path !== "");
+}
+
+function claudeTmp(): string {
+  if (process.env.BFW_CLAUDE_TMP) return process.env.BFW_CLAUDE_TMP;
+  return `${process.platform === "darwin" ? "/private/tmp" : "/tmp"}/claude-${process.getuid?.() ?? 0}`;
+}
+
+// The real path, so a /tmp → /private/tmp link can't make one folder look like two. For a path
+// that doesn't exist yet, the real path of its nearest existing parent plus the rest.
+function realOrResolved(p: string): string {
+  const abs = resolve(p);
+  if (existsSync(abs)) return realpathSync(abs);
+  const parent = dirname(abs);
+  return parent === abs ? abs : join(realOrResolved(parent), basename(abs));
+}
+
+function lexists(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function identityFields(kind: string): Set<string> {
+  return new Set(["id", "kind", "state", ...(KINDS[kind] ?? [])]);
+}
+
+function endsMidLine(file: string): boolean {
+  if (!existsSync(file)) return false;
+  const fd = openSync(file, "r");
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return false;
+    const last = Buffer.alloc(1);
+    readSync(fd, last, 0, 1, size - 1);
+    return last[0] !== 0x0a;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function samePath(a: string, b: string): boolean {
+  const real = (p: string) => (existsSync(p) ? realpathSync(p) : p);
+  return a === b || real(a) === real(b);
+}
+
+// The worktree's ignored files that are neither rebuildable nor copied in by the run (the
+// record's comma-separated --copied paths), or undefined if git can't list them.
+function ignoredWork(r: Rec): string[] | undefined {
+  // "matching" stops at the folder an ignore rule names (node_modules/) instead of folding a
+  // folder of ignored files into one entry (config/ for config/local.sqlite).
+  const c = git(String(r.path), "status", "--porcelain", "--ignored=matching", "--untracked-files=all", "-z");
+  if (c.code !== 0) return undefined;
+  const rebuildable = new Set([...REBUILDABLE, ...repoRebuildable(String(r.repo))]);
+  const copied = new Set(String(r.copied ?? "").split(",").map(x => x.trim().replace(/^\.\//, "")).filter(Boolean));
+  return c.out
+    .split("\0")
+    .filter(e => e.startsWith("!! "))
+    .map(e => e.slice(3))
+    .filter(p => {
+      // Only the entry's own name: what an ignored folder holds is listed as the folder alone,
+      // so a file listed by itself under src/build/ was ignored for its own sake.
+      const bare = p.replace(/\/$/, "");
+      return !copied.has(bare) && !rebuildable.has(basename(bare));
+    });
+}
+
+// The list items under "## Rebuildable" in the main checkout's BRUTE_FORCE_WALL.md (not the
+// worktree's, which the worker could edit): lines that start with "- `name`". A name in prose
+// doesn't count, so "never list `.env`" can't make .env deletable.
+function repoRebuildable(repo: string): string[] {
+  const file = join(repo, "BRUTE_FORCE_WALL.md");
+  if (!existsSync(file)) return [];
+  const section = /^## Rebuildable[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(readFileSync(file, "utf8"))?.[1] ?? "";
+  return [...section.matchAll(/^[ \t]*[-*][ \t]+`([^`/\s][^`\s]*?)\/?`/gm)].map(m => m[1]!).filter(n => !n.includes("/"));
+}
+
+function dirty(path: string): boolean {
+  const c = git(path, "status", "--porcelain");
+  return c.code !== 0 || c.out.trim() !== "";
+}
+
+function describe(r: Rec): string {
+  const f = (k: string) => (r[k] === undefined ? "" : String(r[k]));
+  switch (r.kind) {
+    case "process":
+      return `process ${f("pid")} ${f("command")}`.trim();
+    case "worktree":
+      return `worktree ${f("path")} (${f("branch")})`;
+    case "branch":
+      return `branch ${f("name")}`;
+    case "remote-branch":
+      return `remote branch ${f("remote")}/${f("name")}`;
+    case "pr":
+      return `pr #${f("number")}`;
+    case "dir":
+      return `folder ${f("path")}`;
+    case "claude-data":
+      return `Claude Code data for ${f("path")}`;
+  }
+  return `${r.kind}`;
+}
+
+// ---------- processes and output ----------
+
+function git(cwd: string, ...args: string[]) {
+  return run(process.env.BFW_GIT || "git", args, cwd);
+}
+
+function run(cmd: string, args: string[], cwd?: string) {
+  const r = spawnSync(cmd, args, { cwd, encoding: "utf8" });
+  return { code: r.error ? 127 : r.status ?? 1, out: r.stdout ?? "", err: r.error ? String(r.error.message) : (r.stderr ?? "") };
+}
+
+function out(text: string): number {
+  writeSync(1, text);
+  return 0;
+}
+
+try {
+  process.exitCode = main(process.argv.slice(2));
+} catch (err) {
+  const msg = err instanceof Fail ? err.message : `ledger: ${(err as Error)?.message ?? err}`;
+  try {
+    process.stderr.write(`${msg}\n`);
+  } catch {
+    // stderr is gone too
+  }
+  process.exitCode = 1;
+}

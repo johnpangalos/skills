@@ -1,0 +1,40 @@
+// S1, S2: the setup skill names exactly the templates it ships, and the settings template
+// protects what judges a change and runs the Stop hook from the project folder.
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+
+const SETUP = new URL("../skills/setup/", import.meta.url).pathname;
+const TEMPLATES = join(SETUP, "templates");
+
+function files(dir: string, prefix = ""): string[] {
+  return readdirSync(dir).flatMap(n => (statSync(join(dir, n)).isDirectory() ? files(join(dir, n), `${prefix}${n}/`) : [`${prefix}${n}`]));
+}
+
+test("S1 SKILL.md names every template, and every template it names exists", () => {
+  const skill = readFileSync(join(SETUP, "SKILL.md"), "utf8");
+  const named = new Set([...skill.matchAll(/^\| `([^`]+)` \|/gm)].map(m => m[1]));
+  assert.deepEqual([...named].sort(), files(TEMPLATES).sort());
+});
+
+test("S1 shell templates are executable", () => {
+  for (const f of files(TEMPLATES).filter(f => f.endsWith(".sh"))) {
+    assert.ok(statSync(join(TEMPLATES, f)).mode & 0o100, `${f} is executable`);
+  }
+});
+
+test("S2 settings deny Edit and Write on the protected paths, and run the hook from the project", () => {
+  const s = JSON.parse(readFileSync(join(TEMPLATES, "settings.json"), "utf8"));
+  const deny: string[] = s.permissions.deny;
+  for (const p of ["/tests/acceptance/**", "/REVIEW.md", "/scripts/check.sh", "/.claude/hooks/**", "/.claude/settings.json"]) {
+    for (const tool of ["Edit", "Write"]) assert.ok(deny.includes(`${tool}(${p})`), `${tool}(${p}) denied`);
+  }
+  for (const c of ["git reset --hard*", "git clean *", "git branch -D *", "git worktree remove --force*", "gh pr merge *"]) {
+    assert.ok(deny.includes(`Bash(${c})`), `Bash(${c}) denied`);
+  }
+  const hook = s.hooks.Stop[0].hooks[0];
+  assert.equal(hook.type, "command");
+  assert.match(hook.command, /"\$CLAUDE_PROJECT_DIR\/\.claude\/hooks\/bfw-stop\.sh"/);
+  assert.ok(hook.timeout >= 120 && hook.timeout <= 600);
+});
