@@ -42,14 +42,17 @@ Stop hook beside what is there. Keep every existing rule and hook, and drop exac
    cheap checks and the full checks.
 2. Write `scripts/check.sh`. Run it. It must pass on the current tree and take under about
    2 minutes. If the tree fails it, stop and report: the hook would trap every session.
-3. Install the hook and merge the settings.
+3. Install the hook and merge the settings. Add `.bfw/` to `.gitignore`: a run keeps its board,
+   ledger, worker streams and worktrees there, and the driver refuses a repo that would track
+   them.
 4. Write the verify skill. Run its steps once from a clean checkout (`git worktree add` into
    `$TMPDIR`). Note what was slow or flaky, then remove the worktree.
 5. Write `REVIEW.md` and `BRUTE_FORCE_WALL.md`. For the cloud routing, note what needs secrets,
    a simulator, a local database or a browser. Under Rebuildable, list the folders in
    `.gitignore` that a build or install recreates and that the default list (in the template)
    lacks, such as a generated-code folder. Never list what holds work or secrets: `.env`, a
-   local database, notes.
+   local database, notes. Under Copy into worktrees, list the ignored files a fresh checkout
+   needs to build and test, such as `.env` or a local config file; leave it empty if none.
 6. **Prove the hook.**
    1. Break one fast test on purpose.
    2. Run `printf '{"session_id":"bfw-setup-proof"}' | CLAUDE_PROJECT_DIR=$PWD sh .claude/hooks/bfw-stop.sh`

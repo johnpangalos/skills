@@ -11,7 +11,8 @@
 //   node ledger.ts released <id> --dir …
 //   node ledger.ts list [--json] --dir …
 //   node ledger.ts reconcile [--repo <path>] [--json] --dir …        compare with what exists
-//   node ledger.ts cleanup [--apply] [--include-remote] [--json] --dir …   dry run without --apply
+//   node ledger.ts cleanup [--apply] [--include-remote] [--id <id,...>] [--json] --dir …
+//                                                                       dry run without --apply
 //   node ledger.ts audit [--repo <path>] [--json] --dir …            exit 1 if anything is left
 //
 // The ledger is <dir>/ledger.jsonl, one JSON event per line, only ever appended to, so writers
@@ -20,8 +21,8 @@
 // git, gh and claude run as $BFW_GIT, $BFW_GH and $BFW_CLAUDE when set.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { appendFileSync, closeSync, type Dirent, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 const KINDS: Record<string, string[]> = {
   process: ["pid"],
@@ -41,7 +42,7 @@ const DONE = new Set(["released", "gone"]);
 const MARKER = ".bfw-owned";
 // Ignored folders and files that a build or install recreates, matched by name anywhere in a
 // worktree. A repo adds its own under "## Rebuildable" in BRUTE_FORCE_WALL.md.
-const REBUILDABLE = ["node_modules", "dist", "build", "out", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".gradle", "coverage", ".DS_Store"];
+const REBUILDABLE = ["node_modules", "dist", "build", "out", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".gradle", "coverage", ".DS_Store", ".cc-writes"];
 
 type Rec = { id: string; kind: string; state: string; reason?: string; error?: string; [field: string]: unknown };
 type Event = { op: "plan" | "state" | "update"; id: string; at: string; kind?: string; state?: string; reason?: string; fields?: Record<string, unknown> };
@@ -57,7 +58,7 @@ const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
   released <id>                      cleaned up
   list [--json]                      every record and its state
   reconcile [--repo <path>] [--json] compare the ledger with what exists; report orphans
-  cleanup [--apply] [--include-remote] [--json]
+  cleanup [--apply] [--include-remote] [--id <id,...>] [--json]
                                      release what is safe; a dry run without --apply
   audit [--repo <path>] [--json]     exit 1 if anything is still live or orphaned`;
 
@@ -289,7 +290,11 @@ type Action = { id: string; kind: string; what: string; result: "released" | "ke
 function cleanup(l: Ledger, a: Args): number {
   const apply = a.flags.has("apply");
   const remote = a.flags.has("include-remote");
-  const rs = compare(l, undefined, apply).records.filter(r => r.state === "planned" || r.state === "live");
+  const only = a.opts.id === undefined ? undefined : new Set(a.opts.id.split(",").map(x => x.trim()));
+  // A keep cleanup decided (a dirty worktree, an unmerged branch) is tried again: its cause may
+  // be gone. A keep someone asked for with `kept --reason` stays.
+  const open = (r: Rec) => r.state === "planned" || r.state === "live" || (r.state === "kept" && r.kept_by === "cleanup");
+  const rs = compare(l, undefined, apply).records.filter(r => open(r) && (only === undefined || only.has(r.id)));
   rs.sort((x, y) => ORDER.indexOf(x.kind) - ORDER.indexOf(y.kind));
   const actions: Action[] = [];
   const pruned = new Set<string>();
@@ -319,7 +324,9 @@ function cleanup(l: Ledger, a: Args): number {
       if (r.kind === "worktree") pruned.add(String(r.repo));
     } else {
       if (r.kind === "worktree") pruned.add(String(r.repo));
-      l.setState(r, res.result, res.result === "kept" ? res.detail : undefined);
+      if (res.result === "kept" && r.kept_by !== "cleanup") l.update(r, { kept_by: "cleanup" });
+      // a repeat run that keeps it for the same reason adds nothing
+      if (res.result !== r.state || (res.result === "kept" && res.detail !== r.reason)) l.setState(r, res.result, res.result === "kept" ? res.detail : undefined);
     }
     act(res.what, res.result, res.detail);
   }
@@ -353,10 +360,11 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
     case "process": {
       const pid = Number(r.pid);
       const now = identity(pid);
+      if (now === undefined) return { what, result: "gone", detail: "not running" };
       if (r.started === undefined) return { what, result: "error", detail: "recorded without its start time (ps was unavailable at live), so it can't be checked: stop it yourself, then run released on it" };
       if (now === UNVERIFIABLE) return { what, result: "error", detail: "can't check that this pid is still the recorded process (ps is unavailable, e.g. in the sandbox); run cleanup where ps works" };
       if (now === undefined || now.started !== r.started || now.command !== r.command) return { what, result: "gone", detail: "not running, or its pid now belongs to another process" };
-      stop(pid);
+      stop(pid, r.group === "1");
       return { what, result: "released" };
     }
     case "worktree": {
@@ -473,20 +481,34 @@ function identity(pid: number): { started: string; command: string } | undefined
   return started && command ? { started, command } : undefined;
 }
 
-function stop(pid: number): void {
+// Stops a process we checked is the one recorded. With group, the process leads its own group
+// (it was started detached), and the signals go to the whole group: what it started stops too.
+// The group is signalled only after the leader was checked, and a pid can't be reused while its
+// group still has members, so the group is ours.
+function stop(pid: number, group = false): void {
   const grace = Number(process.env.BFW_GRACE_MS) || 5000;
+  const target = group ? -pid : pid;
   try {
-    process.kill(pid, "SIGTERM");
+    process.kill(target, "SIGTERM");
   } catch {
     return;
   }
+  const gone = () => {
+    if (!group) return identity(pid) === undefined;
+    try {
+      process.kill(target, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
   const until = Date.now() + grace;
   while (Date.now() < until) {
-    if (identity(pid) === undefined) return;
+    if (gone()) return;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
   try {
-    process.kill(pid, "SIGKILL");
+    process.kill(target, "SIGKILL");
   } catch {
     // already gone
   }
@@ -564,12 +586,25 @@ function ignoredWork(r: Rec): string[] | undefined {
     .split("\0")
     .filter(e => e.startsWith("!! "))
     .map(e => e.slice(3))
-    .filter(p => {
+    .flatMap(p => {
       // Only the entry's own name: what an ignored folder holds is listed as the folder alone,
       // so a file listed by itself under src/build/ was ignored for its own sake.
       const bare = p.replace(/\/$/, "");
-      return !copied.has(bare) && !rebuildable.has(basename(bare));
+      if (copied.has(bare) || rebuildable.has(basename(bare))) return [];
+      if (!p.endsWith("/")) return [p];
+      // A folder the run copied files into (config/ for config/local.json) is fine when every
+      // file in it is one of those; otherwise the files that aren't are named.
+      const inside = filesUnder(join(String(r.path), bare)).map(f => `${bare}/${f}`);
+      if (!inside.some(f => copied.has(f))) return [p];
+      return inside.filter(f => !copied.has(f));
     });
+}
+
+// Every file and link under a folder, as paths relative to it.
+function filesUnder(dir: string): string[] {
+  return (readdirSync(dir, { recursive: true, withFileTypes: true }) as Dirent[])
+    .filter(e => !e.isDirectory())
+    .map(e => relative(dir, join(e.parentPath, e.name)));
 }
 
 // The list items under "## Rebuildable" in the main checkout's BRUTE_FORCE_WALL.md (not the

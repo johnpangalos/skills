@@ -352,6 +352,26 @@ must not leave the repo or your accounts in a mess. Nine rules:
 **Phase 4: enforcement and cost.**
 
 - The guards and the commit gate in enforce mode, budgets, spawn policy and the reuse rule.
+- **The judge guard parses commands before it enforces.** In observe mode it matches patterns
+  in the command text, which logs `echo "git reset --hard"` (harmless noise) and could miss
+  forms a pattern doesn't foresee. A wrong deny in enforce mode stops a worker, so first:
+  - Split a Bash command the way the shell does: `;`, `&&`, `||`, `|`, newlines and `&` end a
+    command; quotes and backslashes group words; `#` starts a comment. Text inside quotes is
+    a word, never a command, except where a shell runs it.
+  - Follow what runs other commands: `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `env`,
+    `command`, `nohup`, `time`, `sudo`, `$(…)` and backticks. A command the guard can't read
+    (a variable as the program, `$(…)` building a git subcommand, a heredoc piped into a
+    shell) counts as a would-deny for a judged program (git, gh), with "can't read this
+    command" as the reason.
+  - Skip git's and gh's global options to find the subcommand: `-C`, `-c`, `--git-dir`,
+    `--work-tree`, `--no-pager`, `-R`/`--repo`.
+  - Normalize paths (`..`, `./`, `//`, a link to a protected folder) and compare them without
+    case where the disk ignores case.
+  - Tests: every case in `hooks/register.test.tsx`, both ways, plus a table of false positives
+    (`echo`, `grep`, `git log --grep`, commit messages, `printf`) that must not deny, and
+    evasions (`sh -c "git reset --hard"`, `eval`, `$(echo git) reset --hard`) that must.
+  - Before switching to enforce, read the `guard.jsonl` of the Phase 3 runs and the evals: no
+    would-deny may be a false positive.
 
 **Phase 5: evals, then ship.**
 
@@ -412,3 +432,71 @@ If it costs more without one of those gains, it doesn't ship.
   names the files. The driver that copies `.env` into a worktree (Phase 2) records it this way.
 - **The fixture was a three-file repo**, not `shop`; `shop` arrives with the Phase 3 evals.
 
+
+## Phase 2 results: what changed in this plan
+
+- **Branch names.** The integration branch is `bfw/<run>/main`, not `bfw/<run>`: git can't hold
+  a branch `bfw/<run>` beside branches under it. Task branches are `bfw/<run>/<task>`, made with
+  `--track` from the integration branch, so `git branch -d` deletes them once merged there
+  (without it, `-d` checks against the main checkout's HEAD and refuses).
+- **Local merge, not PRs, for local workers.** `driver merge` merges `--no-ff --no-commit` in
+  the integration worktree and commits only if both worktrees are clean, the task's head is the
+  report's `verified_sha`, and the task's `done_check` passes on the merged tree. Otherwise it
+  aborts and blocks the task, leaving the integration branch as it was. PRs come with the cloud
+  backend (Phase 3).
+- **`driver wait` and one fix round.** The lead runs `wait` in the background and is woken when
+  a task changes; nothing polls in its context. `driver fix` resumes the same worker's session
+  (`--resume`, from its stream's init line) with the review findings, once (`rounds ≤ 1`).
+- **Subagent tasks** are run by the lead with the Agent tool; their `done` report needs no sha
+  and goes straight to `merged`, since they change no code.
+- **A worker that exits before `ledger live`** (a fast one, outside the sandbox) gets its
+  process record marked `released`, not left `planned`.
+- **No `Verified:` trailer from workers.** A commit can't name its own sha, and Haiku wrote
+  `done_check@HEAD`. The report's `verified_sha`, which `merge` enforces, is the record; the
+  commit-gate mod (Phase 4) adds the trailer.
+- **The real run** (two Haiku workers on a fixture with acceptance tests seen failing first):
+  both started at once, reported in under a minute, merged, the gate and acceptance tests
+  passed, and the audit came back clean. Cost: $0.02. It found three gaps, now fixed and
+  tested:
+  - Claude Code writes `.claude/.cc-writes/` in every session's folder (ignored by the user's
+    global gitignore), which kept both worktrees. It is now in the rebuildable defaults.
+  - A record cleanup kept (dirty, unmerged, stray files) was never tried again. Cleanup and
+    `finish` now retry keeps cleanup decided itself (`kept_by: cleanup`); a keep asked for with
+    `kept --reason` stays.
+  - Workers in a worktree write auto memory to the **main checkout's** project folder
+    (`~/.claude/projects/<repo>/memory/`), which purging the worktree's path doesn't reach and
+    which is the user's own. Workers now run with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
+- **The mod, observe mode** (`hooks/register.tsx`): the `bfw_board` tool (no `init`: only the
+  driver starts a run), `/bfw status|pause|resume|budget|cleanup|abort|pane`, a pane refreshed
+  from `board.json` every 3 s, and the judge guard, which logs what it would deny to
+  `.bfw/<run>/guard.jsonl` and lets every call through. Paths are judged relative to the
+  session's folder, so the lead's own edits in the integration worktree aren't flagged.
+- **The breaking pass** (three Haiku probers: board, driver, mod) reproduced 19 failures; 18 are
+  fixed with a test each, seen failing first:
+  - `merge` took the branch, which a worker can move after its check; it now merges the
+    verified commit and blocks if the branch tip isn't it. It skipped the done_check when there
+    was nothing new to merge, and a done_check that changed files left the integration worktree
+    dirty (blocking every later merge) or crashed it; now the check always runs, changed files
+    block, and every way out but success restores the worktree.
+  - Two `start`s racing for clashing files both launched a worker. `start` now claims the task
+    on the board (under its lock) before making anything, and records the pid after (`board
+    worker`).
+  - `stop` killed the worker but not what it started. Workers lead their own process group, and
+    the ledger signals the group once it has checked the leader.
+  - `init` and `start` refuse a branch or folder that already exists (an existing
+    `bfw/<run>/main` left a half-made run; a task named `main` planned the integration branch
+    for deletion), and `main` is no longer a task id.
+  - Board: a cost so large it rounds to Infinity wrote `null` into board.json; a split sub-task
+    could pick its own backend and model.
+  - Mod: the guard missed `git -C dir …`, `gh -R repo pr merge`, paths with `..`, `./` or `//`,
+    and case variants (`review.md` on macOS); the pane crashed on a board with missing or
+    mistyped fields; `/bfw budget 0x10` meant $16; `/bfw abort` threw on output it couldn't parse.
+  - Left: the guard logs `echo "git reset --hard"` too. In observe mode that is noise, not harm;
+    Phase 4 parses commands before the guard enforces (see Build phases).
+- **Copying into worktrees.** `start` copies the git-ignored files listed under "## Copy into
+  worktrees" in the main checkout's `BRUTE_FORCE_WALL.md` (such as `.env`), keeping their mode,
+  and records them with `--copied`. Anything listed that is tracked, missing, a folder or
+  outside the repo is skipped and named. Cleanup accepts an ignored folder (`config/`) when every
+  file in it was copied in.
+- **A claim with no worker.** `start` and `fix` claim the task (`started_at`) before launching.
+  If the driver dies in between, `poll`/`wait` fail the task after 60 s, with nothing to wait for.

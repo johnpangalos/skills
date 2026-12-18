@@ -515,6 +515,31 @@ test("C10 a worktree whose ignored files are all rebuildable is removed", () => 
   assert.ok(!existsSync(w.path));
 });
 
+test("C10 Claude Code's own .claude/.cc-writes/ in a worker's worktree is rebuildable", () => {
+  const w = ignoredWorld((repo, p) => {
+    appendFileSync(join(repo, ".git", "info", "exclude"), "**/.claude/.cc-writes/\n");
+    mkdirSync(join(p, ".claude", ".cc-writes"), { recursive: true });
+    writeFileSync(join(p, ".claude", ".cc-writes", "w1"), "");
+  });
+  assert.equal(w.r.code, 0, w.r.err);
+  assert.equal(w.rec.state, "released", w.rec.reason);
+  assert.ok(!existsSync(w.path));
+});
+
+test("C10 an ignored folder holding only copied files is removed; one more file in it keeps the worktree", () => {
+  const make = (extra: boolean) => ignoredWorld((repo, p) => {
+    appendFileSync(join(repo, ".git", "info", "exclude"), "config/\n");
+    mkdirSync(join(p, "config", "deep"), { recursive: true });
+    writeFileSync(join(p, "config", "deep", "local.json"), "{}");
+    if (extra) writeFileSync(join(p, "config", "notes.txt"), "mine");
+  }, "--copied", "config/deep/local.json");
+  const clean = make(false);
+  assert.equal(clean.rec.state, "released", clean.rec.reason);
+  const kept = make(true);
+  assert.equal(kept.rec.state, "kept");
+  assert.match(kept.rec.reason, /config\/notes\.txt/);
+});
+
 test("C10 an ignored file that isn't rebuildable keeps the worktree, untouched, and names the file", () => {
   const w = ignoredWorld((_, p) => {
     mkdirSync(join(p, "node_modules"));
@@ -526,6 +551,32 @@ test("C10 an ignored file that isn't rebuildable keeps the worktree, untouched, 
   assert.match(w.rec.reason, /\.env/);
   assert.match(w.rec.reason, /local\.sqlite/);
   assert.equal(readFileSync(join(w.path, ".env"), "utf8"), "SECRET=1\n");
+});
+
+test("C11 a keep cleanup decided is tried again once its cause is gone; a repeat keep logs nothing", () => {
+  const w = ignoredWorld((_, p) => writeFileSync(join(p, ".env"), "SECRET=1\n"));
+  assert.equal(w.rec.state, "kept");
+  const lines = () => readFileSync(join(w.dir, "ledger.jsonl"), "utf8").trim().split("\n").length;
+  const before = lines();
+  assert.equal(w.run("cleanup", "--apply").code, 0);
+  assert.equal(lines(), before, "the same keep again adds no line");
+  rmSync(join(w.path, ".env"));
+  const again = w.run("cleanup", "--apply", "--id", w.rec.id);
+  assert.equal(again.code, 0, again.err);
+  assert.equal(list(w.run)[0]!.state, "released");
+  assert.ok(!existsSync(w.path));
+});
+
+test("C11 a keep asked for with kept --reason is not retried, even when named", () => {
+  const s = setUp();
+  const path = addWorktree(s.repo, s.root, "bfw/r1/t1");
+  const id = idOf(s.run("plan", "worktree", "--repo", s.repo, "--path", path, "--branch", "bfw/r1/t1"));
+  s.run("live", id);
+  assert.equal(s.run("kept", id, "--reason", "the user wants it").code, 0);
+  assert.equal(s.run("cleanup", "--apply").code, 0);
+  assert.equal(s.run("cleanup", "--apply", "--id", id).code, 0);
+  assert.equal(list(s.run)[0]!.state, "kept");
+  assert.ok(existsSync(path));
 });
 
 test("C10 the repo's BRUTE_FORCE_WALL.md adds to the rebuildable list", () => {

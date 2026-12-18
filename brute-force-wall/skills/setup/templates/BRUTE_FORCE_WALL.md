@@ -28,6 +28,16 @@ ignored folder or file of that name at any depth. Names elsewhere in this sectio
 
 {{REBUILDABLE}}
 
+## Copy into worktrees
+
+A worktree holds only what git tracks. The driver copies these git-ignored files from this
+checkout into every task's worktree when it starts (list items that start with the path in
+backticks, relative to the repo root: - `.env`: the API keys). Cleanup deletes the copies with
+the worktree. Anything listed that is tracked, missing, a folder or outside the repo is skipped,
+and the driver says so.
+
+{{COPY}}
+
 ## Protected
 
 Claude's Edit and Write tools are denied on these (`.claude/settings.json`); people edit them:
