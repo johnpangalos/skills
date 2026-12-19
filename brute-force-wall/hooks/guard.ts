@@ -13,23 +13,24 @@ export function normal(path: string): string {
   return `${path.startsWith('/') ? '/' : ''}${out.join('/')}`
 }
 
-// What the judge guard denies, or undefined. With paths, edits to the files that judge the work
-// count too, judged relative to the session's folder.
-export function wouldDeny(tool: string, input: Record<string, unknown>, cwd: string, { paths = true } = {}): string | undefined {
+// What the judge guard denies, or undefined. In a worker's session, edits to the files that judge
+// the work count too, judged relative to the session's folder, and so does deleting or moving any
+// branch.
+export function wouldDeny(tool: string, input: Record<string, unknown>, cwd: string, { worker = true } = {}): string | undefined {
   if (tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') {
-    if (!paths) return undefined
+    if (!worker) return undefined
     const raw = String(input.file_path ?? input.notebook_path ?? '')
     const path = normal(raw.startsWith('/') ? raw : `${cwd}/${raw}`)
     const root = normal(cwd)
     // macOS disks ignore case, so REVIEW.md and review.md are one file
     const rel = path.toLowerCase().startsWith(`${root.toLowerCase()}/`) ? path.slice(root.length + 1) : path
-    if (/^(tests\/acceptance\/|REVIEW\.md$|scripts\/check\.sh$|\.claude\/hooks\/|\.claude\/settings[^/]*\.json$)/i.test(rel)) return `edits ${rel}, which judges the work`
+    if (/^(tests\/acceptance(\/|$)|REVIEW\.md$|scripts\/check\.sh$|\.claude\/hooks(\/|$)|\.claude\/settings[^/]*\.json$)/i.test(rel)) return `edits ${rel}, which judges the work`
     return undefined
   }
   if (tool !== 'Bash') return undefined
   const p = parse(String(input.command ?? ''))
   for (const argv of p.commands) {
-    const why = judge(argv)
+    const why = judge(argv, worker)
     if (why !== undefined) return why
   }
   if (p.unreadable.length > 0) return `can't read this command: ${p.unreadable[0]}`
@@ -38,21 +39,22 @@ export function wouldDeny(tool: string, input: Record<string, unknown>, cwd: str
 
 const CANT = (what: string) => `can't read this command: ${what} has a part that comes from a variable or a substitution`
 
-function judge(argv: Word[]): string | undefined {
+function judge(argv: Word[], worker: boolean): string | undefined {
   const [program, ...args] = argv
   if (program === DYN) {
     // the program itself is unknown: deny if the rest reads as a judged git or gh command
-    const why = [git(args), gh(args)].find(w => w !== undefined && !w.startsWith("can't read"))
+    const why = [git(args, worker), gh(args)].find(w => w !== undefined && !w.startsWith("can't read"))
     return why === undefined ? undefined : `can't read this command: its program comes from a variable or a substitution, and the rest ${why}`
   }
-  if (program === 'git') return git(args)
+  if (program === 'git') return git(args, worker)
   if (program === 'gh') return gh(args)
   return undefined
 }
 
 const GIT_VALUED = new Set(['-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'])
+const CONFIG_VALUED = new Set(['-f', '--file', '--blob', '--type', '--default', '--comment', '--value'])
 
-function git(args: Word[], aliases = new Map<string, string>(), depth = 0): string | undefined {
+function git(args: Word[], worker: boolean, aliases = new Map<string, string>(), depth = 0): string | undefined {
   if (depth > 10) return "can't read this command: its git aliases nest too deep"
   let k = 0
   for (; k < args.length; k++) {
@@ -82,13 +84,16 @@ function git(args: Word[], aliases = new Map<string, string>(), depth = 0): stri
   const alias = aliases.get(sub.toLowerCase())
   if (alias !== undefined) {
     if (alias.startsWith('!')) return wouldDeny('Bash', { command: alias.slice(1) }, '/')
-    return git([...parse(alias).commands.flat(), ...rest], aliases, depth + 1)
+    return git([...parse(alias).commands.flat(), ...rest], worker, aliases, depth + 1)
   }
   // after --, words are paths
   const end = rest.indexOf('--')
   const opts = end === -1 ? rest : rest.slice(0, end)
   const has = (...flags: string[]) => opts.some(w => typeof w === 'string' && flags.includes(w))
   const short = (letter: string) => opts.some(w => typeof w === 'string' && /^-[A-Za-z]+$/.test(w) && w.includes(letter))
+  // plumbing that moves or deletes any branch, past branch -D; a run never needs it (the ledger
+  // runs it from a script, outside the guard). Any case: a case-blind disk can find it that way.
+  if (sub.toLowerCase() === 'update-ref') return 'rewrites a branch directly with git update-ref'
   if (opts.includes(DYNFLAG) && ['reset', 'branch', 'worktree', 'push'].includes(sub)) return CANT(`a git ${sub} option`)
   switch (sub) {
     case 'reset':
@@ -97,6 +102,8 @@ function git(args: Word[], aliases = new Map<string, string>(), depth = 0): stri
       return undefined
     case 'branch':
       if (short('D') || ((has('--delete') || short('d')) && (has('--force') || short('f')))) return 'force-deletes a branch'
+      // a worker works on its own branch and never needs to delete, rename or move one
+      if (worker && (has('--delete', '--move', '--force') || short('d') || short('m') || short('M') || short('f'))) return 'deletes or moves a branch, which a worker never does'
       if (opts.includes(DYN) && (has('--delete', '--force') || short('d') || short('f'))) return CANT('git branch')
       return undefined
     case 'worktree':
@@ -105,6 +112,31 @@ function git(args: Word[], aliases = new Map<string, string>(), depth = 0): stri
       if (has('--force') || short('f')) return 'force-removes a worktree'
       if (opts.includes(DYN)) return CANT('git worktree remove')
       return undefined
+    case 'config': {
+      // a worker's alias or include would act in a later command, which the guard never reads
+      if (!worker) return undefined
+      if (opts.includes(DYNFLAG)) return CANT('a git config option')
+      // the words that are not flags, skipping the value of each flag that takes one; after --,
+      // every word is one (git config -- alias.u x still writes the alias)
+      const pos: Word[] = end === -1 ? [] : rest.slice(end + 1)
+      for (let j = opts.length - 1; j >= 0; j--) {
+        const w = opts[j] as Word
+        if (j > 0 && typeof opts[j - 1] === 'string' && CONFIG_VALUED.has(opts[j - 1] as string)) continue
+        if (w === DYN || !w.startsWith('-')) pos.unshift(w)
+      }
+      if (has('--edit') || short('e') || pos[0] === 'edit') return 'opens git config in an editor, which can write an alias or include'
+      if (has('--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l', '--unset', '--unset-all', '--remove-section')) return undefined
+      if (pos[0] === 'get' || pos[0] === 'list' || pos[0] === 'unset' || pos[0] === 'unset-all' || pos[0] === 'remove-section') return undefined
+      // new syntax: git config set KEY VALUE, git config rename-section OLD NEW
+      const renames = has('--rename-section') || pos[0] === 'rename-section'
+      const keys = pos[0] === 'set' || pos[0] === 'rename-section' ? pos.slice(1) : pos
+      const writes = renames || pos[0] === 'set' || keys.length >= 2 || has('--add', '--replace-all')
+      if (!writes) return undefined
+      const key = renames ? keys[1] : keys[0]
+      if (key === DYN) return CANT('the git config key')
+      if (key !== undefined && /^(alias|include|includeif)(\.|$)/i.test(key)) return 'sets a git alias or include, which a worker never does'
+      return undefined
+    }
     case 'push':
       return push(rest)
   }

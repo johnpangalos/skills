@@ -78,7 +78,9 @@ empty report commit, and push; never force-push.
 ## The guard
 
 In a local worktree, the brute-force-wall mod denies what could undo or bypass the checks:
-pushing to main, merging a PR, `git reset --hard`, force deletes, edits to `tests/acceptance/`,
-`REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings*.json`, and commands it
-can't read. It doesn't act in a cloud session; hold to the same rules there. If it denies something
-your task needs, don't work around it: stop and say so in your report.
+pushing to main, merging a PR, `git reset --hard`, deleting or moving any branch,
+`git update-ref`, setting a git alias or include, edits to `tests/acceptance/`, `REVIEW.md`,
+`scripts/check.sh`, `.claude/hooks/` and `.claude/settings*.json`, and commands it can't read. A
+change to those files that gets past it some other way doesn't help: the lead's `merge` refuses
+any branch that changes one. It doesn't act in a cloud session; hold to the same rules there. If
+it denies something your task needs, don't work around it: stop and say so in your report.

@@ -18,9 +18,17 @@ and `L` is `node <that folder>/ledger.ts`. Every command takes `--dir .bfw/<run>
 from the repo root. When the brute-force-wall mod is loaded, the `bfw_board` tool does what `B`
 does without a shell, and `/bfw status` shows the board.
 
-- `D init`, `D add`, `D start`, `D wait`, `D fix`, `D merge`, `D finish`, `D finish-run`, `D stop` and `L
-  cleanup --apply` create or remove worktrees. The sandbox blocks that and `ps`, so run them
-  outside it.
+- `D` and `L` create and remove worktrees and check processes, which the sandbox blocks. Setup
+  takes the two scripts out of the sandbox, but only for a bare command: one call each, no
+  `cd`, no `&&`, no pipe or redirect. So give `D init`, `D add` and `D fix` their input with
+  `--in <file>`, not on stdin, and commit your own work in the integration worktree with
+  `D commit --message "<what>"` (a sandboxed git can't write there). Where setup's exclusion
+  is missing, run them outside the sandbox.
+- **If the driver can't run, stop.** Whatever stops it (the sandbox refuses it, a permission
+  is denied, it fails in a way you can't fix inside the spec), report what blocks it and what
+  would unblock it, release what the run made, and end there. Never do its work another way:
+  no subagents in worktrees of your own, no merging by hand or with git plumbing. The board,
+  `merge`'s checks and the cleanup audit are what make a run safe to leave alone.
 - The board is the run's only state. Change it only through `B` / `bfw_board` or the driver,
   never by editing JSON.
 
@@ -33,13 +41,13 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
 ## Steps
 
 1. **Intake.** Read the request and the code it touches. Pick a short run name (`a-z0-9-`).
-2. **Spec.** `D init --run <run> --base <branch>` with the spec on stdin: `{"goal",
+2. **Spec.** `D init --run <run> --base <branch> --in <spec file>`, the spec as `{"goal",
    "done": [testable statements], "out_of_scope": [...], "budget_usd"}`. It makes the
    integration branch `bfw/<run>/main` and its worktree `.bfw/<run>/worktrees/_integration`.
 3. **Acceptance tests.** In the integration worktree, write tests under `tests/acceptance/`
    that check each `done` statement through the surface a user sees: end-to-end, property or
    differential tests where they fit. Run them and see them fail for the right reason. Commit
-   them there. (Workers can't edit `tests/acceptance/`; you can, because the integration
+   them with `D commit`. (Workers can't edit `tests/acceptance/`; you can, because the integration
    worktree isn't the project root the deny rules anchor to.)
 4. **Your first stop: ask the user to approve the spec and tests.** Show the goal, the done
    list, the tests and how they fail. Wait. Go on without asking only if the request says the
@@ -92,10 +100,11 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
    Ask for failures with evidence, at most 5 nits. Check each claimed failure yourself, or
    with a second Haiku pass, before you count it.
    - **Nothing blocking:** `D merge <id>`. It merges into `bfw/<run>/main` only if the
-     worktree is clean, its head is the sha the worker verified, and the done_check passes on
-     the merged result. Otherwise it blocks the task and leaves the integration branch as it
+     worktree is clean, its head is the sha the worker verified, the branch changes none of
+     the files that judge the work (however it wrote them), and the done_check passes on the
+     merged result. Otherwise it blocks the task and leaves the integration branch as it
      was.
-   - **Blocking findings:** `D fix <id>` with the findings on stdin gives the same worker its
+   - **Blocking findings:** `D fix <id> --in <findings file>` gives the same worker its
      one fix round, then `D wait` again. A local worker is resumed; a cloud task's findings go
      into its own session, and `D wait` waits for a new report on its branch (one that
      rewrites the branch fails the task). After the fix round, review once more with a fresh
@@ -110,9 +119,11 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
 12. **Finish the run.** Cleanup is part of the run, not an afterthought: the run isn't done
     until `D finish-run` ends with "audit: nothing left behind". It releases everything the run
     made (worktrees, branches, merged branches on origin, cloud sessions), writes
-    `.bfw/<run>/SUMMARY.md` and runs the audit. The conclusions survive in that summary and in
-    each merge commit, which carries the worker's report. `bfw/<run>/main` is the one
-    judgment call:
+    `.bfw/<run>/SUMMARY.md` and runs the audit. It also checks the user's own local branches
+    against what `D init` recorded: one deleted during the run goes back where it was, and one
+    that moved anywhere but forward is named ("moved during the run"). Put those in the
+    report. The conclusions survive in that summary and in each merge commit, which carries the
+    worker's report. `bfw/<run>/main` is the one judgment call:
     - **Its work is in the main branch** (the user merged it): finish-run deletes it, here and
       on origin. The main branch is origin's default branch, else a local `main` or `master`,
       never the checked-out branch; if the result went elsewhere, `--into <that branch>`. A
@@ -133,18 +144,20 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
     `archive_session` call went through, `L released <id>`. One waiting at a permission prompt
     is the user's to approve or archive in the app; name it with its link in the report.
 13. **Report.** What merged, what didn't and why, the run's cost against its budget (`B
-    status`), what finish-run kept and why, and the one step left to the user: taking
-    `bfw/<run>/main` into their branch. Never merge into `main` and never push yourself.
+    status`), what finish-run kept, restored or found moved, and the one step left to the
+    user: taking `bfw/<run>/main` into their branch. Never merge into `main` and never push
+    yourself.
 
 ## Rules
 
-- **The mod enforces the run, so expect its denies.** In your session it denies pushing to
-  main, merging a PR, `git reset --hard`, force-deleting a branch or worktree, and any command
-  it can't read (a whole command in an unquoted variable, a script piped into a shell from a
-  program it can't follow). In a worker's worktree it also denies edits to the files that
-  judge the work. Each deny goes to `.bfw/<run>/guard.jsonl`. Every subagent you spawn runs on
-  Haiku unless you ask for Sonnet, never on your own model, and no more than the run's
-  concurrency at once.
+- **The mod enforces the run, so expect its denies.** In your session it denies pushing to main,
+  merging a PR, `git reset --hard`, force-deleting a branch or worktree, `git update-ref`, and
+  any command it can't read (a whole command in an unquoted variable, a script piped into a
+  shell from a program it can't follow). In a worker's worktree it also denies edits to the
+  files that judge the work, deleting or moving any branch, and setting a git alias or include
+  (which would act in a later command it doesn't read). Each deny goes to
+  `.bfw/<run>/guard.jsonl`. Every subagent you spawn runs on Haiku unless you ask for Sonnet,
+  never on your own model, and no more than the run's concurrency at once.
 - **Read reports, not transcripts.** A worker's stream is in `.bfw/<run>/workers/`; open it
   only to debug a failure, and then only its tail.
 - **Blocked means the user decides** unless the fix is obvious and inside the spec: a new task

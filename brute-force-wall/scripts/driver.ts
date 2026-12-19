@@ -2,13 +2,14 @@
 // merges their branches into the run's integration branch, and releases what they used. Every
 // worktree, branch, process and Claude data folder goes through the ledger (ledger.ts) first.
 //
-//   node driver.ts init --run <run> --base <ref> --dir .bfw/<run>   spec JSON on stdin
-//   node driver.ts add --dir …                                      tasks JSON on stdin
+//   node driver.ts init --run <run> --base <ref> --dir .bfw/<run>   spec JSON on stdin or --in
+//   node driver.ts add --dir …                                      tasks JSON on stdin or --in
+//   node driver.ts commit --message <text> --dir …  the lead's own work in the integration worktree
 //   node driver.ts start <task> --dir …       a worktree on bfw/<run>/<task>, then the worker
 //   node driver.ts poll --dir …               read finished workers' results into the board
 //   node driver.ts wait [--timeout-sec n] …   poll until a running task finishes (default 600 s)
 //   node driver.ts fix <task> --dir …         give a reviewed task's worker the findings on
-//                                             stdin: its one fix round (a local worker is
+//                                             stdin or --in: its one fix round (a local worker is
 //                                             resumed, a cloud session gets them as a message)
 //   node driver.ts merge <task> --dir …       merge into bfw/<run>/main if its done_check passes
 //   node driver.ts finish <task> --dir …      release the task's worktree, branch, data, process
@@ -21,7 +22,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { type Board, boardOp, Fail, readBoard, type Task, whyNot } from "./board.ts";
+import { type Board, boardOp, Fail, JUDGED, readBoard, type Task, whyNot } from "./board.ts";
 
 const LEDGER = new URL("./ledger.ts", import.meta.url).pathname;
 const BRIEF = new URL("../skills/worker/brief.md", import.meta.url).pathname;
@@ -35,6 +36,7 @@ const PARENT_ENV = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SUBAGEN
 const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
   init --run <run> --base <ref>   (spec JSON on stdin) the board, bfw/<run>/main and its worktree
   add                             (tasks JSON on stdin) add tasks to the board
+  commit --message <text>         commit everything in the integration worktree (your own work)
   start <task>                    start a local worker on the task
   poll                            read finished workers into the board
   wait [--timeout-sec <n>]        poll until a running task finishes, or n seconds (600) pass
@@ -48,7 +50,9 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
                                   main branch), unless --discard, the lead's call with the user's yes
   stop <task>                     stop a running worker (a cloud task: block it; you stop the session)
   attach <task> --session <id>    record the cloud session started for a cloud task
-  gate                            run scripts/check.sh on the integration worktree`;
+  gate                            run scripts/check.sh on the integration worktree
+init, add and fix also take --in <file> in place of stdin: a command with no redirect can run
+outside the sandbox through a sandbox.excludedCommands entry`;
 
 type Ctx = { dir: string; run: string; repo: string; flags: Record<string, string> };
 
@@ -70,6 +74,11 @@ function main(argv: string[]): number {
   const fn = CMDS[cmd];
   if (fn === undefined) throw new Fail(`unknown command ${JSON.stringify(cmd)}\n${USAGE}`);
   if (!flags.dir) throw new Fail(`--dir <run folder> is required\n${USAGE}`);
+  // Setup takes this script out of the sandbox for the lead's session, and a session in a
+  // worker's worktree picks that up too, so it refuses a worker here: workers carry BFW_TASK,
+  // and their working folder is under .bfw/, which they can't leave in an excluded command.
+  if (process.env.BFW_TASK !== undefined || /(^|\/)\.bfw(\/|$)/.test(realpathSync(process.cwd())))
+    throw new Fail("only the lead runs this, from the repo root: a worker reports to the lead instead");
   const repo = git(process.cwd(), "rev-parse", "--show-toplevel");
   if (repo.code !== 0) throw new Fail("run the driver from inside the repo");
   const dir = resolve(flags.dir);
@@ -77,7 +86,7 @@ function main(argv: string[]): number {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, start, attach, poll, wait, fix, merge, finish, "finish-run": finishRun, stop, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, commit, start, attach, poll, wait, fix, merge, finish, "finish-run": finishRun, stop, gate };
 
 // ---------- commands ----------
 
@@ -89,8 +98,9 @@ function init(c: Ctx): number {
   const base = c.flags.base ?? "HEAD";
   if (git(c.repo, "rev-parse", "--verify", "--quiet", `${base}^{commit}`).code !== 0) throw new Fail(`no commit ${base}`);
   notThere(c, `bfw/${c.run}/main`, join(c.dir, "worktrees", INTEGRATION));
-  out(boardOp(c.dir, "init", stdinJson()));
+  out(boardOp(c.dir, "init", inputJson(c)));
   c.dir = realpathSync(c.dir);
+  writeFileSync(join(c.dir, "branches.json"), `${JSON.stringify(localBranches(c), null, 2)}\n`);
   const branch = `bfw/${c.run}/main`;
   const path = join(c.dir, "worktrees", INTEGRATION);
   const b = ledger(c, "plan", "branch", "--repo", c.repo, "--name", branch, "--result", "yes");
@@ -104,7 +114,7 @@ function init(c: Ctx): number {
 }
 
 function add(c: Ctx): number {
-  return out(boardOp(c.dir, "add", stdinJson()));
+  return out(boardOp(c.dir, "add", inputJson(c)));
 }
 
 function start(c: Ctx, pos: string[]): number {
@@ -159,8 +169,8 @@ function fix(c: Ctx, pos: string[]): number {
   const t = task(needBoard(c), pos[0]);
   if (t.state !== "review") throw new Fail(`${t.id} is ${t.state}; only a task in review gets a fix round`);
   if (t.rounds >= 1) throw new Fail(`${t.id} already had its fix round`);
-  const findings = readFileSync(0, "utf8").trim();
-  if (findings === "") throw new Fail("put the findings to fix on stdin");
+  const findings = input(c).trim();
+  if (findings === "") throw new Fail("put the findings to fix on stdin or in --in <file>");
   if (t.backend === "cloud") return fixCloud(c, t, findings);
   const session = sessionOf(streamFile(c, t.id, 0));
   if (session === undefined) throw new Fail(`no session id in ${t.id}'s worker stream, so it can't be resumed`);
@@ -341,6 +351,14 @@ function merge(c: Ctx, pos: string[]): number {
     const tip = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).out.trim();
     if (tip !== head) return block(`its branch ${branch} is at ${tip.slice(0, 12) || "nothing"}, not the verified sha ${head.slice(0, 12)}`);
   }
+
+  // A worker never changes what judges its work, however it wrote the change (the guard only
+  // sees Edit and Write): the branch's own changes since it left the integration branch, so the
+  // lead's acceptance tests committed there since don't count. Renames count as both paths.
+  const base = git(into, "merge-base", "HEAD", head);
+  if (base.code !== 0) return block(`its head ${head.slice(0, 12)} shares no history with bfw/${c.run}/main`);
+  const touched = mustGit(into, "diff", "--name-only", "--no-renames", "-z", base.out.trim(), head).split("\0").filter(f => JUDGED.test(f));
+  if (touched.length > 0) return block(`it changes files that judge the work, which a worker never edits: ${touched.slice(0, 5).join(", ")}${touched.length > 5 ? ", …" : ""}`);
 
   // From here the integration worktree was clean, so anything in it that isn't the merge came
   // from the done_check; on every way out but success it goes back to how it was.
@@ -670,6 +688,7 @@ function finishRun(c: Ctx): number {
     if (!/^refs\/(heads|remotes)\//.test(ref)) throw new Fail(`--into ${c.flags.into} isn't a branch: name the branch the result belongs in`);
     if (/^refs\/(heads|remotes\/[^/]+)\/bfw\//.test(ref)) throw new Fail(`--into ${c.flags.into} is a run's branch, not the branch the result belongs in`);
   }
+  checkBranches(c);
   const main = `bfw/${c.run}/main`;
   const tip = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${main}`).out.trim();
   writeFileSync(join(c.dir, "SUMMARY.md"), summaryOf(board, main, tip));
@@ -712,6 +731,52 @@ function finishRun(c: Ctx): number {
   return r.code === 0 && a.code === 0 ? 0 : 1;
 }
 
+// The local branches (bfw/ ones aside) and the commit each points at, as init found them. A worker's
+// script can delete or move any of them, and the command guard can't see inside scripts.
+function localBranches(c: Ctx): Record<string, string> {
+  const refs: Record<string, string> = {};
+  for (const line of mustGit(c.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/").split("\n")) {
+    const [ref = "", sha = ""] = line.split(" ");
+    const name = ref.slice("refs/heads/".length);
+    if (name !== "" && !name.startsWith("bfw/")) refs[name] = sha;
+  }
+  return refs;
+}
+
+// finish-run's check of those branches: a deleted one goes back at its recorded commit, a moved one
+// (rewound, or not containing the recorded commit) is reported and left alone. A fast-forward or
+// no change is ordinary work. Never fails the run, and never moves a branch that still exists.
+function checkBranches(c: Ctx): void {
+  const file = join(c.dir, "branches.json");
+  if (!existsSync(file)) return;
+  // a worker with the sandbox off could have edited the record: read it as untrusted
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    recorded = undefined;
+  }
+  if (typeof recorded !== "object" || recorded === null || Array.isArray(recorded)) {
+    out(`couldn't read ${file}, so the local branches weren't checked\n`);
+    return;
+  }
+  for (const [name, sha] of Object.entries(recorded)) {
+    if (typeof sha !== "string" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) || name.startsWith("-") || git(c.repo, "check-ref-format", `refs/heads/${name}`).code !== 0) {
+      out(`skipped ${JSON.stringify(name)} in ${file}: not a branch and a commit\n`);
+      continue;
+    }
+    const now = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${name}`).out.trim();
+    if (now === sha) continue;
+    if (now === "") {
+      // update-ref with an empty old value creates the branch only if it still doesn't exist
+      const r = git(c.repo, "update-ref", `refs/heads/${name}`, sha, "");
+      out(r.code === 0 ? `restored ${name} at ${sha.slice(0, 12)}, which was deleted during the run\n` : `couldn't restore ${name} at ${sha.slice(0, 12)}: ${r.err.trim()}\n`);
+    } else if (git(c.repo, "merge-base", "--is-ancestor", sha, now).code !== 0) {
+      out(`${name} moved during the run: was ${sha.slice(0, 12)}, now ${now.slice(0, 12)}; check it\n`);
+    }
+  }
+}
+
 // The branch the run's result belongs in: origin's default branch, fetched, else a local main or
 // master; "" if there is none. Never HEAD: the checked-out branch may be anything.
 function mainBranch(c: Ctx): string {
@@ -752,6 +817,20 @@ function stop(c: Ctx, pos: string[]): number {
   out(r.out);
   out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
   return 0;
+}
+
+// The lead's own work on the integration branch (acceptance tests, fixes after the gate),
+// committed by the driver: a sandboxed git can't write a linked worktree's index, and the
+// driver runs outside the sandbox.
+function commit(c: Ctx): number {
+  needBoard(c);
+  const message = (c.flags.message ?? "").trim();
+  if (message === "") throw new Fail("commit needs --message <what the commit is>");
+  const into = join(c.dir, "worktrees", INTEGRATION);
+  mustGit(into, "add", "-A");
+  if (git(into, "diff", "--cached", "--quiet").code === 0) throw new Fail("nothing to commit in the integration worktree");
+  mustGit(into, "commit", "-q", "-m", message);
+  return out(`${mustGit(into, "rev-parse", "--short", "HEAD")} on bfw/${c.run}/main: ${message}\n`);
 }
 
 function gate(c: Ctx): number {
@@ -844,15 +923,27 @@ function task(board: Board, id: string | undefined): Task {
   return t;
 }
 
-function stdinJson(): Record<string, unknown> {
-  const raw = readFileSync(0, "utf8").trim();
+// The command's input: the file --in names, else stdin. With --in the command has no redirect,
+// so a sandbox exclusion for the driver can match it (a redirect keeps a command sandboxed).
+// The path is relative to the repo root, wherever the driver runs.
+function input(c: Ctx): string {
+  if (c.flags.in === undefined) return readFileSync(0, "utf8");
+  try {
+    return readFileSync(resolve(c.repo, c.flags.in), "utf8");
+  } catch (err) {
+    throw new Fail(`can't read --in ${c.flags.in}: ${(err as Error).message.split("\n")[0]}`);
+  }
+}
+
+function inputJson(c: Ctx): Record<string, unknown> {
+  const raw = input(c).trim();
   try {
     const v = JSON.parse(raw || "{}");
     if (typeof v === "object" && v !== null && !Array.isArray(v)) return v;
   } catch {
     // fall through
   }
-  throw new Fail("the input on stdin must be a JSON object");
+  throw new Fail("the input (stdin or --in) must be a JSON object");
 }
 
 function git(cwd: string, ...args: string[]) {

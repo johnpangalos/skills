@@ -21,19 +21,23 @@ and list it in the report.
 |---|---|---|
 | `check.sh` | `scripts/check.sh` | The repo's cheap checks: lint, typecheck, fast tests. Under about 2 minutes, since it runs every turn. Slow suites stay in CI. |
 | `stop-hook.sh` | `.claude/hooks/bfw-stop.sh` | Runs `scripts/check.sh` when Claude tries to end a turn. A failure exits 2 with the check's last 40 lines on stderr, so Claude keeps working. After 3 failures in one session it lets the turn end with a note; CI catches what gets through. It keeps its counter in `$TMPDIR`, never in the repo. With no `check.sh` it lets Claude stop. |
-| `settings.json` | merged into `.claude/settings.json` | Denies Claude's Edit and Write tools on `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings.json`. Denies `git reset --hard`, `git clean`, `git branch -D`, `git worktree remove --force`, force pushes and `gh pr merge`. Allows `mcp__claude-code-remote__archive_session`, so a finished cloud worker archives its own session without a prompt. Registers the Stop hook with a 180 s timeout. |
+| `settings.json` | merged into `.claude/settings.json` | Denies Claude's Edit and Write tools on `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings.json`. Denies `git reset --hard`, `git clean`, `git branch -D`, `git update-ref`, `git worktree remove --force`, force pushes and `gh pr merge`. Allows `mcp__claude-code-remote__archive_session`, so a finished cloud worker archives its own session without a prompt. Registers the Stop hook with a 180 s timeout. |
+| `settings.local.json` | merged into `.claude/settings.local.json` | Runs the driver and the ledger outside the sandbox (`sandbox.excludedCommands`), so a lead can create worktrees with the sandbox on, unattended too. `{{SCRIPTS}}` is the absolute path of this plugin's `scripts/` folder, two levels above this skill's base directory. The path, not a wildcard: a worker could write a script a wildcard matches. A session in a worker's worktree picks the file up too, so both scripts refuse to run for a worker (it carries `BFW_TASK` and works under `.bfw/`). The path holds the plugin's version, so run setup again after updating the plugin. |
 | `verify/SKILL.md` | `.claude/skills/verify/SKILL.md` | How to install, start and seed the app from a fresh clone with no screen, exercise a change, try one input that should fail, and keep the output. |
 | `REVIEW.md` | `REVIEW.md` | What the reviewer counts as a failure, the evidence it needs, the patterns that recur here, what CI already checks, and a cap of 5 nits. |
 | `BRUTE_FORCE_WALL.md` | `BRUTE_FORCE_WALL.md` | What holds for every run here: the checks, what must run on this machine and what can run in the cloud, the protected paths, the standing criteria. |
 | `cloud-setup.sh` | `scripts/cloud-setup.sh` | The cloud environment's setup script: installs dependencies, holds no secrets. |
 
 **Merge, never overwrite.** Into an existing `.claude/settings.json`, add the allow and deny
-rules and the Stop hook beside what is there. Keep every existing rule and hook, and drop exact duplicates.
+rules and the Stop hook beside what is there; into `.claude/settings.local.json`, the two
+excluded commands. Keep every existing rule, hook and entry, and drop exact duplicates.
 
 **Why each piece:**
 
 - **The deny rules bind tools.** A shell command that writes a protected file can still get past
-  them. That is why the Stop hook, CI and branch protection back them up.
+  them (Claude Code's sandbox, where it is on, stops most of these). That is why the driver's
+  `merge` refuses a branch that changed one, and the Stop hook, CI and branch protection back
+  them up.
 - **Writes to `.claude/` ask first.** They usually ask for your approval; that is expected.
 
 ## Steps
@@ -42,9 +46,10 @@ rules and the Stop hook beside what is there. Keep every existing rule and hook,
    cheap checks and the full checks.
 2. Write `scripts/check.sh`. Run it. It must pass on the current tree and take under about
    2 minutes. If the tree fails it, stop and report: the hook would trap every session.
-3. Install the hook and merge the settings. Add `.bfw/` to `.gitignore`: a run keeps its board,
-   ledger, worker streams and worktrees there, and the driver refuses a repo that would track
-   them.
+3. Install the hook and merge both settings files. Add `.bfw/` to `.gitignore`: a run keeps
+   its board, ledger, worker streams and worktrees there, and the driver refuses a repo that
+   would track them. Check `git check-ignore -q .claude/settings.local.json`, and add it too
+   if it isn't ignored: it holds this machine's paths.
 4. Write the verify skill. Run its steps once from a clean checkout (`git worktree add` into
    `$TMPDIR`). Note what was slow or flaky, then remove the worktree.
 5. Write `REVIEW.md` and `BRUTE_FORCE_WALL.md`. For the cloud routing, note what needs secrets,

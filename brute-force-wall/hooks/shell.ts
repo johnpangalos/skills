@@ -395,9 +395,14 @@ function expand(piece: Piece, out: Parsed, depth: number): void {
     case 'doas':
       return run(skipOptions(rest, new Set(['-u', '-g', '-h', '-p', '-C', '-D', '-r', '-t', '-U', '-T', '--user', '--group'])))
     case 'timeout':
+    case 'gtimeout':
       return run(skipOptions(rest, new Set(['-s', '-k', '--signal', '--kill-after'])).slice(1)) // the duration, then the command
     case 'stdbuf':
       return run(skipOptions(rest, new Set(['-i', '-o', '-e'])))
+    case 'ionice':
+      return run(skipOptions(rest, new Set(['-c', '-n', '-p', '-P', '-u', '--class', '--classdata'])))
+    case 'arch':
+      return run(skipOptions(rest, new Set(['-arch', '-e', '-d'])))
     case 'caffeinate':
       return run(skipOptions(rest, new Set(['-t', '-w'])))
     case 'xargs': {

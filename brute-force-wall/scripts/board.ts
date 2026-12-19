@@ -46,6 +46,11 @@ export type Board = {
 
 export class Fail extends Error {}
 
+// The files that judge a task's work, which a worker never changes: the same list the mod's guard
+// keeps Edit and Write off (hooks/guard.ts; a test holds the two together). macOS disks ignore
+// case, so the match does too.
+export const JUDGED = /^(tests\/acceptance(\/|$)|REVIEW\.md$|scripts\/check\.sh$|\.claude\/hooks(\/|$)|\.claude\/settings[^/]*\.json$)/i;
+
 const BACKENDS = new Set(["local", "cloud", "subagent"]);
 const MOVES: Record<State, State[]> = {
   todo: ["running"],

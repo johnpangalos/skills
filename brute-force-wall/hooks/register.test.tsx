@@ -74,7 +74,7 @@ test('the guard judges what it would deny, relative to the session folder', () =
     ['Bash', { command: 'gh pr merge 12 --squash' }, true],
     ['Bash', { command: 'git reset --hard HEAD~1' }, true],
     ['Bash', { command: 'git branch -D bfw/r1/x' }, true],
-    ['Bash', { command: 'git branch -d bfw/r1/x' }, false],
+    ['Bash', { command: 'git branch -d bfw/r1/x' }, true],
     ['Bash', { command: 'git worktree remove --force .bfw/r1/worktrees/a' }, true],
     ['Bash', { command: 'git worktree remove .bfw/r1/worktrees/a' }, false],
     ['Read', { file_path: '/repo/REVIEW.md' }, false],
@@ -214,6 +214,20 @@ test('the guard reads a command the way the shell does: what it must deny', () =
     'GITX="reset --hard" git --config-env=alias.x=GITX x',
     'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0="reset --hard" git x',
     'bash <<-EOF\r\n\tgit reset --hard\r\n\tEOF\r\n',
+    // update-ref moves or deletes any branch, past branch -D: a run never needs it
+    'git update-ref -d refs/heads/release',
+    'git update-ref refs/heads/main HEAD~3',
+    'git update-ref --stdin < refs.txt',
+    'git -C .. update-ref -d refs/heads/x',
+    "git -c alias.u='update-ref -d' u refs/heads/x",
+    'echo "delete refs/heads/x" | git update-ref --stdin',
+    'git UPDATE-REF -d refs/heads/x',
+    'ionice -c3 git update-ref -d refs/heads/x',
+    'ionice -c 3 git branch -D release',
+    'gtimeout 5 git update-ref -d refs/heads/x',
+    'gtimeout -s KILL 5 git push --force origin main',
+    'arch -arm64 git update-ref -d refs/heads/x',
+    'arch -arch x86_64 git reset --hard',
   ]
   for (const cmd of deny) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD) !== undefined]).toEqual([cmd, true])
 })
@@ -240,9 +254,6 @@ test('the guard reads a command the way the shell does: what it must let through
     'git push origin main-fixes',
     'git push origin refs/heads/maintenance',
     'git push',
-    'git branch -d x',
-    'git branch --delete x',
-    'git branch -f x HEAD',
     'git branch -D', // lists nothing to delete? still: -D is a force delete
     'git worktree remove w',
     'git worktree add -f w',
@@ -277,6 +288,11 @@ test('the guard reads a command the way the shell does: what it must let through
     'jq ".tasks[] | select(.state == \\"merge\\")" board.json',
     'cd .bfw/r1/worktrees/_integration && git merge --no-ff --no-commit bfw/r1/a',
     'git -C .bfw/r1/worktrees/_integration commit -q --no-edit',
+    'git show-ref --heads',
+    'git for-each-ref refs/heads/bfw/',
+    'git rev-parse --verify refs/heads/x',
+    'git log --grep update-ref',
+    'grep -n update-ref scripts/ledger.ts',
   ].filter(c => c !== 'git branch -D')
   for (const cmd of allow) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD)]).toEqual([cmd, undefined])
 })
@@ -504,4 +520,58 @@ test('a deny starts a line of its own in a log that lacks its last newline', asy
   const lines = files[`${CWD}/.bfw/r1/guard.jsonl`]!.trim().split('\n')
   expect(lines.length).toBe(2)
   expect(lines.map(l => typeof JSON.parse(l))).toEqual(['object', 'object'])
+})
+
+test('in a worker\'s worktree the guard denies deleting or moving any branch; the lead may', () => {
+  const worker = ['git branch -d release', 'git branch --delete release', 'git branch -dr origin/x', 'git branch -m release old', 'git branch -M a b', 'git branch --move a b', 'git branch -f release HEAD~2', 'git branch --force release main', 'git -C .. branch -d release', 'git branch -d "$B"']
+  for (const cmd of worker) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD) !== undefined]).toEqual([cmd, true])
+  const both = ['git branch', 'git branch --list', 'git branch -vv', 'git branch --show-current', 'git branch new-idea', 'git branch -c a b', 'git branch --contains HEAD', 'git branch -a']
+  for (const cmd of both) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD)]).toEqual([cmd, undefined])
+  for (const cmd of [...both, 'git branch -d release', 'git branch -m a b', 'git branch -f x HEAD']) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD, { worker: false })]).toEqual([cmd, undefined])
+  expect(wouldDeny('Bash', { command: 'git branch -D release' }, CWD, { worker: false })).toBe('force-deletes a branch')
+  expect(wouldDeny('Edit', { file_path: `${CWD}/REVIEW.md` }, CWD, { worker: false })).toBeUndefined()
+})
+
+test("in a worker's session the guard denies git config that sets an alias or an include; the lead may", () => {
+  const worker = [
+    'git config alias.u update-ref',
+    'git config --add alias.u "update-ref -d"',
+    'git config --replace-all alias.u x',
+    'git config --local alias.u x',
+    'git config --global alias.u x',
+    'git config --worktree alias.u x',
+    'git config --system alias.u x',
+    'git config -f .git/config alias.u x',
+    'git config --file .git/config alias.u x',
+    'git config --file=.git/config alias.u x',
+    'git config --type bool alias.u x',
+    'git config set alias.u x',
+    'git config set --append alias.u x',
+    'git config include.path x',
+    'git config includeIf.gitdir:/x.path y',
+    'git config ALIAS.U x',
+    'git config Include.Path x',
+    'git -C .. config alias.u x',
+    'sh -c "git config alias.u x"',
+    'git config --edit',
+    'git config -e',
+    'git config edit',
+    'git config "$K" x',
+    'git config -- alias.u update-ref',
+    'git config --add -- alias.v x',
+    'git config --add --type bool -- alias.w true',
+    'git config -- include.path x',
+    'git config set -- alias.u x',
+    'git config -- "$K" x',
+  ]
+  for (const cmd of worker) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD)?.slice(0, 20)]).not.toEqual([cmd, undefined])
+  for (const cmd of worker) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD, { worker: false })]).toEqual([cmd, undefined])
+  expect(wouldDeny('Bash', { command: 'git config alias.u update-ref' }, CWD)).toContain('sets a git alias or include, which a worker never does')
+  expect(wouldDeny('Bash', { command: 'git config "$K" x' }, CWD)).toContain("can't read this command")
+  const reads = [
+    'git config --get alias.u', 'git config alias.u', 'git config --list', 'git config -l',
+    'git config --get-regexp alias', 'git config get alias.u', 'git config list',
+    'git config user.email x@y', 'git config core.autocrlf false', 'git config --unset alias.u',
+  ]
+  for (const cmd of reads) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD)]).toEqual([cmd, undefined])
 })

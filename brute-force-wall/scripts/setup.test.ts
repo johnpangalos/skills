@@ -30,11 +30,18 @@ test("S2 settings deny Edit and Write on the protected paths, and run the hook f
   for (const p of ["/tests/acceptance/**", "/REVIEW.md", "/scripts/check.sh", "/.claude/hooks/**", "/.claude/settings.json"]) {
     for (const tool of ["Edit", "Write"]) assert.ok(deny.includes(`${tool}(${p})`), `${tool}(${p}) denied`);
   }
-  for (const c of ["git reset --hard*", "git clean *", "git branch -D *", "git worktree remove --force*", "gh pr merge *"]) {
+  for (const c of ["git reset --hard*", "git clean *", "git branch -D *", "git update-ref *", "git worktree remove --force*", "gh pr merge *"]) {
     assert.ok(deny.includes(`Bash(${c})`), `Bash(${c}) denied`);
   }
   const hook = s.hooks.Stop[0].hooks[0];
   assert.equal(hook.type, "command");
   assert.match(hook.command, /"\$CLAUDE_PROJECT_DIR\/\.claude\/hooks\/bfw-stop\.sh"/);
   assert.ok(hook.timeout >= 120 && hook.timeout <= 600);
+});
+
+test("S3 settings.local.json takes exactly the run's two scripts out of the sandbox, by their full path", () => {
+  const s = JSON.parse(readFileSync(join(TEMPLATES, "settings.local.json"), "utf8"));
+  // no wildcard before the script name: a worker could write a script that matches one
+  assert.deepEqual(s.sandbox.excludedCommands, ["node {{SCRIPTS}}/driver.ts *", "node {{SCRIPTS}}/ledger.ts *"]);
+  assert.deepEqual(Object.keys(s), ["sandbox"]);
 });

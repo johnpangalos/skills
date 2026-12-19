@@ -84,7 +84,7 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     const at = await place($)
     if (at === undefined) return next(e)
-    const why = wouldDeny(String(e.tool), e as unknown as Record<string, unknown>, await $.session.cwd(), { paths: at.worker })
+    const why = wouldDeny(String(e.tool), e as unknown as Record<string, unknown>, await $.session.cwd(), { worker: at.worker })
     if (why === undefined) return next(e)
     await logGuard($, at.dir, String(e.tool), why).catch(() => undefined)
     return {

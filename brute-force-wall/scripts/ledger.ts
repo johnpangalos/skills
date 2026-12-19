@@ -79,6 +79,11 @@ function main(argv: string[]): number {
   const fn = cmds[a.cmd];
   if (fn === undefined) throw new Fail(`unknown command ${JSON.stringify(a.cmd)}\n${USAGE}`);
   if (!a.opts.dir) throw new Fail(`--dir <run folder> is required\n${USAGE}`);
+  // Setup takes this script out of the sandbox for the lead's session, and a session in a
+  // worker's worktree picks that up too, so it refuses a worker here: workers carry BFW_TASK,
+  // and their working folder is under .bfw/, which they can't leave in an excluded command.
+  if (process.env.BFW_TASK !== undefined || /(^|\/)\.bfw(\/|$)/.test(realpathSync(process.cwd())))
+    throw new Fail("only the lead runs this, from the repo root: a worker reports to the lead instead");
   return fn(new Ledger(resolve(a.opts.dir)), a);
 }
 

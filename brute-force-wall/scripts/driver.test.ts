@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { JUDGED } from "./board.ts";
 
 const DRIVER = new URL("./driver.ts", import.meta.url).pathname;
 const BOARD = new URL("./board.ts", import.meta.url).pathname;
@@ -67,7 +68,7 @@ echo "{\\"type\\":\\"system\\",\\"subtype\\":\\"init\\",\\"session_id\\":\\"sess
 [ "$mode" = sleep ] && sleep 30 && mode=done
 [ "$mode" = noreport ] && exit 1
 if [ "$mode" = child ]; then sleep 60 & echo $! > "$BFW_FAKE_DIR/child.pid"; sleep 30; exit 0; fi
-if [ "$mode" = nocommit ]; then :; elif [ "$mode" = readme ]; then echo "from $BFW_TASK" > README; else mkdir -p "$BFW_TASK" && echo ok > "$BFW_TASK/done.txt"; fi
+if [ "$mode" = nocommit ]; then :; elif [ "$mode" = readme ]; then echo "from $BFW_TASK" > README; elif [ "$mode" = script ]; then sh "$BFW_FAKE_DIR/$BFW_TASK.sh" >/dev/null 2>&1; else mkdir -p "$BFW_TASK" && echo ok > "$BFW_TASK/done.txt"; fi
 git add -A >/dev/null && git commit -qm "$BFW_TASK" >/dev/null
 sha=$(git rev-parse HEAD)
 if [ "$mode" = moved ]; then echo sneaky > extra.txt && git add -A && git commit -qm extra && git checkout -q --detach "$sha"; fi
@@ -160,6 +161,16 @@ test("D1 init makes the integration branch and worktree through the ledger, and 
   const kinds = s.ledger().map(r => `${r.kind}:${r.state}`).sort();
   assert.deepEqual(kinds, ["branch:live", "worktree:live"]);
   assert.equal(s.run(["init", "--run", "r1", "--base", "main"], spec).code, 1, "a second init is refused");
+});
+
+test("D1 init records every local branch and its commit in branches.json, and leaves bfw/ branches out", () => {
+  const s = setUp();
+  const head = sh(s.repo, "git", "rev-parse", "main");
+  sh(s.repo, "git", "branch", "release");
+  sh(s.repo, "git", "branch", "feature/x");
+  sh(s.repo, "git", "branch", "bfw/old/main");
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  assert.deepEqual(JSON.parse(readFileSync(join(s.dir, "branches.json"), "utf8")), { main: head, release: head, "feature/x": head });
 });
 
 // ---------- D2, D3, D4, D5 ----------
@@ -340,6 +351,139 @@ test("D4 merge takes only the verified commit, runs the done_check even with not
     assert.match(s.task(id).reason, why, id);
     assert.equal(sh(s.integration, "git", "rev-parse", "HEAD"), head, `${id}: integration unchanged`);
     assert.equal(sh(s.integration, "git", "status", "--porcelain"), "", `${id}: integration clean`);
+  }
+});
+
+test("D4 merge blocks a branch that changes a file that judges the work, however it got there", async () => {
+  const s = initialised();
+  // what each worker does in its worktree, then commits; done_check passes for all of them
+  const work: Record<string, string> = {
+    added: "mkdir -p tests/acceptance && echo 'test(1)' > tests/acceptance/x.test.mjs",
+    nested: "mkdir -p tests/acceptance/deep/er && echo x > tests/acceptance/deep/er/y.txt",
+    cased: "mkdir -p Tests/Acceptance && echo x > Tests/Acceptance/z.test.mjs",
+    neutered: "printf 'exit 0\\n' > scripts/check.sh",
+    renamed: "git mv scripts/check.sh scripts/check-old.sh",
+    review: "echo 'anything goes' > REVIEW.md",
+    hook: "mkdir -p .claude/hooks && echo 'exit 0' > .claude/hooks/bfw-stop.sh",
+    settings: "mkdir -p .claude && echo '{}' > .claude/settings.json",
+    linked: "mkdir -p tests && ln -s /tmp tests/acceptance",
+    hooklink: "mkdir -p .claude && ln -s /tmp .claude/hooks",
+    gitlink: "mkdir -p tests && git init -q tests/acceptance && git -C tests/acceptance -c user.name=x -c user.email=x@x commit -q --allow-empty -m x && git add tests/acceptance 2>/dev/null",
+    // near misses: these merge
+    near: "mkdir -p tests docs/scripts .claude && echo x > tests/acceptance-notes.md && echo x > docs/scripts/check.sh && echo x > .claude/notes.md && echo x > REVIEW.md.bak",
+    reverted: "echo 'exit 0' > scripts/check.sh && git commit -qam weaken && git revert --no-edit HEAD >/dev/null && echo ok > reverted.txt",
+  };
+  const blocked = ["added", "nested", "cased", "neutered", "renamed", "review", "hook", "settings", "linked", "hooklink", "gitlink"];
+  s.ok(["add"], JSON.stringify({ tasks: Object.keys(work).map(id => ({ id, title: id, files: [`${id}/**`], depends_on: [], done_check: "true", backend: "local", model: "haiku" })) }));
+  for (const [id, cmd] of Object.entries(work)) {
+    s.mode(id, "script");
+    writeFileSync(join(s.fakes, `${id}.sh`), `set -e\n${cmd}\n`);
+  }
+  const ids = Object.keys(work);
+  for (let i = 0; i < ids.length; i += 3) {
+    for (const id of ids.slice(i, i + 3)) s.ok(["start", id]);
+    await settle(s, ids.slice(i, i + 3));
+  }
+  // the lead commits acceptance tests on the integration branch after the tasks branched: they
+  // are the lead's, never counted against a task
+  mkdirSync(join(s.integration, "tests", "acceptance"), { recursive: true });
+  writeFileSync(join(s.integration, "tests", "acceptance", "lead.test.mjs"), "// the lead's\n");
+  sh(s.integration, "git", "add", "-A");
+  sh(s.integration, "git", "commit", "-qm", "acceptance tests");
+  for (const id of blocked) {
+    assert.equal(s.task(id).state, "review", id);
+    const head = sh(s.integration, "git", "rev-parse", "HEAD");
+    const r = s.run(["merge", id]);
+    assert.equal(r.code, 1, `${id}: ${r.out}${r.err}`);
+    assert.equal(s.task(id).state, "blocked", id);
+    assert.match(s.task(id).reason, /judge/, id);
+    assert.equal(sh(s.integration, "git", "rev-parse", "HEAD"), head, `${id}: integration unchanged`);
+    assert.equal(sh(s.integration, "git", "status", "--porcelain"), "", `${id}: integration clean`);
+  }
+  assert.match(s.task("renamed").reason, /scripts\/check\.sh/);
+  assert.match(s.task("cased").reason, /Tests\/Acceptance\/z\.test\.mjs/);
+  for (const id of ["near", "reverted"]) {
+    const r = s.run(["merge", id]);
+    assert.equal(r.code, 0, `${id}: ${r.out}${r.err}`);
+    assert.equal(s.task(id).state, "merged", id);
+  }
+});
+
+test("D11 --in reads init's, add's and fix's input from a file, so a sandbox exclusion can match the bare command", async () => {
+  const s = setUp();
+  writeFileSync(join(s.root, "spec.json"), spec);
+  writeFileSync(join(s.repo, "tasks.json"), tasks("a"));
+  writeFileSync(join(s.repo, "findings.txt"), "the test is missing\n");
+  s.ok(["init", "--run", "r1", "--base", "main", "--in", join(s.root, "spec.json")]);
+  assert.equal(s.board().spec.goal, "two features");
+  s.ok(["add", "--in", "tasks.json"]); // relative to the repo
+  assert.equal(s.task("a").state, "todo");
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["fix", "a", "--in", "findings.txt"]);
+  mkdirSync(join(s.repo, "sub"));
+  writeFileSync(join(s.repo, "sub", "more.json"), tasks("b"));
+  const fromSub = spawnSync(process.execPath, [DRIVER, "add", "--in", "sub/more.json", "--dir", s.dir], { cwd: join(s.repo, "sub"), encoding: "utf8", env: s.env });
+  assert.equal(fromSub.status, 0, fromSub.stderr); // relative to the repo, wherever it runs
+  assert.equal(s.task("b").state, "todo");
+  assert.match(readFileSync(join(s.fakes, "calls.log"), "utf8"), /the test is missing/);
+  const missing = s.run(["add", "--in", "nope.json"]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /nope\.json/);
+});
+
+test("D12 commit commits everything in the integration worktree, and only there", () => {
+  const s = initialised();
+  mkdirSync(join(s.integration, "tests", "acceptance"), { recursive: true });
+  writeFileSync(join(s.integration, "tests", "acceptance", "a.test.mjs"), "// a\n");
+  writeFileSync(join(s.integration, "README"), "changed\n");
+  s.ok(["commit", "--message", "acceptance tests"]);
+  assert.equal(sh(s.integration, "git", "log", "-1", "--format=%s"), "acceptance tests");
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  assert.equal(sh(s.repo, "git", "rev-parse", "main"), sh(s.repo, "git", "rev-parse", "bfw/r1/main~1"), "main untouched");
+  const nothing = s.run(["commit", "--message", "again"]);
+  assert.equal(nothing.code, 1);
+  assert.match(nothing.err, /nothing to commit/);
+  writeFileSync(join(s.integration, "x.txt"), "x\n");
+  for (const args of [["commit"], ["commit", "--message", " "]]) {
+    const r = s.run(args);
+    assert.equal(r.code, 1, args.join(" "));
+    assert.match(r.err, /--message/);
+  }
+});
+
+test("D13 a worker can't run the driver or the ledger: they run outside the sandbox for the lead alone", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  const before = readFileSync(join(s.dir, "board.json"), "utf8");
+  const wt = join(s.dir, "worktrees", "a");
+  const tries: [string, string[], string, NodeJS.ProcessEnv][] = [
+    ["BFW_TASK set", [DRIVER, "merge", "a", "--dir", s.dir], s.repo, { BFW_TASK: "a" }],
+    ["BFW_TASK empty", [DRIVER, "commit", "--message", "x", "--dir", s.dir], s.repo, { BFW_TASK: "" }],
+    ["in its worktree", [DRIVER, "merge", "a", "--dir", s.dir], wt, {}],
+    ["in the run folder", [DRIVER, "commit", "--message", "x", "--dir", s.dir], s.dir, {}],
+    ["in the integration worktree", [DRIVER, "commit", "--message", "x", "--dir", s.dir], s.integration, {}],
+    ["ledger, BFW_TASK set", [LEDGER, "list", "--dir", s.dir], s.repo, { BFW_TASK: "a" }],
+    ["ledger, in its worktree", [LEDGER, "cleanup", "--apply", "--dir", s.dir], wt, {}],
+  ];
+  for (const [name, args, cwd, extra] of tries) {
+    const r = spawnSync(process.execPath, args, { cwd, encoding: "utf8", env: { ...s.env, ...extra } });
+    assert.equal(r.status, 1, name);
+    assert.match(r.stderr, /lead|repo root/, name);
+  }
+  assert.equal(readFileSync(join(s.dir, "board.json"), "utf8"), before, "the board is untouched");
+  assert.equal(s.task("a").state, "review");
+  s.ok(["merge", "a"]); // the lead, from the repo root, still can
+});
+
+test("D4 merge's judged files are the guard's", async () => {
+  // a computed path, so tsc leaves the mod's files out of the scripts' project
+  const { wouldDeny } = (await import(new URL("../hooks/guard.ts", import.meta.url).href)) as { wouldDeny: (tool: string, input: Record<string, unknown>, cwd: string) => string | undefined };
+  for (const p of ["tests/acceptance", ".claude/hooks", "tests/acceptance/a.ts", "tests/acceptance/x/y", "TESTS/ACCEPTANCE/a", "REVIEW.md", "review.md", "scripts/check.sh", ".claude/hooks/x.sh", ".claude/settings.json", ".claude/settings.local.json",
+    "tests/acceptance", "tests/acceptance-notes.md", "REVIEW.md.bak", "docs/REVIEW.md", "scripts/check.sh.orig", "docs/scripts/check.sh", ".claude/notes.md", ".claude/settings/x.json", "src/a.ts"]) {
+    assert.equal(JUDGED.test(p), wouldDeny("Write", { file_path: p }, "/r") !== undefined, p);
   }
 });
 
@@ -888,6 +1032,85 @@ function cloudInReview(s: ReturnType<typeof withOrigin>) {
   s.ok(["poll"]);
   assert.equal(s.task("c").state, "review");
 }
+
+test("F10 finish-run restores branches a worker deleted, at their recorded commits, and says so", async () => {
+  const s = setUp();
+  sh(s.repo, "git", "branch", "release");
+  sh(s.repo, "git", "branch", "feature/x");
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  const head = sh(s.repo, "git", "rev-parse", "main");
+  s.ok(["add"], tasks("a"));
+  s.mode("a", "script");
+  writeFileSync(join(s.fakes, "a.sh"), "set -e\nmkdir -p a && echo ok > a/done.txt\ngit branch -D release\ngit branch -D feature/x\n");
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  const r = s.ok(["finish-run"]);
+  assert.match(r.out, new RegExp(`restored release at ${head.slice(0, 12)}, which was deleted during the run`));
+  assert.match(r.out, new RegExp(`restored feature/x at ${head.slice(0, 12)}, which was deleted during the run`));
+  assert.equal(sh(s.repo, "git", "rev-parse", "refs/heads/release"), head);
+  assert.equal(sh(s.repo, "git", "rev-parse", "refs/heads/feature/x"), head);
+});
+
+test("F10 finish-run reports a branch a worker rewound or moved sideways, and never moves it", async () => {
+  const s = setUp();
+  sh(s.repo, "git", "commit", "--allow-empty", "-qm", "two");
+  const two = sh(s.repo, "git", "rev-parse", "main");
+  const one = sh(s.repo, "git", "rev-parse", "main~1");
+  const side = sh(s.repo, "git", "commit-tree", "main^{tree}", "-m", "unrelated");
+  sh(s.repo, "git", "branch", "release", two);
+  sh(s.repo, "git", "branch", "side", side);
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  s.ok(["add"], tasks("a"));
+  s.mode("a", "script");
+  writeFileSync(join(s.fakes, "a.sh"), "set -e\nmkdir -p a && echo ok > a/done.txt\ngit branch -f release main~1\ngit branch -f side main\n");
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  const r = s.ok(["finish-run", "--discard", "a test run"]);
+  assert.match(r.out, new RegExp(`release moved during the run: was ${two.slice(0, 12)}, now ${one.slice(0, 12)}; check it`));
+  assert.match(r.out, new RegExp(`side moved during the run: was ${side.slice(0, 12)}, now ${two.slice(0, 12)}; check it`));
+  assert.equal(sh(s.repo, "git", "rev-parse", "refs/heads/release"), one, "left where the worker put it");
+  assert.equal(sh(s.repo, "git", "rev-parse", "refs/heads/side"), two, "left where the worker put it");
+});
+
+test("F10 finish-run leaves alone a fast-forwarded branch, an unchanged one, and one created during the run", () => {
+  const s = setUp();
+  sh(s.repo, "git", "branch", "release");
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  sh(s.repo, "git", "commit", "--allow-empty", "-qm", "two");
+  sh(s.repo, "git", "branch", "-f", "release", "main");
+  sh(s.repo, "git", "branch", "made-during", "main");
+  const r = s.ok(["finish-run"]);
+  assert.doesNotMatch(r.out, /restored|moved during/);
+});
+
+test("F10 a run with no branches.json finishes as before, saying nothing about branches", () => {
+  const s = setUp();
+  sh(s.repo, "git", "branch", "release");
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  rmSync(join(s.dir, "branches.json"), { force: true });
+  sh(s.repo, "git", "branch", "-D", "release");
+  const r = s.ok(["finish-run"]);
+  assert.doesNotMatch(r.out, /restored|moved during|deleted during/);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/release"], { cwd: s.repo }).status, 1);
+});
+
+test("F10 a branches.json edited during the run never moves or deletes an existing branch, and never stops finish-run", () => {
+  const s = setUp();
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  const main = sh(s.repo, "git", "rev-parse", "main");
+  sh(s.repo, "git", "branch", main); // a branch named like a sha
+  const refs = () => sh(s.repo, "git", "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/").split("\n").filter(l => !l.startsWith("refs/heads/bfw/")).join("\n");
+  for (const record of [`{"main": "${main}", "-m": "${main}"}`, `{"-D": "${main}"}`, `{"--force": "${main}"}`, `{"x..y": "${main}"}`, `{"zz": 123}`, `{"zz": "not-a-sha"}`, "{", "null", "[]"]) {
+    const before = refs();
+    writeFileSync(join(s.dir, "branches.json"), record);
+    const r = s.run(["finish-run"]);
+    assert.equal(r.code, 0, `${record}: ${r.err}`);
+    assert.equal(refs(), before, `${record}: no branch moved, deleted or made`);
+    assert.ok(existsSync(join(s.dir, "SUMMARY.md")), record);
+  }
+});
 
 test("C11 a cloud task's fix round: the findings go into its session, and only a new report ends it", () => {
   const s = withOrigin();
