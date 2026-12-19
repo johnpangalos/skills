@@ -21,14 +21,14 @@ and list it in the report.
 |---|---|---|
 | `check.sh` | `scripts/check.sh` | The repo's cheap checks: lint, typecheck, fast tests. Under about 2 minutes, since it runs every turn. Slow suites stay in CI. |
 | `stop-hook.sh` | `.claude/hooks/bfw-stop.sh` | Runs `scripts/check.sh` when Claude tries to end a turn. A failure exits 2 with the check's last 40 lines on stderr, so Claude keeps working. After 3 failures in one session it lets the turn end with a note; CI catches what gets through. It keeps its counter in `$TMPDIR`, never in the repo. With no `check.sh` it lets Claude stop. |
-| `settings.json` | merged into `.claude/settings.json` | Denies Claude's Edit and Write tools on `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings.json`. Denies `git reset --hard`, `git clean`, `git branch -D`, `git worktree remove --force`, force pushes and `gh pr merge`. Registers the Stop hook with a 180 s timeout. |
+| `settings.json` | merged into `.claude/settings.json` | Denies Claude's Edit and Write tools on `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings.json`. Denies `git reset --hard`, `git clean`, `git branch -D`, `git worktree remove --force`, force pushes and `gh pr merge`. Allows `mcp__claude-code-remote__archive_session`, so a finished cloud worker archives its own session without a prompt. Registers the Stop hook with a 180 s timeout. |
 | `verify/SKILL.md` | `.claude/skills/verify/SKILL.md` | How to install, start and seed the app from a fresh clone with no screen, exercise a change, try one input that should fail, and keep the output. |
 | `REVIEW.md` | `REVIEW.md` | What the reviewer counts as a failure, the evidence it needs, the patterns that recur here, what CI already checks, and a cap of 5 nits. |
 | `BRUTE_FORCE_WALL.md` | `BRUTE_FORCE_WALL.md` | What holds for every run here: the checks, what must run on this machine and what can run in the cloud, the protected paths, the standing criteria. |
 | `cloud-setup.sh` | `scripts/cloud-setup.sh` | The cloud environment's setup script: installs dependencies, holds no secrets. |
 
-**Merge, never overwrite.** Into an existing `.claude/settings.json`, add the deny rules and the
-Stop hook beside what is there. Keep every existing rule and hook, and drop exact duplicates.
+**Merge, never overwrite.** Into an existing `.claude/settings.json`, add the allow and deny
+rules and the Stop hook beside what is there. Keep every existing rule and hook, and drop exact duplicates.
 
 **Why each piece:**
 
@@ -80,4 +80,6 @@ You do these, since they live on GitHub. Suggest them in the report with the exa
 
 What was installed where, the checks `scripts/check.sh` runs and how long it took, the proof
 (exit 2 on the broken test, exit 0 after), every `{{…}}` you had to guess, and the two GitHub
-settings above. Leave committing to the user.
+settings above. Leave committing to the user, and say that cloud sessions read
+`.claude/settings.json` from the pushed default branch: until it is committed and pushed there,
+a cloud worker's archive of its own session waits at a permission prompt.

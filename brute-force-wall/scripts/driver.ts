@@ -18,7 +18,7 @@
 // can't hold a branch bfw/<run> beside branches under it). The driver never pushes, opens PRs,
 // or deletes anything itself: removal is the ledger's job, with its safety checks.
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { type Board, boardOp, Fail, readBoard, type Task, whyNot } from "./board.ts";
 
@@ -39,7 +39,12 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
   wait [--timeout-sec <n>]        poll until a running task finishes, or n seconds (600) pass
   fix <task>                      (findings as text on stdin) resume the worker for its fix round
   merge <task>                    merge a reviewed task into bfw/<run>/main if its check passes
-  finish <task>                   release the task's worktree, branch, Claude data and process
+  finish <task>                   release the task's worktree, branch, Claude data and process;
+                                  for a cloud task also its merged branch on origin and its session
+  finish-run [--into <ref>] [--discard "<why>"]
+                                  release everything the run made and write SUMMARY.md; keep
+                                  bfw/<run>/main while its work isn't in <ref> (default origin's
+                                  main branch), unless --discard, the lead's call with the user's yes
   stop <task>                     stop a running worker (a cloud task: block it; you stop the session)
   attach <task> --session <id>    record the cloud session started for a cloud task
   gate                            run scripts/check.sh on the integration worktree`;
@@ -55,6 +60,7 @@ function main(argv: string[]): number {
     if (a.startsWith("--")) {
       const v = argv[i + 1];
       if (v === undefined || v.startsWith("--")) throw new Fail(`${a} needs a value`);
+      if (a.slice(2) in flags) throw new Fail(`${a} given twice`);
       flags[a.slice(2)] = v;
       i++;
     } else pos.push(a);
@@ -70,7 +76,7 @@ function main(argv: string[]): number {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, start, attach, poll, wait, fix, merge, finish, stop, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, start, attach, poll, wait, fix, merge, finish, "finish-run": finishRun, stop, gate };
 
 // ---------- commands ----------
 
@@ -86,7 +92,7 @@ function init(c: Ctx): number {
   c.dir = realpathSync(c.dir);
   const branch = `bfw/${c.run}/main`;
   const path = join(c.dir, "worktrees", INTEGRATION);
-  const b = ledger(c, "plan", "branch", "--repo", c.repo, "--name", branch);
+  const b = ledger(c, "plan", "branch", "--repo", c.repo, "--name", branch, "--result", "yes");
   mustGit(c.repo, "branch", branch, base);
   ledger(c, "live", b);
   const w = ledger(c, "plan", "worktree", "--repo", c.repo, "--path", path, "--branch", branch);
@@ -321,7 +327,9 @@ function merge(c: Ctx, pos: string[]): number {
       out(boardOp(c.dir, "move", { id: t.id, to: "merged" }));
       return out(`${t.id}: already in bfw/${c.run}/main\n`);
     }
-    mustGit(into, "commit", "-q", "--no-edit", "-m", `bfw: merge ${t.id}: ${t.title.slice(0, 60)}`);
+    // the worker's conclusion goes into git with its code
+    const body = [t.summary ?? "", ...(t.checks ?? []).map(x => `- ${x}`)].filter(Boolean).join("\n");
+    mustGit(into, "commit", "-q", "--no-edit", "-m", `bfw: merge ${t.id}: ${t.title.slice(0, 60)}`, ...(body ? ["-m", body] : []));
   } catch (err) {
     try {
       restore();
@@ -360,8 +368,14 @@ function startCloud(c: Ctx, board: Board, t: Task, branch: string): number {
     const r = ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", branch, "--into", `bfw/${c.run}/main`, "--task", t.id);
     mkdirSync(join(c.dir, "briefs"), { recursive: true });
     const file = join(c.dir, "briefs", `${t.id}.md`);
-    writeFileSync(file, briefFor(board, t, branch, CLOUD_BRIEF));
-    out(`${t.id}: ready for a cloud session. Start it with start_session (target "cloud"), the brief in ${file}, then run:\n  driver attach ${t.id} --session <its id>\n(remote branch record ${r})\n`);
+    const brief = briefFor(board, t, branch, CLOUD_BRIEF);
+    writeFileSync(file, brief);
+    const got = launchCloud(c, t, brief);
+    if ("session" in got) {
+      recordSession(c, t, got.session);
+      return out(`${t.id}: cloud session ${got.session} started (https://claude.ai/code/${got.session})\n`);
+    }
+    out(`${t.id}: claimed, but its cloud session didn't start: ${got.why}\nStart it with start_session (target "cloud") or at claude.ai/code, the brief in ${file} as its prompt, then run:\n  driver attach ${t.id} --session <its id>\n(remote branch record ${r})\n`);
     return 0;
   } catch (err) {
     boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `couldn't start: ${(err as Error).message}` });
@@ -374,11 +388,38 @@ function attach(c: Ctx, pos: string[]): number {
   const session = c.flags.session ?? "";
   if (t.backend !== "cloud") throw new Fail(`${t.id} is a ${t.backend} task, not a cloud one`);
   if (t.state !== "running") throw new Fail(`${t.id} is ${t.state}; attach the session right after start`);
+  if (t.worker) throw new Fail(`${t.id} is already attached to ${t.worker}`);
   if (!/^(session_|cse_)[A-Za-z0-9_-]{1,100}$/.test(session)) throw new Fail(`--session ${JSON.stringify(session)} isn't a cloud session id (session_… or cse_…)`);
+  recordSession(c, t, session);
+  return 0;
+}
+
+function recordSession(c: Ctx, t: Task, session: string): void {
   const id = ledger(c, "plan", "cloud-session", "--session", session, "--task", t.id);
   ledger(c, "live", id);
   out(boardOp(c.dir, "worker", { id: t.id, worker: session }));
-  return 0;
+}
+
+// Starts the task's cloud session with `claude --cloud`. That refuses to run without a terminal,
+// so it runs under script(1), which gives it a pseudo-terminal; it prints the new session's id
+// and exits. Returns the id, or why there is none.
+function launchCloud(c: Ctx, t: Task, prompt: string): { session: string } | { why: string } {
+  if (process.env.BFW_CLOUD_LAUNCH === "manual") return { why: "BFW_CLOUD_LAUNCH is manual" };
+  mkdirSync(join(c.dir, "workers"), { recursive: true });
+  const log = join(c.dir, "workers", `${t.id}.cloud.log`);
+  const argv = [process.env.BFW_CLAUDE || "claude", "--cloud", prompt, "--name", `bfw ${c.run}: ${t.id}`];
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const k of PARENT_ENV) delete env[k];
+  const quote = (a: string) => `'${a.replace(/'/g, "'\\''")}'`;
+  const args = process.platform === "darwin" ? ["-q", log, ...argv] : ["-qec", argv.map(quote).join(" "), log];
+  const r = spawnSync("script", args, { cwd: c.repo, env, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: 180_000 });
+  const text = existsSync(log) ? readFileSync(log, "utf8").replace(/\x1b\[[0-9;?<>=]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Za-z0-9]|\r|\x04/g, "") : "";
+  // a session that was created counts, even if the command then hung or failed
+  const id = /Created cloud session[^\n]*\n[\s\S]*?\b(session_[A-Za-z0-9_-]{1,100})/.exec(text)?.[1];
+  if (id !== undefined) return { session: id };
+  if (r.error) return { why: `couldn't run script: ${r.error.message}` };
+  const said = `${text}\n${r.stderr ?? ""}`.split("\n").map(l => l.trim()).filter(Boolean).slice(-2).join(" / ");
+  return { why: `claude --cloud printed no session id (exit ${r.status ?? r.signal})${said ? `: ${said}` : ""}` };
 }
 
 // Reads a running cloud task's pushed report, if there is one; returns a line if it moved.
@@ -469,7 +510,7 @@ function pushIntegration(c: Ctx): string | undefined {
   const problem = integrationProblem(c);
   if (problem !== undefined) return problem;
   if (!taskRecords(c, { id: "", branch: main } as Task).some(r => r.kind === "remote-branch")) {
-    ledger(c, "live", ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", main));
+    ledger(c, "live", ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", main, "--result", "yes"));
   }
   const p = git(c.repo, "push", "-q", "origin", `refs/heads/${main}:refs/heads/${main}`);
   return p.code === 0 ? undefined : `push failed: ${(p.err || p.out).trim().split("\n")[0]}`;
@@ -512,18 +553,96 @@ function finish(c: Ctx, pos: string[]): number {
   if (t.state === "running" || t.state === "review" || t.state === "todo") throw new Fail(`${t.id} is ${t.state}; finish it after it is merged, failed, split or blocked`);
   const ids = taskRecords(c, t).map(r => r.id);
   if (ids.length === 0) return out(`${t.id}: nothing to release\n`);
-  const r = runLedger(c, "cleanup", "--apply", "--id", ids.join(","));
+  // A cloud task's branch on origin goes only if merged; its session archives itself.
+  const r = runLedger(c, "cleanup", "--apply", ...(t.backend === "cloud" ? ["--include-remote"] : []), "--id", ids.join(","));
   out(r.out);
-  if (t.backend === "cloud") out(`${t.id}: its branch on origin goes with \`ledger cleanup --apply --include-remote\` once you agree; archive its cloud session in the app\n`);
   if (r.code !== 0) process.stderr.write(r.err);
   return r.code === 0 ? 0 : 1;
+}
+
+// The run's last step. Everything the run made goes, except bfw/<run>/main while it holds work
+// that isn't in the main branch yet: that is the run's result, and only the lead, with the
+// user's yes, throws it away (--discard). The conclusions stay in the run folder and in git.
+function finishRun(c: Ctx): number {
+  const board = needBoard(c);
+  const busy = board.tasks.filter(t => t.state === "running" || t.state === "review");
+  if (busy.length > 0) throw new Fail(`${busy.map(t => `${t.id} is ${t.state}`).join(", ")}: merge, block or fail it first`);
+  if (c.flags.discard !== undefined && !c.flags.discard.trim()) throw new Fail("--discard needs the reason");
+  if (c.flags.into !== undefined) {
+    const ref = git(c.repo, "rev-parse", "--symbolic-full-name", c.flags.into).out.trim();
+    if (!/^refs\/(heads|remotes)\//.test(ref)) throw new Fail(`--into ${c.flags.into} isn't a branch: name the branch the result belongs in`);
+    if (/^refs\/(heads|remotes\/[^/]+)\/bfw\//.test(ref)) throw new Fail(`--into ${c.flags.into} is a run's branch, not the branch the result belongs in`);
+  }
+  const main = `bfw/${c.run}/main`;
+  const tip = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${main}`).out.trim();
+  writeFileSync(join(c.dir, "SUMMARY.md"), summaryOf(board, main, tip));
+
+  // Everything but the integration branch goes through cleanup. That one is judged below against
+  // the main branch only: cleanup's own test (merged into the checked-out branch) isn't enough.
+  const isMain = (x: Record<string, string>) => (x.kind === "branch" || x.kind === "remote-branch") && x.name === main;
+  const recs = readLedger(c);
+  const rest = recs.filter(x => !isMain(x) && (x.state === "live" || x.state === "planned" || (x.state === "kept" && x.kept_by === "cleanup"))).map(x => x.id!);
+  const r = rest.length > 0 ? runLedger(c, "cleanup", "--apply", "--include-remote", "--id", rest.join(",")) : { code: 0, out: "", err: "" };
+  out(r.out);
+  if (r.code !== 0) process.stderr.write(r.err);
+  const into = c.flags.into ?? mainBranch(c);
+  const ours = recs.filter(x => isMain(x) && x.state !== "released" && x.state !== "gone");
+  if (ours.length > 0 && tip !== "") {
+    const merged = into !== "" && git(c.repo, "merge-base", "--is-ancestor", tip, into).code === 0;
+    const why = merged ? `merged into ${into}` : c.flags.discard;
+    for (const x of ours) {
+      if (why !== undefined) {
+        const d = runLedger(c, "discard", x.id!, "--sha", tip, "--reason", why);
+        out(d.code === 0 ? `released\t${main}${x.kind === "remote-branch" ? " on origin" : ""} (${why})\n` : `kept\t${main}${x.kind === "remote-branch" ? " on origin" : ""}: ${d.err.trim()}\n`);
+      } else {
+        const where = into === "" ? "no main branch found to judge it against" : `its work isn't in ${into} yet`;
+        ledger(c, "kept", x.id!, "--reason", `the run's result: ${where}`);
+        out(`kept\t${main}${x.kind === "remote-branch" ? " on origin" : ""} at ${tip.slice(0, 12)}: ${where}\n`);
+      }
+    }
+    if (why === undefined)
+      out(
+        `Take the result (merge ${main} or open a pull request from it), then run finish-run again${into === "" ? " with --into <the branch it went into>" : ""}. ` +
+          `A squash or rebase merge leaves other commits, so it never counts as merged: then finish-run --discard "squash-merged in <where>". ` +
+          `If it isn't worth keeping, finish-run --discard "<why>" with the user's yes.\n`,
+      );
+  }
+  const current = join(c.repo, ".bfw", "current");
+  if (existsSync(current) && readFileSync(current, "utf8").trim() === c.run) rmSync(current);
+  out(`summary in ${join(c.dir, "SUMMARY.md")}\n`);
+  const a = runLedger(c, "audit");
+  out(a.out);
+  return r.code === 0 && a.code === 0 ? 0 : 1;
+}
+
+// The branch the run's result belongs in: origin's default branch, fetched, else a local main or
+// master; "" if there is none. Never HEAD: the checked-out branch may be anything.
+function mainBranch(c: Ctx): string {
+  let name = "";
+  if (git(c.repo, "remote", "get-url", "origin").code === 0) {
+    // ask origin: the local origin/HEAD is a copy made at clone time, or never
+    name = /ref: refs\/heads\/(\S+)\s+HEAD/.exec(git(c.repo, "ls-remote", "--symref", "origin", "HEAD").out)?.[1] ?? "";
+  }
+  if (name !== "" && git(c.repo, "fetch", "-q", "origin", name).code === 0) return `origin/${name}`;
+  return ["main", "master"].find(b => git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${b}`).code === 0) ?? "";
+}
+
+function summaryOf(board: Board, main: string, tip: string): string {
+  const lines = [`# Run ${board.run}`, "", `Goal: ${board.spec.goal}`, "", `Result: ${main} at ${tip || "(deleted)"}`, `Cost: $${board.cost_usd ?? 0}`, "", "## Tasks", ""];
+  for (const t of board.tasks) {
+    lines.push(`- **${t.id}** (${t.backend}, ${t.state}): ${t.title}`);
+    if (t.summary) lines.push(`  ${t.summary}`);
+    if (t.verified_sha) lines.push(`  verified ${t.verified_sha}`);
+    if (t.reason) lines.push(`  reason: ${t.reason}`);
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 function stop(c: Ctx, pos: string[]): number {
   const t = task(needBoard(c), pos[0]);
   if (t.backend === "cloud" && t.state === "running") {
     out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
-    return out(`${t.id}: blocked. Its cloud session ${t.worker ?? "(not attached)"} can only be stopped in the app or at https://claude.ai/code\n`);
+    return out(`${t.id}: blocked. \`finish ${t.id}\` asks its session ${t.worker ?? "(not attached)"} to archive itself once its turn ends\n`);
   }
   if (t.state !== "running" || !t.worker) throw new Fail(`${t.id} has no running worker`);
   const proc = taskRecords(c, t).find(r => r.kind === "process" && r.pid === t.worker);
@@ -599,6 +718,10 @@ function taskRecords(c: Ctx, t: Task): Array<{ id: string; kind: string; pid?: s
     .filter(r => r.state === "live" || r.state === "planned" || (r.state === "kept" && r.kept_by === "cleanup"))
     .filter(r => (r.kind === "worktree" && r.path === path) || ((r.kind === "branch" || r.kind === "remote-branch") && r.name === (t.branch ?? `bfw/${c.run}/${t.id}`)) || (r.kind === "claude-data" && r.path === path) || ((r.kind === "process" || r.kind === "cloud-session") && r.task === t.id))
     .map(r => ({ id: r.id!, kind: r.kind!, pid: r.pid === undefined ? undefined : String(r.pid) }));
+}
+
+function readLedger(c: Ctx): Array<Record<string, string>> {
+  return JSON.parse(runLedger(c, "list", "--json").out || "[]") as Array<Record<string, string>>;
 }
 
 function ledger(c: Ctx, ...args: string[]): string {

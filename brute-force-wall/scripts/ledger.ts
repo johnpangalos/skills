@@ -52,23 +52,29 @@ const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
   plan <kind> --<field> <value>...   record a resource before creating it; prints its id
                                      (worktree: --copied <path,...> for ignored files the run
                                      copies in; remote-branch: --into <ref> it is merged into,
-                                     default HEAD; dir: the folder must not exist yet)
+                                     default HEAD; branch, remote-branch: --result yes for the
+                                     run's result, which cleanup leaves to the driver's
+                                     finish-run; dir: the folder must not exist yet)
                                      kinds: ${Object.entries(KINDS).map(([k, f]) => `${k} (${f.join(", ")})`).join("; ")}
   live <id> [--<field> <value>...]   it exists now
   kept <id> --reason <why>           left in place on purpose
   released <id>                      cleaned up
+  discard <id> --sha <sha> --reason <why>
+                                     delete a branch or remote branch even if unmerged, only
+                                     while it is still at <sha>: the lead's judgment
   list [--json]                      every record and its state
   reconcile [--repo <path>] [--json] compare the ledger with what exists; report orphans
   cleanup [--apply] [--include-remote] [--id <id,...>] [--json]
                                      release what is safe; a dry run without --apply
-  audit [--repo <path>] [--json]     exit 1 if anything is still live or orphaned`;
+  audit [--repo <path>] [--json]     exit 1 if anything is still live or orphaned, or kept
+                                     by cleanup with no reason the lead recorded`;
 
 class Fail extends Error {}
 
 function main(argv: string[]): number {
   const a = parse(argv);
   if (a.flags.has("help") || a.cmd === "help") return out(`${USAGE}\n`);
-  const cmds: Record<string, (l: Ledger, a: Args) => number> = { plan, live, kept, released, list, reconcile, cleanup, audit };
+  const cmds: Record<string, (l: Ledger, a: Args) => number> = { plan, live, kept, released, discard, list, reconcile, cleanup, audit };
   const fn = cmds[a.cmd];
   if (fn === undefined) throw new Fail(`unknown command ${JSON.stringify(a.cmd)}\n${USAGE}`);
   if (!a.opts.dir) throw new Fail(`--dir <run folder> is required\n${USAGE}`);
@@ -92,6 +98,7 @@ function parse(argv: string[]): Args {
     }
     const v = argv[i + 1];
     if (v === undefined || v === "" || v.startsWith("--")) throw new Fail(`--${key} needs a value`);
+    if (key in opts) throw new Fail(`--${key} given twice`);
     opts[key] = v;
     i++;
   }
@@ -214,8 +221,40 @@ function live(l: Ledger, a: Args): number {
 
 function kept(l: Ledger, a: Args): number {
   const r = movable(l, a);
-  if (!a.opts.reason) throw new Fail("kept needs --reason");
+  if (!a.opts.reason?.trim()) throw new Fail("kept needs --reason");
+  // the lead's own reason: cleanup leaves it alone and the audit accepts it
+  if (r.kept_by !== "lead") l.update(r, { kept_by: "lead" });
   l.setState(r, "kept", a.opts.reason);
+  return 0;
+}
+
+// Deletes a branch the lead judged, merged or not: here with update-ref's old-value check, on a
+// remote only while it is at the same commit, so nothing it didn't see goes.
+function discard(l: Ledger, a: Args): number {
+  const r = movable(l, a);
+  const sha = a.opts.sha ?? "";
+  if (!a.opts.reason?.trim()) throw new Fail("discard needs --reason");
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Fail("discard needs --sha <the full sha you judged>");
+  const repo = String(r.repo);
+  if (r.kind === "branch") {
+    const now = git(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${r.name}`).out.trim();
+    if (now === "") return l.setState(r, "gone"), 0;
+    if (now !== sha) throw new Fail(`${r.name} moved: it is at ${now}, not at ${sha}`);
+    // update-ref doesn't look at worktrees: it would pull the branch out from under one
+    if (git(repo, "worktree", "list", "--porcelain").out.split("\n").includes(`branch refs/heads/${r.name}`)) throw new Fail(`${r.name} is checked out in a worktree; remove the worktree first`);
+    const d = git(repo, "update-ref", "-d", `refs/heads/${r.name}`, sha);
+    if (d.code !== 0) throw new Fail(`couldn't delete ${r.name}: ${d.err.trim()}`);
+  } else if (r.kind === "remote-branch") {
+    const ls = git(repo, "ls-remote", String(r.remote), `refs/heads/${r.name}`);
+    if (ls.code !== 0) throw new Fail(`couldn't reach ${r.remote}: ${ls.err.trim().split("\n")[0]}`);
+    const now = ls.out.split(/\s/)[0] ?? "";
+    if (now === "") return l.setState(r, "gone"), 0;
+    if (now !== sha) throw new Fail(`${r.remote}/${r.name} moved: it is at ${now}, not at ${sha}`);
+    // the lease makes the remote refuse if the branch moved since the check
+    const d = git(repo, "push", "-q", `--force-with-lease=refs/heads/${r.name}:${sha}`, String(r.remote), `:refs/heads/${r.name}`);
+    if (d.code !== 0) throw new Fail(`couldn't delete ${r.remote}/${r.name}: ${d.err.trim().split("\n")[0]}`);
+  } else throw new Fail(`${r.id} is a ${r.kind}: discard is for branches only`);
+  l.setState(r, "released", `discarded: ${a.opts.reason}`);
   return 0;
 }
 
@@ -301,17 +340,18 @@ function cleanup(l: Ledger, a: Args): number {
   const pruned = new Set<string>();
   for (const r of rs) {
     const act = (what: string, result: Action["result"], detail?: string) => actions.push({ id: r.id, kind: r.kind, what, result, ...(detail ? { detail } : {}) });
-    if (r.state === "planned") {
-      // reconcile found nothing there: it was never created
+    if (r.state === "planned" && exists(r) === false) {
+      // reconcile found nothing there: it was never created. A remote branch, pr or session
+      // can't be seen offline, so its release checks for itself.
       if (apply) l.setState(r, "gone");
       act(`never created ${describe(r)}`, apply ? "gone" : "would");
       continue;
     }
-    if (r.kind === "cloud-session") {
-      act(`archive cloud session ${String(r.session)} in the app or at https://claude.ai/code/${String(r.session)}`, "manual");
+    if (r.result !== undefined && (r.kind === "branch" || r.kind === "remote-branch")) {
+      act(`${describe(r)}: the run's result; finish-run judges it`, "skipped");
       continue;
     }
-    if ((r.kind === "remote-branch" || r.kind === "pr") && !remote) {
+    if ((r.kind === "remote-branch" || r.kind === "pr" || r.kind === "cloud-session") && !remote) {
       act(`${describe(r)}: needs --include-remote`, "skipped");
       continue;
     }
@@ -350,6 +390,7 @@ function plannedAction(r: Rec): string {
     pr: "close",
     dir: "delete (if ours)",
     "claude-data": "purge",
+    "cloud-session": "archive",
   };
   return `${verbs[r.kind]} ${describe(r)}`;
 }
@@ -413,7 +454,8 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
       // is gone by now (the integration branch, deleted after you merged it) falls back to HEAD
       const into = r.into !== undefined && git(repo, "rev-parse", "--verify", "--quiet", `${String(r.into)}^{commit}`).code === 0 ? String(r.into) : "HEAD";
       if (git(repo, "merge-base", "--is-ancestor", work, into).code !== 0) return { what, result: "kept", detail: `unmerged into ${into}` };
-      const d = git(repo, "push", "-q", String(r.remote), "--delete", String(r.name));
+      // only the commit just judged: the remote refuses if someone pushed since
+      const d = git(repo, "push", "-q", `--force-with-lease=refs/heads/${r.name}:${sha}`, String(r.remote), `:refs/heads/${r.name}`);
       return d.code === 0 ? { what, result: "released" } : failed(d);
     }
     case "pr": {
@@ -428,6 +470,16 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
       if (owner !== l.dir || lstatSync(path).isSymbolicLink()) return { what, result: "kept", detail: `not ours (marker: ${owner ?? "none"})` };
       rmSync(path, { recursive: true, force: true });
       return { what, result: "released" };
+    }
+    case "cloud-session": {
+      // No command archives a cloud session, but the session can archive itself: its tools
+      // include archive_session. The message waits if the session is still mid-turn.
+      const session = String(r.session);
+      const ask = `bfw cleanup: this session's task is finished and its result is saved in git. Call archive_session on this session (${session}) and nothing else.`;
+      const wait = Number(process.env.BFW_ARCHIVE_TIMEOUT_SEC) || 120;
+      const c = spawnSync(process.env.BFW_CLAUDE || "claude", ["-p", ask, "--cloud", session], { encoding: "utf8", timeout: wait * 1000, killSignal: "SIGKILL" });
+      if (c.error) return { what, result: "error", detail: (c.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `the session didn't answer in ${wait}s` : c.error.message };
+      return c.status === 0 ? { what, result: "released", detail: "asked the session to archive itself" } : failed({ out: c.stdout, err: c.stderr });
     }
     case "claude-data": {
       const c = run(process.env.BFW_CLAUDE || "claude", ["purge", "-y", String(r.path)]);
@@ -444,14 +496,16 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
 
 function audit(l: Ledger, a: Args): number {
   const rep = compare(l, a.opts.repo, false);
-  const left = rep.records.filter(r => r.state === "planned" || r.state === "live" || (r.state === "kept" && !r.reason));
+  // a keep counts only with the lead's reason: one cleanup decided (unmerged, dirty) still needs
+  // the lead to fix it or say why it stays
+  const left = rep.records.filter(r => r.state === "planned" || r.state === "live" || (r.state === "kept" && (!r.reason?.trim() || r.kept_by === "cleanup")));
   const ok = left.length === 0 && rep.orphans.length === 0;
   if (a.flags.has("json")) out(`${JSON.stringify({ ok, left, orphans: rep.orphans }, null, 2)}\n`);
   else
     out(
       ok
         ? "audit: nothing left behind\n"
-        : [...left.map(r => `left: ${r.id} ${r.state} ${describe(r)}\n`), ...rep.orphans.map(o => `orphan: ${o.kind} ${o.branch ?? o.name} ${o.path ?? ""}\n`)].join(""),
+        : [...left.map(r => `left: ${r.id} ${r.state} ${describe(r)}${r.kept_by === "cleanup" ? ` (kept by cleanup (${r.reason}))` : ""}\n`), ...rep.orphans.map(o => `orphan: ${o.kind} ${o.branch ?? o.name} ${o.path ?? ""}\n`)].join(""),
     );
   return ok ? 0 : 1;
 }
@@ -654,6 +708,8 @@ function describe(r: Rec): string {
       return `folder ${f("path")}`;
     case "claude-data":
       return `Claude Code data for ${f("path")}`;
+    case "cloud-session":
+      return `cloud session ${f("session")}`;
   }
   return `${r.kind}`;
 }

@@ -43,6 +43,19 @@ type Run = { code: number | null; out: string; err: string };
 //   child     starts a 60 s child, records its pid in $BFW_FAKE_DIR/child.pid, sleeps 30 s
 const FAKE = `#!/bin/sh
 printf '%s\\n' "$*" >> "$BFW_FAKE_DIR/calls.log"
+if [ "$1" = -p ] && case " $* " in *" --cloud "*) true;; *) false;; esac; then
+  echo "Sent to cloud session."
+  exit 0
+fi
+if [ "$1" = --cloud ]; then
+  # like the real CLI: a cloud start needs a terminal
+  [ -t 1 ] || { echo "Error: --cloud requires an interactive terminal." >&2; exit 1; }
+  cloud=$(cat "$BFW_FAKE_DIR/cloud" 2>/dev/null || echo ok)
+  [ "$cloud" = fail ] && { echo "Error: not signed in to claude.ai" >&2; exit 1; }
+  [ "$cloud" = garbled ] && { echo "Something else entirely"; exit 0; }
+  printf '\\033[1mCreated cloud session: Bfw test\\033[0m\\r\\nView: https://claude.ai/code/session_01fake%s?from=cli&m=0\\r\\nResume with: claude --teleport session_01fake%s\\r\\n' "$$" "$$"
+  exit 0
+fi
 echo "memory=$CLAUDE_CODE_DISABLE_AUTO_MEMORY claudecode=$CLAUDECODE" >> "$BFW_FAKE_DIR/env.log"
 [ "$1" = purge ] && exit 0
 mode=$(cat "$BFW_FAKE_DIR/$BFW_TASK" 2>/dev/null || echo done)
@@ -86,7 +99,7 @@ function setUp({ ignored = true } = {}) {
   writeFileSync(claude, FAKE);
   chmodSync(claude, 0o755);
   const dir = join(repo, ".bfw", "r1");
-  const env = { ...process.env, BFW_NODE: process.execPath, BFW_CLAUDE: claude, BFW_FAKE_DIR: fakes, BFW_GRACE_MS: "300", BFW_CLAUDE_TMP: join(root, "ctmp") };
+  const env: NodeJS.ProcessEnv = { ...process.env, BFW_NODE: process.execPath, BFW_CLAUDE: claude, BFW_FAKE_DIR: fakes, BFW_GRACE_MS: "300", BFW_CLAUDE_TMP: join(root, "ctmp") };
   const run = (args: string[], input = ""): Run => {
     const r = spawnSync(process.execPath, [DRIVER, ...args, "--dir", dir], { cwd: repo, input, encoding: "utf8", env });
     return { code: r.status, out: r.stdout, err: r.stderr };
@@ -469,8 +482,10 @@ test("E1 ledger cleanup --id acts only on the named records", () => {
 // ---------- Phase 3: cloud tasks ----------
 
 // A run whose repo has an origin: a bare repo in the temp root.
-function withOrigin() {
+function withOrigin({ launch = false } = {}) {
   const s = setUp();
+  // the cloud tests below attach a session by hand unless they test the launch itself
+  if (!launch) s.env.BFW_CLOUD_LAUNCH = "manual";
   const origin = join(s.root, "origin.git");
   sh(s.root, "git", "init", "-q", "--bare", "-b", "main", origin);
   sh(s.repo, "git", "remote", "add", "origin", origin);
@@ -546,13 +561,9 @@ test("C2-C6 a cloud task: start pushes the integration branch and claims it, att
   assert.equal(sh(s.integration, "git", "log", "-1", "--format=%P").split(" ")[1], work, "the report commit isn't merged");
 
   const fin = s.ok(["finish", "c"]);
-  assert.match(fin.out, /include-remote/);
   assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/c"], { cwd: s.repo }).status, 1, "local branch deleted");
-  const dry = spawnSync(process.execPath, [LEDGER, "cleanup", "--dir", s.dir], { cwd: s.repo, encoding: "utf8" });
-  assert.match(dry.stdout, /remote branch origin\/bfw\/r1\/c: needs --include-remote/);
-  assert.match(dry.stdout, /archive cloud session session_01abc/);
-  const apply = spawnSync(process.execPath, [LEDGER, "cleanup", "--apply", "--include-remote", "--dir", s.dir], { cwd: s.repo, encoding: "utf8" });
-  assert.ok(!remoteHas(s, "bfw/r1/c"), `the merged task branch is deleted on origin: ${apply.stdout}${apply.stderr}`);
+  assert.ok(!remoteHas(s, "bfw/r1/c"), `the merged task branch is deleted on origin: ${fin.out}`);
+  assert.match(fin.out, /archive cloud session session_01abc \(asked the session to archive itself\)/);
 });
 
 test("C2 start refuses a cloud task with no origin, or an origin whose integration branch went elsewhere, and claims nothing", () => {
@@ -661,4 +672,189 @@ test("C4 origin being unreachable doesn't count toward the no-report timeout", (
   renameSync(away, s.origin);
   s.ok(["poll"]);
   assert.equal(s.task("c").state, "review");
+});
+
+const PTY = spawnSync("script", process.platform === "darwin" ? ["-q", "/dev/null", "true"] : ["-qec", "true", "/dev/null"], { stdio: "ignore" }).status === 0;
+
+test("C10 start launches the cloud session itself through a pseudo-terminal and attaches it", { skip: !PTY && "needs a pseudo-terminal, which the sandbox blocks" }, () => {
+  const s = withOrigin({ launch: true });
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  const started = s.ok(["start", "c"]);
+  const session = /session_01fake\d+/.exec(started.out)?.[0];
+  assert.ok(session, started.out);
+  assert.equal(s.task("c").state, "running");
+  assert.equal(s.task("c").worker, session);
+  assert.ok(s.ledger().some(r => r.kind === "cloud-session" && r.session === session && r.state === "live"));
+  const call = readFileSync(join(s.fakes, "calls.log"), "utf8");
+  assert.match(call, /^--cloud /m);
+  assert.match(call, /origin\/bfw\/r1\/main/, "the prompt is the brief");
+  assert.match(call, /--name bfw r1: c/);
+  assert.equal(s.run(["attach", "c", "--session", "session_other"]).code, 1, "an attached task can't be attached again");
+});
+
+test("C10 when the launch fails, start leaves the task claimed and says how to start it by hand", { skip: !PTY && "needs a pseudo-terminal, which the sandbox blocks" }, () => {
+  const s = withOrigin({ launch: true });
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c"), cloudTask("d")] }));
+  writeFileSync(join(s.fakes, "cloud"), "fail");
+  const failed = s.ok(["start", "c"]);
+  assert.match(failed.out, /not signed in/);
+  assert.match(failed.out, /attach c --session/);
+  assert.equal(s.task("c").state, "running");
+  assert.equal(s.task("c").worker, undefined);
+  writeFileSync(join(s.fakes, "cloud"), "garbled");
+  const garbled = s.ok(["start", "d"]);
+  assert.match(garbled.out, /no session id/);
+  s.ok(["attach", "d", "--session", "session_01byhand"]);
+  assert.equal(s.task("d").worker, "session_01byhand");
+});
+
+test("C10 BFW_CLOUD_LAUNCH=manual skips the launch", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  const started = s.ok(["start", "c"]);
+  assert.match(started.out, /attach c --session/);
+  assert.ok(!existsSync(join(s.fakes, "calls.log")) || !/--cloud/.test(readFileSync(join(s.fakes, "calls.log"), "utf8")));
+});
+
+// ---------- cleanup is part of the run ----------
+
+async function oneMerged() {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  return s;
+}
+
+test("F5 a merge commit carries the worker's report summary, so the conclusion stays in git", async () => {
+  const s = await oneMerged();
+  assert.match(sh(s.integration, "git", "log", "-1", "--format=%B"), /a done/);
+});
+
+test("F1 finish-run refuses while a task is running or in review", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  const r = s.run(["finish-run"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /a is review/);
+});
+
+test("F2 finish-run keeps an integration branch whose work isn't taken yet, with the reason, and the audit passes", async () => {
+  const s = await oneMerged();
+  const tip = sh(s.repo, "git", "rev-parse", "bfw/r1/main");
+  const r = s.ok(["finish-run"]);
+  assert.match(r.out, /kept\tbfw\/r1\/main at /);
+  assert.match(r.out, /--discard/);
+  assert.match(r.out, /squash/, "a squash merge never counts as merged: say what to do");
+  assert.match(r.out, /audit: nothing left behind/);
+  assert.equal(sh(s.repo, "git", "rev-parse", "bfw/r1/main"), tip, "the code is kept");
+  assert.ok(!existsSync(s.integration), "the integration worktree is gone");
+  assert.ok(!existsSync(join(s.repo, ".bfw", "current")));
+  const summary = readFileSync(join(s.dir, "SUMMARY.md"), "utf8");
+  assert.match(summary, /a done/);
+  assert.match(summary, /merged/);
+  assert.match(summary, new RegExp(tip.slice(0, 12)));
+
+  const gone = s.run(["finish-run", "--discard"]);
+  assert.equal(gone.code, 1, "a discard needs a reason");
+  s.ok(["finish-run", "--discard", "a test run"]);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 1);
+  assert.equal(s.ok(["finish-run"]).code, 0, "a second finish-run has nothing left to do");
+});
+
+test("F3 finish-run deletes the integration branch, here and on origin, once its work is in the main branch, and archives the cloud sessions", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  s.ok(["start", "c"]);
+  s.ok(["attach", "c", "--session", "session_01abc"]);
+  fakeCloud(s, "c");
+  s.ok(["poll"]);
+  s.ok(["merge", "c"]);
+  s.ok(["finish", "c"]);
+  assert.ok(!remoteHas(s, "bfw/r1/c"), "finish deletes the merged task branch on origin");
+  assert.match(readFileSync(join(s.fakes, "calls.log"), "utf8"), /^-p .*archive_session.* --cloud session_01abc$/m, "and asks its session to archive itself");
+  // the user takes the result
+  sh(s.repo, "git", "merge", "-q", "--no-ff", "--no-edit", "bfw/r1/main");
+  sh(s.repo, "git", "push", "-q", "origin", "main");
+  const r = s.ok(["finish-run"]);
+  assert.match(r.out, /released\tbfw\/r1\/main on origin \(merged into origin\/main\)/);
+  assert.match(r.out, /audit: nothing left behind/);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 1);
+  assert.ok(!remoteHas(s, "bfw/r1/main"));
+  assert.ok(s.ledger().every(x => x.state === "released" || x.state === "gone"), JSON.stringify(s.ledger().filter(x => x.state !== "released" && x.state !== "gone")));
+});
+
+test("F6 finish-run judges bfw/<run>/main only against the main branch, never the checked-out branch, here or on origin", async () => {
+  const s = withOrigin();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  // as for a run with cloud tasks, origin has the integration branch too
+  sh(s.repo, "git", "push", "-q", "origin", "bfw/r1/main");
+  const rid = spawnSync(process.execPath, [LEDGER, "plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", "bfw/r1/main", "--dir", s.dir], { encoding: "utf8" }).stdout.trim();
+  spawnSync(process.execPath, [LEDGER, "live", rid, "--dir", s.dir]);
+  sh(s.repo, "git", "checkout", "-q", "-b", "feature");
+  sh(s.repo, "git", "merge", "-q", "--ff-only", "bfw/r1/main");
+  const r = s.ok(["finish-run"]);
+  assert.match(r.out, /kept\tbfw\/r1\/main at /);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 0, "kept here");
+  assert.ok(remoteHas(s, "bfw/r1/main"), "kept on origin");
+  const own = s.run(["finish-run", "--into", "bfw/r1/main"]);
+  assert.equal(own.code, 1, "the run's own branch is no main branch");
+  const sha = s.run(["finish-run", "--into", sh(s.repo, "git", "rev-parse", "bfw/r1/main")]);
+  assert.equal(sha.code, 1, "--into names a branch, not a commit");
+  assert.match(sha.err, /branch/);
+  // the plain cleanup the lead or /bfw cleanup runs leaves it to finish-run too
+  spawnSync(process.execPath, [LEDGER, "cleanup", "--apply", "--include-remote", "--dir", s.dir], { cwd: s.repo, encoding: "utf8" });
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 0);
+  assert.ok(remoteHas(s, "bfw/r1/main"));
+});
+
+test("F8 with no main branch to judge against, finish-run keeps the result", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  sh(s.repo, "git", "branch", "-m", "main", "trunk");
+  sh(s.repo, "git", "merge", "-q", "--ff-only", "bfw/r1/main");
+  const r = s.ok(["finish-run"]);
+  assert.match(r.out, /kept\tbfw\/r1\/main at /);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 0);
+  assert.equal(s.ok(["finish-run", "--into", "trunk"]).code, 0);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 1, "--into names it");
+});
+
+test("F7 finish-run finds origin's main branch in a repo that wasn't cloned (no origin/HEAD)", async () => {
+  const s = withOrigin();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  sh(s.repo, "git", "push", "-q", "origin", "bfw/r1/main:main");
+  sh(s.repo, "git", "checkout", "-q", "-b", "elsewhere", "main");
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"], { cwd: s.repo }).status, 1);
+  const r = s.ok(["finish-run"]);
+  assert.match(r.out, /merged into origin\/main/);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 1);
+});
+
+test("F9 finish-run asks origin for its default branch instead of trusting a stale origin/HEAD", async () => {
+  const s = withOrigin();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  sh(s.repo, "git", "push", "-q", "origin", "bfw/r1/main:refs/heads/old");
+  sh(s.repo, "git", "fetch", "-q", "origin");
+  sh(s.repo, "git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/old");
+  const r = s.ok(["finish-run"]);
+  assert.match(r.out, /kept\tbfw\/r1\/main at .*origin\/main/);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 0);
+  const twice = s.run(["finish-run", "--into", "main", "--into", "old"]);
+  assert.equal(twice.code, 1, "a flag given twice is an error");
 });

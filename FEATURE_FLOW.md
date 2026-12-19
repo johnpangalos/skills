@@ -55,3 +55,5 @@ type stripping, Claude Code mods), with evals. No CI: the checks below are run b
 - Every sentence a SKILL.md, a template comment or an eval README adds matches what the code does
   or what was run.
 - An export's last line is a hash of everything above it, and the helper checks it.
+- brute-force-wall: anything that deletes a branch judges it against a named ref (never the
+  checked-out HEAD) and deletes only the sha it judged (update-ref's old value, a push lease).

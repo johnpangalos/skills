@@ -558,3 +558,55 @@ If it costs more without one of those gains, it doesn't ship.
     user the brief, or run the task locally.
   - Phase 4: `D finish-run` should delete `bfw/<run>/main` (local and origin) once the user
     has taken the result, since cleanup correctly won't.
+- **The driver starts cloud workers itself.** `claude --cloud "<prompt>"` refuses to run
+  without a terminal, but under a pseudo-terminal (`script`, which ships with macOS and Linux)
+  it creates the session, prints its id and exits. `driver start` now does that for a cloud
+  task and records the session, so the lead makes no tool call, Remote Control doesn't stop
+  it, and it works from `claude -p`. The sandbox blocks pseudo-terminals, so the driver runs
+  outside it, as it already must for worktrees. If no session id comes back, the task stays
+  claimed and the output says why and how to start the session by hand (`start_session` or
+  claude.ai/code, then `driver attach`). `BFW_CLOUD_LAUNCH=manual` skips the launch. Sessions
+  started this way have no parent in the app's sidebar, so they are archived one by one.
+- Phase 4: `claude -p "<findings>" --cloud <session-id>` sends a follow-up into an existing
+  cloud session without a terminal, which would give cloud tasks their fix round.
+
+## Cleanup is part of the run (before Phase 4)
+
+The user's rule: cleanup matters as much as creation, and no phase starts while a run can leave
+branches or sessions behind. The conclusions and the code are what must survive.
+
+- **Cloud sessions archive themselves.** No command or app tool archives a cloud session, but a
+  cloud session's own tools include `archive_session`, which archives any session by id, itself
+  included (tested: one session archived four others, then itself). The ledger's release of a
+  cloud-session record sends the session `claude -p "<archive yourself>" --cloud <id>`, which
+  needs no terminal; the message waits if the session is mid-turn. The setup skill allows
+  `mcp__claude-code-remote__archive_session` in `.claude/settings.json`, so it runs without a
+  prompt. The rule must be on the branch the session starts from (the lead's pushed branch, else
+  the default branch): tested, `claude --cloud --allowedTools ...` does not carry it to the
+  session, which then waits at a permission prompt. The ledger can't see that from the CLI, so
+  "released" means "asked"; the lead checks with `list_events` where it has it.
+  The rule lets a worker archive any of the user's sessions, not only its own: the
+  brief never asks for that, and archiving can be undone. Nothing deletes a cloud session, so
+  archived is as clean as it gets.
+- **`finish` releases a cloud task fully:** its branch on origin once merged, and its session.
+  Merged branches go without asking: their work is in the run's branch.
+- **`finish-run` ends every run.** It releases everything left, writes `SUMMARY.md` (each task's
+  state, report summary and verified sha) and runs the audit. `bfw/<run>/main` is deleted, here
+  and on origin, once its work is in the main branch; kept, with that reason, while it holds
+  work the user hasn't taken; and discarded only with `--discard "<why>"`, the lead's call with
+  the user's yes. `ledger discard` deletes a branch only while it is still at the sha the lead
+  judged (`update-ref -d <name> <sha>`, and `ls-remote` before a remote delete).
+- **Only finish-run judges the run's result.** Its records carry `--result yes`, which plain
+  `ledger cleanup` (and `/bfw cleanup`) skips: cleanup's own test, merged into the checked-out
+  branch, deleted it when that branch was a feature branch. The main branch is origin's default
+  (`ls-remote --symref`, never a stale local origin/HEAD), else a local main or master, never HEAD; `--into`
+  must name a branch outside `bfw/`.
+- **Remote deletes are leased**: `push --force-with-lease=<ref>:<sha> :<ref>`, so a push that
+  lands between the check and the delete survives. A local discard refuses a branch a worktree
+  has checked out (`update-ref -d` doesn't look).
+- **Merge commits carry the worker's report**, so the conclusion stays in git with its code.
+- **The audit is strict:** a keep that cleanup decided (dirty, unmerged) fails it until the
+  lead fixes the cause or records a reason with `ledger kept --reason`.
+- **Cloud sessions make their own `claude/<name>` branch** in their container. Workers never
+  push it (the brief keeps them on `bfw/` branches), so it never reaches origin; today's
+  sessions confirmed none did.

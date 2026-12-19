@@ -18,7 +18,7 @@ and `L` is `node <that folder>/ledger.ts`. Every command takes `--dir .bfw/<run>
 from the repo root. When the brute-force-wall mod is loaded, the `bfw_board` tool does what `B`
 does without a shell, and `/bfw status` shows the board.
 
-- `D init`, `D add`, `D start`, `D wait`, `D fix`, `D merge`, `D finish`, `D stop` and `L
+- `D init`, `D add`, `D start`, `D wait`, `D fix`, `D merge`, `D finish`, `D finish-run`, `D stop` and `L
   cleanup --apply` create or remove worktrees. The sandbox blocks that and `ps`, so run them
   outside it.
 - The board is the run's only state. Change it only through `B` / `bfw_board` or the driver,
@@ -64,21 +64,19 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
    and the workers push `bfw/<run>/<task>` to origin, and each cloud task is a cloud session
    on their account. Their yes to the plan is their ask for those cloud sessions.
 7. **Dispatch.** `B next` lists what can start now (at most 3 at once). For each local task,
-   `D start <id>`. For each cloud task:
-   1. `D start <id>` pushes `bfw/<run>/main` to origin, claims the task and writes its brief.
-   2. Start a cloud session with `start_session` (`target: "cloud"`, `initiation: "user_asked"`),
-      the brief file's text as the prompt and its title as the title. The session starts from
-      your own pushed branch (or the default branch), so that branch must carry the setup:
-      `scripts/check.sh`, the Stop hook and the deny rules. The brief moves it onto
-      `bfw/<run>/main` itself.
-   3. `D attach <id> --session <the id start_session returned>`.
-
-   If `start_session` refuses (the app can't start cloud sessions while the user drives this
-   one over Remote Control), send the user the brief file to start the session themselves and
-   attach the id they give you, or ask whether to run it locally instead: block the cloud
-   task (`B move`) and `D add` a local task with the same files and done check (tasks that
-   depend on the cloud one must then depend on the new one). Its 90-minute limit counts from
-   `D start`.
+   `D start <id>`. For each cloud task, `D start <id>` pushes `bfw/<run>/main` to origin,
+   claims the task, writes its brief and starts its cloud session with `claude --cloud` (under a
+   pseudo-terminal, so outside the sandbox), then records the session. If it says the session
+   didn't start, it tells you why; start one yourself:
+   1. `start_session` (`target: "cloud"`, `initiation: "user_asked"`), the brief file's text as
+      the prompt and its title as the title. The session starts from your own pushed branch
+      (or the default branch); the brief moves it onto `bfw/<run>/main` itself. If the app
+      refuses (it can't start cloud sessions while the user drives this one over Remote
+      Control), send the user the brief file to start the session themselves, or ask whether
+      to run the task locally instead: block the cloud task (`B move`) and `D add` a local
+      task with the same files and done check (tasks that depend on the cloud one must then
+      depend on the new one).
+   2. `D attach <id> --session <the session's id>`. Its 90-minute limit counts from `D start`.
 
    A cloud session sends you no note when it ends; `D wait` reads its pushed report. For each
    subagent task, `B move` it to `running`, spawn an Agent with
@@ -102,19 +100,40 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
      block it (`B move`) and add a new task for the findings, local or cloud. After the fix round, review once more with a
      fresh reviewer: merge, or block.
 10. **After each task ends** (merged, failed, blocked, split): `D finish <id>` releases its
-    worktree, branch and data at once. A blocked or failed task's branch is kept if unmerged;
-    say so in the report. A `split` task's sub-tasks are on the board as `todo`; check them
-    before they start.
+    worktree, branch and data at once; for a cloud task also its branch on origin (only once
+    merged) and its session, which it asks to archive itself. A blocked or failed task's
+    branch is kept if unmerged; say so in the report. A `split` task's sub-tasks are on the
+    board as `todo`; check them before they start.
 11. **Gate.** When every task is merged: `D gate` (scripts/check.sh), the acceptance tests and
     one end-to-end `verify` in the integration worktree. A failure becomes a new task.
-12. **Cleanup.** `L cleanup` (a dry run) shows what is left; `L cleanup --apply` releases it;
-    `L audit` must pass. With cloud tasks, ask the user before `L cleanup --apply
-    --include-remote`, which deletes the task branches on origin that are merged into
-    `bfw/<run>/main`; and list each cloud session for them to archive in the app (you can't). The integration branch stays (it is unmerged into your base: that's
-    the deliverable), as does anything kept with a reason. Delete `.bfw/current`.
+12. **Finish the run.** Cleanup is part of the run, not an afterthought: the run isn't done
+    until `D finish-run` ends with "audit: nothing left behind". It releases everything the run
+    made (worktrees, branches, merged branches on origin, cloud sessions), writes
+    `.bfw/<run>/SUMMARY.md` and runs the audit. The conclusions survive in that summary and in
+    each merge commit, which carries the worker's report. `bfw/<run>/main` is the one
+    judgment call:
+    - **Its work is in the main branch** (the user merged it): finish-run deletes it, here and
+      on origin. The main branch is origin's default branch, else a local `main` or `master`,
+      never the checked-out branch; if the result went elsewhere, `--into <that branch>`. A
+      squash or rebase merge never counts as merged: discard it, giving where it was merged as
+      the reason.
+    - **It holds work the user hasn't taken:** finish-run keeps it, with that reason, and the
+      audit accepts it. Tell the user how to take it (merge it, or a pull request from it),
+      then run finish-run again.
+    - **Its work isn't worth keeping** (a failed approach, a test run): say why, and only with
+      the user's yes, `D finish-run --discard "<why>"`. Never discard code to make the audit
+      pass.
+
+    Anything else the audit lists is your job: fix what keeps it (a dirty worktree, an
+    unmerged task branch), keep it with `L kept <id> --reason "<why>"`, or, with the user's
+    yes, delete an unmerged branch with `L discard <id> --sha <its tip> --reason "<why>"`.
+    "Released" on a cloud session means it was asked to archive itself: it does only if the
+    allow rule for `archive_session` is in `.claude/settings.json` on the branch the session
+    started from. Where you have `list_events`, check that its last call went through; a
+    session waiting at a permission prompt is one to name for the user to archive.
 13. **Report.** What merged, what didn't and why, the run's cost against its budget (`B
-    status`), anything kept, and the one command left to the user: merging `bfw/<run>/main`
-    into their branch. Never merge into `main` and never push yourself.
+    status`), what finish-run kept and why, and the one step left to the user: taking
+    `bfw/<run>/main` into their branch. Never merge into `main` and never push yourself.
 
 ## Rules
 
@@ -124,5 +143,6 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
   with a clearer brief, a split, or dropping it.
 - **Budget:** the board stops new starts at 80% of `budget_usd`. Ask the user before raising it
   (`B budget`).
-- **Stop cleanly.** To abort, `D stop` each running task, then cleanup as in step 12. `D stop`
-  on a cloud task only blocks it: tell the user which session to stop in the app.
+- **Stop cleanly.** To abort, `D stop` each running task, `D finish` each, then step 12. `D stop`
+  on a cloud task only blocks it; its `D finish` asks the session to archive itself once its
+  current turn ends.

@@ -425,8 +425,8 @@ test("C3 --include-remote closes the pr and deletes only a merged remote branch"
   assert.notEqual(sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/r1/unmerged"), "");
   assert.equal(st[p]!.state, "released");
   assert.match(s.calls(), /gh pr close 12/);
-  assert.equal(st[c]!.state, "live");
-  assert.match(r.out, /session_abc/);
+  assert.equal(st[c]!.state, "released", "the cloud session was asked to archive itself");
+  assert.match(s.calls(), /claude -p .*archive_session.* --cloud session_abc/);
 });
 
 test("C9 a remote branch with --into is deleted once merged into that ref, not HEAD", () => {
@@ -756,4 +756,186 @@ test("O2 a write to a closed or full stdout exits non-zero with a message", asyn
     assert.notEqual(full.status, 0);
     assert.notEqual(full.stderr, "");
   }
+});
+
+test("C10 a cloud session waits for --include-remote, and a failed archive request is an error", () => {
+  const s = setUp();
+  const c = idOf(s.run("plan", "cloud-session", "--session", "session_abc"));
+  s.run("live", c);
+  const dry = s.run("cleanup", "--apply");
+  assert.match(dry.out, /session_abc: needs --include-remote/);
+  assert.equal(s.calls(), "");
+  writeFileSync(join(s.root, "claude"), "#!/bin/sh\necho 'Error: not signed in' >&2\nexit 1\n");
+  const bad = s.run("cleanup", "--apply", "--include-remote");
+  assert.equal(bad.code, 1);
+  assert.match(bad.out, /error.*not signed in/);
+  assert.equal(list(s.run).find(x => x.id === c)!.state, "live");
+});
+
+test("C11 the audit fails on what cleanup kept until the lead records why", () => {
+  const s = setUp();
+  sh(s.repo, "git", "branch", "bfw/r1/x");
+  sh(s.repo, "git", "checkout", "-q", "bfw/r1/x");
+  writeFileSync(join(s.repo, "x.txt"), "x\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "x");
+  sh(s.repo, "git", "checkout", "-q", "main");
+  const b = idOf(s.run("plan", "branch", "--repo", s.repo, "--name", "bfw/r1/x"));
+  s.run("live", b);
+  s.run("cleanup", "--apply");
+  assert.equal(list(s.run).find(x => x.id === b)!.state, "kept");
+  const before = s.run("audit");
+  assert.equal(before.code, 1);
+  assert.match(before.out, /kept by cleanup \(unmerged\)/);
+  assert.equal(s.run("kept", b, "--reason", "the run's result, not merged yet").code, 0);
+  assert.equal(s.run("audit").code, 0);
+});
+
+test("C12 discard deletes a branch, local or remote, only at the sha the lead judged, and says why", () => {
+  const s = setUp();
+  const origin = join(s.root, "origin.git");
+  sh(s.root, "git", "init", "-q", "--bare", origin);
+  sh(s.repo, "git", "remote", "add", "origin", origin);
+  sh(s.repo, "git", "checkout", "-q", "-b", "bfw/r1/main");
+  writeFileSync(join(s.repo, "w.txt"), "work\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "work");
+  const tip = sh(s.repo, "git", "rev-parse", "HEAD");
+  sh(s.repo, "git", "push", "-q", "origin", "bfw/r1/main");
+  sh(s.repo, "git", "checkout", "-q", "main");
+  const b = idOf(s.run("plan", "branch", "--repo", s.repo, "--name", "bfw/r1/main"));
+  const r = idOf(s.run("plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", "bfw/r1/main"));
+  [b, r].forEach(id => s.run("live", id));
+  assert.equal(s.run("discard", b, "--sha", tip).code, 1, "a discard needs a reason");
+  const wrong = s.run("discard", b, "--sha", "0000000000000000000000000000000000000000", "--reason", "test run");
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.err, /moved|not at/);
+  assert.equal(sh(s.repo, "git", "rev-parse", "bfw/r1/main"), tip, "unchanged");
+  assert.equal(s.run("discard", b, "--sha", tip, "--reason", "test run").code, 0);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 1);
+  assert.equal(s.run("discard", r, "--sha", tip, "--reason", "test run").code, 0);
+  assert.equal(sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/r1/main"), "");
+  const recs = list(s.run);
+  for (const id of [b, r]) {
+    const x = recs.find(y => y.id === id)!;
+    assert.equal(x.state, "released");
+    assert.equal(x.reason, "discarded: test run");
+  }
+  const pid = idOf(s.run("plan", "pr", "--repo", s.repo, "--number", "3"));
+  assert.equal(s.run("discard", pid, "--sha", tip, "--reason", "x").code, 1, "only branches");
+});
+
+test("C11 kept needs a real reason, and records that the lead kept it", () => {
+  const s = setUp();
+  const b = idOf(s.run("plan", "branch", "--repo", s.repo, "--name", "main"));
+  s.run("live", b);
+  assert.equal(s.run("kept", b, "--reason", "   ").code, 1);
+  assert.equal(s.run("kept", b, "--reason", "the user's branch").code, 0);
+  assert.equal(list(s.run).find(x => x.id === b)!.kept_by, "lead");
+});
+
+function withOrigin(s: ReturnType<typeof setUp>) {
+  const origin = join(s.root, "origin.git");
+  sh(s.root, "git", "init", "-q", "--bare", origin);
+  sh(s.repo, "git", "remote", "add", "origin", origin);
+  sh(s.repo, "git", "checkout", "-q", "-b", "bfw/r1/main");
+  writeFileSync(join(s.repo, "w.txt"), "work\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "work");
+  sh(s.repo, "git", "push", "-q", "origin", "bfw/r1/main");
+  sh(s.repo, "git", "checkout", "-q", "main");
+  return { origin, tip: sh(s.repo, "git", "rev-parse", "bfw/r1/main") };
+}
+
+test("C13 discard won't delete a branch a worktree has checked out", () => {
+  const s = setUp();
+  const { tip } = withOrigin(s);
+  const wt = join(s.root, "wt");
+  sh(s.repo, "git", "worktree", "add", "-q", wt, "bfw/r1/main");
+  const b = idOf(s.run("plan", "branch", "--repo", s.repo, "--name", "bfw/r1/main"));
+  s.run("live", b);
+  const r = s.run("discard", b, "--sha", tip, "--reason", "test run");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /checked out/);
+  assert.equal(sh(s.repo, "git", "rev-parse", "bfw/r1/main"), tip);
+});
+
+test("C14 a remote branch that moves between the check and the delete is not deleted", () => {
+  const s = setUp();
+  const { origin, tip } = withOrigin(s);
+  // a git that, right after the ls-remote check, has someone else push to the branch
+  const other = join(s.root, "other");
+  sh(s.root, "git", "clone", "-q", "-b", "bfw/r1/main", origin, other);
+  sh(other, "git", "config", "user.email", "o@example.invalid");
+  sh(other, "git", "config", "user.name", "o");
+  const real = sh(s.root, "sh", "-c", "command -v git");
+  const racy = join(s.root, "racy-git");
+  writeFileSync(racy, `#!/bin/sh\n"${real}" "$@"; code=$?\nif [ "$1" = ls-remote ]; then (cd '${other}' && echo more >> w.txt && "${real}" commit -qam more && "${real}" push -q origin bfw/r1/main) >/dev/null 2>&1; fi\nexit $code\n`);
+  chmodSync(racy, 0o755);
+  const r = idOf(s.run("plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", "bfw/r1/main"));
+  s.run("live", r);
+  const d = spawnSync(process.execPath, [CLI, "discard", r, "--sha", tip, "--reason", "test run", "--dir", s.dir], { cwd: s.repo, encoding: "utf8", env: { ...process.env, BFW_GIT: racy } });
+  assert.equal(d.status, 1, d.stdout);
+  const now = sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/r1/main").split(/\s/)[0];
+  assert.ok(now && now !== tip, "the other push survives");
+});
+
+test("C15 cleanup leaves the run's result to finish-run, merged or not, here and on origin", () => {
+  const s = setUp();
+  withOrigin(s);
+  sh(s.repo, "git", "merge", "-q", "--ff-only", "bfw/r1/main"); // merged into the checkout's HEAD
+  const b = idOf(s.run("plan", "branch", "--repo", s.repo, "--name", "bfw/r1/main", "--result", "yes"));
+  const r = idOf(s.run("plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", "bfw/r1/main", "--result", "yes"));
+  [b, r].forEach(id => s.run("live", id));
+  const c = s.run("cleanup", "--apply", "--include-remote");
+  assert.match(c.out, /finish-run/);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 0);
+  assert.notEqual(sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/r1/main"), "");
+  assert.ok(list(s.run).every(x => x.state === "live"));
+});
+
+test("C16 a session that doesn't answer the archive request doesn't hang cleanup", () => {
+  const s = setUp();
+  const slow = join(s.root, "slow-claude");
+  writeFileSync(slow, "#!/bin/sh\nexec sleep 30\n");
+  chmodSync(slow, 0o755);
+  const id = idOf(s.run("plan", "cloud-session", "--session", "session_abc"));
+  s.run("live", id);
+  const t0 = Date.now();
+  const c = spawnSync(process.execPath, [CLI, "cleanup", "--apply", "--include-remote", "--dir", s.dir], { cwd: s.repo, encoding: "utf8", env: { ...process.env, BFW_CLAUDE: slow, BFW_ARCHIVE_TIMEOUT_SEC: "1" } });
+  assert.ok(Date.now() - t0 < 15_000, "it gave up");
+  assert.notEqual(c.status, 0);
+  assert.match(c.stdout + c.stderr, /timed out|didn't answer/);
+  assert.equal(list(s.run).find(x => x.id === id)!.state, "live");
+});
+
+test("C17 a planned remote branch isn't marked never-created: cleanup can't see origin offline", () => {
+  const s = setUp();
+  withOrigin(s);
+  const r = idOf(s.run("plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", "bfw/r1/main"));
+  const c = s.run("cleanup", "--apply");
+  assert.doesNotMatch(c.out, /never created/);
+  assert.notEqual(list(s.run).find(x => x.id === r)!.state, "gone");
+  assert.notEqual(sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/r1/main"), "");
+});
+
+test("C18 a claude that ignores SIGTERM still can't hang cleanup", () => {
+  const s = setUp();
+  const stubborn = join(s.root, "stubborn-claude");
+  writeFileSync(stubborn, "#!/bin/sh\ntrap '' TERM\nsleep 30\n");
+  chmodSync(stubborn, 0o755);
+  const id = idOf(s.run("plan", "cloud-session", "--session", "session_abc"));
+  s.run("live", id);
+  const t0 = Date.now();
+  const c = spawnSync(process.execPath, [CLI, "cleanup", "--apply", "--include-remote", "--dir", s.dir], { cwd: s.repo, encoding: "utf8", env: { ...process.env, BFW_CLAUDE: stubborn, BFW_ARCHIVE_TIMEOUT_SEC: "1" } });
+  assert.ok(Date.now() - t0 < 15_000, `it gave up (${Date.now() - t0} ms)`);
+  assert.notEqual(c.status, 0);
+});
+
+test("C19 a flag given twice is an error, not the last one silently", () => {
+  const s = setUp();
+  const b = idOf(s.run("plan", "branch", "--repo", s.repo, "--name", "main"));
+  const r = s.run("kept", b, "--reason", "one", "--reason", "two");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /--reason.*twice|twice.*--reason/);
 });
