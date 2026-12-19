@@ -425,7 +425,8 @@ test("C3 --include-remote closes the pr and deletes only a merged remote branch"
   assert.notEqual(sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/r1/unmerged"), "");
   assert.equal(st[p]!.state, "released");
   assert.match(s.calls(), /gh pr close 12/);
-  assert.equal(st[c]!.state, "released", "the cloud session was asked to archive itself");
+  assert.equal(st[c]!.state, "asked", "the cloud session was asked to archive itself, which isn't proof it did");
+  assert.match(r.out, /asked\t.*session_abc.*https:\/\/claude\.ai\/code\/session_abc/);
   assert.match(s.calls(), /claude -p .*archive_session.* --cloud session_abc/);
 });
 
@@ -938,4 +939,39 @@ test("C19 a flag given twice is an error, not the last one silently", () => {
   const r = s.run("kept", b, "--reason", "one", "--reason", "two");
   assert.equal(r.code, 1);
   assert.match(r.err, /--reason.*twice|twice.*--reason/);
+});
+
+test("C20 an asked session holds the audit open until the lead confirms it, and cleanup never asks twice", () => {
+  const s = setUp();
+  const c = idOf(s.run("plan", "cloud-session", "--session", "session_abc"));
+  s.run("live", c);
+  assert.equal(s.run("cleanup", "--apply", "--include-remote").code, 0);
+  const asks = () => s.calls().split("\n").filter(l => /--cloud session_abc/.test(l)).length;
+  assert.equal(asks(), 1);
+  assert.equal(s.run("cleanup", "--apply", "--include-remote").code, 0);
+  assert.equal(asks(), 1, "a second cleanup doesn't ask again");
+  const a = s.run("audit");
+  assert.equal(a.code, 1);
+  assert.match(a.out, new RegExp(`left: ${c} asked cloud session session_abc`));
+  assert.match(a.out, /https:\/\/claude\.ai\/code\/session_abc/);
+  assert.match(a.out, new RegExp(`released ${c}`), "it says how to confirm");
+  assert.equal(s.run("released", c).code, 0);
+  assert.equal(s.run("audit").code, 0);
+});
+
+test("C21 an asked session can't go back to live, and a session id must look like one", () => {
+  const s = setUp();
+  const c = idOf(s.run("plan", "cloud-session", "--session", "session_abc"));
+  s.run("live", c);
+  s.run("cleanup", "--apply", "--include-remote");
+  const back = s.run("live", c);
+  assert.equal(back.code, 1);
+  assert.match(back.err, /asked/);
+  s.run("cleanup", "--apply", "--include-remote");
+  assert.equal(s.calls().split("\n").filter(l => /--cloud session_abc/.test(l)).length, 1);
+  for (const bad of ["session_x\nleft: fake", "not-a-session", "session_"]) {
+    const r = s.run("plan", "cloud-session", "--session", bad);
+    assert.equal(r.code, 1, JSON.stringify(bad));
+    assert.match(r.err, /session/);
+  }
 });

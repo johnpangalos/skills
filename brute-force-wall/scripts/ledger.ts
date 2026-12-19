@@ -8,7 +8,7 @@
 //                                                                       and command; dir: writes a
 //                                                                       .bfw-owned marker)
 //   node ledger.ts kept <id> --reason <why> --dir …
-//   node ledger.ts released <id> --dir …
+//   node ledger.ts released <id> --dir …        (a cloud session: once the lead has seen it archived)
 //   node ledger.ts list [--json] --dir …
 //   node ledger.ts reconcile [--repo <path>] [--json] --dir …        compare with what exists
 //   node ledger.ts cleanup [--apply] [--include-remote] [--id <id,...>] [--json] --dir …
@@ -58,7 +58,8 @@ const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
                                      kinds: ${Object.entries(KINDS).map(([k, f]) => `${k} (${f.join(", ")})`).join("; ")}
   live <id> [--<field> <value>...]   it exists now
   kept <id> --reason <why>           left in place on purpose
-  released <id>                      cleaned up
+  released <id>                      cleaned up (a cloud session cleanup asked to archive itself:
+                                     once you have seen it archived)
   discard <id> --sha <sha> --reason <why>
                                      delete a branch or remote branch even if unmerged, only
                                      while it is still at <sha>: the lead's judgment
@@ -66,8 +67,8 @@ const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
   reconcile [--repo <path>] [--json] compare the ledger with what exists; report orphans
   cleanup [--apply] [--include-remote] [--id <id,...>] [--json]
                                      release what is safe; a dry run without --apply
-  audit [--repo <path>] [--json]     exit 1 if anything is still live or orphaned, or kept
-                                     by cleanup with no reason the lead recorded`;
+  audit [--repo <path>] [--json]     exit 1 if anything is still live, asked or orphaned, or
+                                     kept by cleanup with no reason the lead recorded`;
 
 class Fail extends Error {}
 
@@ -188,6 +189,8 @@ function plan(l: Ledger, a: Args): number {
   for (const f of ["repo", "path"]) if (typeof fields[f] === "string") fields[f] = realOrResolved(fields[f] as string);
   // A dir record means "this run makes this folder, and cleanup may delete it", so the folder
   // must not exist yet: adopting an existing one would let cleanup delete someone's files.
+  // the id is printed in the audit and sent to claude: it must be one
+  if (kind === "cloud-session" && !/^(session_|cse_)[A-Za-z0-9_-]{1,100}$/.test(a.opts.session!)) throw new Fail(`--session ${JSON.stringify(a.opts.session)} isn't a cloud session id (session_… or cse_…)`);
   if (kind === "dir" && lexists(a.opts.path!)) throw new Fail(`${a.opts.path} already exists; a dir record is for a folder the run is about to create`);
   const id = `${kind}-${randomBytes(4).toString("hex")}`;
   l.append({ op: "plan", id, kind, fields });
@@ -196,6 +199,7 @@ function plan(l: Ledger, a: Args): number {
 
 function live(l: Ledger, a: Args): number {
   const r = movable(l, a);
+  if (r.state === "asked") throw new Fail(`${r.id} was asked to archive itself; once it has, \`released ${r.id}\``);
   const fields: Record<string, unknown> = { ...a.opts };
   delete fields.dir;
   const fixed = Object.keys(fields).filter(k => identityFields(r.kind).has(k));
@@ -325,7 +329,7 @@ function compare(l: Ledger, repo: string | undefined, write: boolean): Compared 
   return rep;
 }
 
-type Action = { id: string; kind: string; what: string; result: "released" | "kept" | "gone" | "error" | "manual" | "skipped" | "would"; detail?: string };
+type Action = { id: string; kind: string; what: string; result: "released" | "asked" | "kept" | "gone" | "error" | "manual" | "skipped" | "would"; detail?: string };
 
 function cleanup(l: Ledger, a: Args): number {
   const apply = a.flags.has("apply");
@@ -479,7 +483,9 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
       const wait = Number(process.env.BFW_ARCHIVE_TIMEOUT_SEC) || 120;
       const c = spawnSync(process.env.BFW_CLAUDE || "claude", ["-p", ask, "--cloud", session], { encoding: "utf8", timeout: wait * 1000, killSignal: "SIGKILL" });
       if (c.error) return { what, result: "error", detail: (c.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `the session didn't answer in ${wait}s` : c.error.message };
-      return c.status === 0 ? { what, result: "released", detail: "asked the session to archive itself" } : failed({ out: c.stdout, err: c.stderr });
+      // asked, not released: the CLI can't see whether it did, and one waiting at a permission
+      // prompt never will. The audit holds until the lead has seen it archived.
+      return c.status === 0 ? { what, result: "asked", detail: `asked the session to archive itself; see https://claude.ai/code/${session}` } : failed({ out: c.stdout, err: c.stderr });
     }
     case "claude-data": {
       const c = run(process.env.BFW_CLAUDE || "claude", ["purge", "-y", String(r.path)]);
@@ -498,16 +504,21 @@ function audit(l: Ledger, a: Args): number {
   const rep = compare(l, a.opts.repo, false);
   // a keep counts only with the lead's reason: one cleanup decided (unmerged, dirty) still needs
   // the lead to fix it or say why it stays
-  const left = rep.records.filter(r => r.state === "planned" || r.state === "live" || (r.state === "kept" && (!r.reason?.trim() || r.kept_by === "cleanup")));
+  const left = rep.records.filter(r => r.state === "planned" || r.state === "live" || r.state === "asked" || (r.state === "kept" && (!r.reason?.trim() || r.kept_by === "cleanup")));
   const ok = left.length === 0 && rep.orphans.length === 0;
   if (a.flags.has("json")) out(`${JSON.stringify({ ok, left, orphans: rep.orphans }, null, 2)}\n`);
   else
     out(
       ok
         ? "audit: nothing left behind\n"
-        : [...left.map(r => `left: ${r.id} ${r.state} ${describe(r)}${r.kept_by === "cleanup" ? ` (kept by cleanup (${r.reason}))` : ""}\n`), ...rep.orphans.map(o => `orphan: ${o.kind} ${o.branch ?? o.name} ${o.path ?? ""}\n`)].join(""),
+        : [...left.map(r => `left: ${r.id} ${r.state} ${describe(r)}${r.kept_by === "cleanup" ? ` (kept by cleanup (${r.reason}))` : ""}${r.state === "asked" ? asked(r) : ""}\n`), ...rep.orphans.map(o => `orphan: ${o.kind} ${o.branch ?? o.name} ${o.path ?? ""}\n`)].join(""),
     );
   return ok ? 0 : 1;
+}
+
+// What the lead does about a session asked to archive itself.
+function asked(r: Rec): string {
+  return ` (asked to archive itself: once https://claude.ai/code/${r.session} shows it archived, run \`ledger released ${r.id}\`; if it waits at a permission prompt, the user approves or archives it there)`;
 }
 
 // ---------- what exists ----------

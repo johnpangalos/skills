@@ -7,8 +7,9 @@
 //   node driver.ts start <task> --dir …       a worktree on bfw/<run>/<task>, then the worker
 //   node driver.ts poll --dir …               read finished workers' results into the board
 //   node driver.ts wait [--timeout-sec n] …   poll until a running task finishes (default 600 s)
-//   node driver.ts fix <task> --dir …         resume a reviewed task's worker with the findings
-//                                             on stdin: its one fix round
+//   node driver.ts fix <task> --dir …         give a reviewed task's worker the findings on
+//                                             stdin: its one fix round (a local worker is
+//                                             resumed, a cloud session gets them as a message)
 //   node driver.ts merge <task> --dir …       merge into bfw/<run>/main if its done_check passes
 //   node driver.ts finish <task> --dir …      release the task's worktree, branch, data, process
 //   node driver.ts stop <task> --dir …        stop a running worker; the task is blocked
@@ -156,11 +157,11 @@ function launchTask(c: Ctx, board: Board, t: Task, branch: string, path: string)
 
 function fix(c: Ctx, pos: string[]): number {
   const t = task(needBoard(c), pos[0]);
-  if (t.backend === "cloud") throw new Fail(`${t.id} is a cloud task: a cloud session can't be resumed from here, so block it or add a new task for the findings`);
   if (t.state !== "review") throw new Fail(`${t.id} is ${t.state}; only a task in review gets a fix round`);
   if (t.rounds >= 1) throw new Fail(`${t.id} already had its fix round`);
   const findings = readFileSync(0, "utf8").trim();
   if (findings === "") throw new Fail("put the findings to fix on stdin");
+  if (t.backend === "cloud") return fixCloud(c, t, findings);
   const session = sessionOf(streamFile(c, t.id, 0));
   if (session === undefined) throw new Fail(`no session id in ${t.id}'s worker stream, so it can't be resumed`);
   const prompt = `The lead's review of your work found the problems below. Fix them in this worktree, run the done check and scripts/check.sh again, commit, and end with a new bfw-report block.\n\n${findings}`;
@@ -168,6 +169,53 @@ function fix(c: Ctx, pos: string[]): number {
   const pid = launch(c, t, join(c.dir, "worktrees", t.id), ["--resume", session], prompt, 1);
   boardOp(c.dir, "worker", { id: t.id, worker: pid });
   return out(`${t.id}: fix round, worker ${pid}\n`);
+}
+
+// A cloud task's fix round: the findings go into its own session (`claude -p … --cloud <id>`,
+// which needs no terminal). The branch's tip now is the first round's report; poll waits for a
+// new report on top of it, and fails the task if the branch no longer holds it.
+function fixCloud(c: Ctx, t: Task, findings: string): number {
+  if (!t.worker) throw new Fail(`${t.id} has no cloud session attached`);
+  const sec = Number(process.env.BFW_SEND_TIMEOUT_SEC || 120);
+  if (!Number.isFinite(sec) || sec <= 0) throw new Fail(`BFW_SEND_TIMEOUT_SEC must be a positive number of seconds, not ${process.env.BFW_SEND_TIMEOUT_SEC}`);
+  // a second fix while this one sends would send the findings again: only one holds the lock
+  mkdirSync(join(c.dir, "briefs"), { recursive: true });
+  const lock = join(c.dir, "briefs", `${t.id}.fix-lock`);
+  try {
+    closeSync(openSync(lock, "wx"));
+  } catch {
+    throw new Fail(`a fix for ${t.id} is being sent already (${lock}; delete it if no driver is running)`);
+  }
+  try {
+    return sendFix(c, task(needBoard(c), t.id), findings, sec * 1000);
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+function sendFix(c: Ctx, t: Task, findings: string, limit: number): number {
+  // read again under the lock: another fix may have gone out while this one waited
+  if (t.state !== "review" || t.rounds >= 1 || !t.worker) throw new Fail(`${t.id} is ${t.state} with ${t.rounds} fix rounds; its fix went out already`);
+  const branch = t.branch ?? `bfw/${c.run}/${t.id}`;
+  const f = git(c.repo, "fetch", "-q", "origin", `refs/heads/${branch}`);
+  if (f.code !== 0) throw new Fail(`couldn't fetch ${branch}: ${f.err.trim().split("\n")[0]}`);
+  const base = mustGit(c.repo, "rev-parse", "FETCH_HEAD");
+  const prompt =
+    `bfw: the lead's review of your task ${t.id} found the problems below. Fix them on ${branch}: fetch it, commit the fixes on top of your report commit, ` +
+    `run the done check (${t.done_check}) and scripts/check.sh, then end with a new empty report commit (git commit --allow-empty) whose message holds a new bfw-report block, and push. ` +
+    `Never force-push or rewrite the branch.\n\n${findings}`;
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const k of PARENT_ENV) delete env[k];
+  const r = spawnSync(process.env.BFW_CLAUDE || "claude", ["-p", prompt, "--cloud", t.worker], { cwd: c.repo, env, encoding: "utf8", timeout: limit, killSignal: "SIGKILL" });
+  // one that hangs may have sent the findings already: it counts as sent, so they never go twice
+  const hung = r.signal === "SIGKILL" || (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+  if (!hung && (r.error || r.status !== 0)) throw new Fail(`couldn't send the findings to ${t.worker}: ${(r.stderr || r.error?.message || `exit ${r.status}`).trim().split("\n")[0]}`);
+  if (hung) process.stderr.write(`${t.id}: claude didn't exit after ${limit / 1000} s, so the findings may not have reached ${t.worker}; if no new report comes, look at the session\n`);
+  writeFileSync(join(c.dir, "briefs", `${t.id}.fix-base`), `${base}\n`);
+  const session = t.worker;
+  out(boardOp(c.dir, "move", { id: t.id, to: "running" }));
+  boardOp(c.dir, "worker", { id: t.id, worker: session });
+  return out(`${t.id}: fix round sent to ${session}\n`);
 }
 
 // Starts `claude -p` for a task in its worktree, detached, its stream in workers/; records the
@@ -359,6 +407,8 @@ function merge(c: Ctx, pos: string[]): number {
 function startCloud(c: Ctx, board: Board, t: Task, branch: string): number {
   if (git(c.repo, "remote", "get-url", "origin").code !== 0) throw new Fail(`${t.id} is a cloud task, and this repo has no origin remote to share branches through`);
   if (git(c.repo, "ls-remote", "--exit-code", "origin", `refs/heads/${branch}`).code === 0) throw new Fail(`branch ${branch} already exists on origin`);
+  const rule = archiveRuleProblem(c);
+  if (rule !== undefined) throw new Fail(rule);
   const problem = integrationProblem(c);
   if (problem !== undefined) throw new Fail(problem);
   out(boardOp(c.dir, "move", { id: t.id, to: "running", branch }));
@@ -381,6 +431,40 @@ function startCloud(c: Ctx, board: Board, t: Task, branch: string): number {
     boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `couldn't start: ${(err as Error).message}` });
     throw err;
   }
+}
+
+// Rules that let a cloud session call archive_session without a prompt.
+const ARCHIVE_RULES = new Set(["mcp__claude-code-remote__archive_session", "mcp__claude-code-remote__*", "mcp__claude-code-remote"]);
+
+// Why a cloud worker couldn't archive its own session when its task ends, or undefined. A cloud
+// session reads .claude/settings.json from the branch it starts on: origin's default branch, or
+// the lead's branch if it is pushed. Without the rule there, its archive waits at a prompt.
+function archiveRuleProblem(c: Ctx): string | undefined {
+  // a HEAD that names a missing branch lists no symref: then the default is unknown
+  const def = /ref: refs\/heads\/(\S+)\s+HEAD/.exec(git(c.repo, "ls-remote", "--symref", "origin", "HEAD").out)?.[1];
+  if (def === undefined) return "couldn't find origin's default branch, so couldn't check that .claude/settings.json there allows archive_session";
+  const refs = [def];
+  const cur = git(c.repo, "symbolic-ref", "--short", "-q", "HEAD").out.trim();
+  if (cur !== "" && cur !== def && git(c.repo, "ls-remote", "--exit-code", "origin", `refs/heads/${cur}`).code === 0) refs.push(cur);
+  for (const ref of refs) {
+    const f = git(c.repo, "fetch", "-q", "origin", `refs/heads/${ref}`);
+    if (f.code !== 0) return `couldn't fetch origin/${ref}: ${f.err.trim().split("\n")[0]}`;
+    const show = git(c.repo, "show", "FETCH_HEAD:.claude/settings.json");
+    let why = "doesn't exist";
+    if (show.code === 0) {
+      try {
+        const p = (JSON.parse(show.out.replace(/^\uFEFF/, "")) as { permissions?: { allow?: unknown; deny?: unknown } } | null)?.permissions;
+        const has = (list: unknown) => Array.isArray(list) && list.some(x => typeof x === "string" && ARCHIVE_RULES.has(x));
+        why = has(p?.deny) ? "denies archive_session" : has(p?.allow) ? "" : "doesn't allow archive_session";
+      } catch {
+        why = "isn't valid JSON";
+      }
+    }
+    if (why !== "") {
+      return `.claude/settings.json on origin/${ref} ${why}, so a cloud worker's session can't archive itself when its task ends. Add "mcp__claude-code-remote__archive_session" to permissions.allow there (the setup skill does), commit and push it`;
+    }
+  }
+  return undefined;
 }
 
 function attach(c: Ctx, pos: string[]): number {
@@ -425,12 +509,23 @@ function launchCloud(c: Ctx, t: Task, prompt: string): { session: string } | { w
 // Reads a running cloud task's pushed report, if there is one; returns a line if it moved.
 function pollCloud(c: Ctx, t: Task): string | undefined {
   const branch = t.branch ?? `bfw/${c.run}/${t.id}`;
+  // in a fix round, the first round's report is old news, and the fix builds on it
+  let base = "";
+  if (t.rounds >= 1) {
+    const baseFile = join(c.dir, "briefs", `${t.id}.fix-base`);
+    const raw = existsSync(baseFile) ? readFileSync(baseFile, "utf8").trim() : "";
+    base = /^[0-9a-f]{40}$/.test(raw) ? git(c.repo, "rev-parse", "--verify", "--quiet", `${raw}^{commit}`).out.trim() : "";
+    if (base === "") return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `its fix round's record ${baseFile} is missing or not a commit, so the first round's report can't be told from a new one` });
+  }
   const f = git(c.repo, "fetch", "-q", "origin", `refs/heads/${branch}`);
   if (f.code === 0) {
     const tip = mustGit(c.repo, "rev-parse", "FETCH_HEAD");
     const rec = taskRecords(c, t).find(r => r.kind === "remote-branch");
     if (rec !== undefined) runLedger(c, "live", rec.id);
-    const message = mustGit(c.repo, "log", "-1", "--format=%B", tip);
+    if (base !== "" && tip !== base && git(c.repo, "merge-base", "--is-ancestor", base, tip).code !== 0) {
+      return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `its fix round rewrote ${branch}: the first round's report ${base.slice(0, 12)} is no longer in its history` });
+    }
+    const message = tip === base ? "" : mustGit(c.repo, "log", "-1", "--format=%B", tip);
     if (message.includes("```bfw-report")) {
       const bad = reportShape(c, tip);
       if (bad !== undefined) return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `the report commit ${bad}; it must be an empty commit on top of the work` });
@@ -441,6 +536,8 @@ function pollCloud(c: Ctx, t: Task): string | undefined {
       }
       return boardOp(c.dir, "report", { id: t.id, text: message });
     }
+  } else if (base !== "" && /couldn't find remote ref|not our ref/i.test(f.err)) {
+    return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `${branch} was deleted from origin during its fix round` });
   } else if (!/couldn't find remote ref|not our ref/i.test(f.err)) {
     // origin unreachable: no news either way, so it doesn't count toward the timeout
     process.stderr.write(`${t.id}: couldn't fetch ${branch}: ${f.err.trim().split("\n")[0]}\n`);
@@ -759,7 +856,8 @@ function stdinJson(): Record<string, unknown> {
 }
 
 function git(cwd: string, ...args: string[]) {
-  const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+  // past spawnSync's 1 MiB default, output is cut and the call fails as if git had
+  const r = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   return { code: r.status ?? 1, out: r.stdout ?? "", err: r.stderr ?? "" };
 }
 

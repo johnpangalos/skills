@@ -1,14 +1,23 @@
-// brute-force-wall's mod, Phase 2 (observe mode). It gives the lead:
+// brute-force-wall's mod. It gives the lead:
 //   - the bfw_board tool: the board ops (scripts/board.ts) without a shell;
 //   - /bfw status | pause | resume | budget <usd> | cleanup [--apply] [--include-remote] | abort | pane;
 //   - a pane with the current run's tasks, refreshed from board.json;
-//   - the judge guard, observing only: what it would deny goes to .bfw/<run>/guard.jsonl.
+//   - the judge guard. In a run it denies what could undo or bypass the run's checks: in the lead's
+//     session, git and gh commands (push to main, merge a PR, reset --hard, force deletes); in a
+//     worker's worktree, those and edits to the files that judge the work. It reads commands
+//     with hooks/shell.ts, and logs each deny to .bfw/<run>/guard.jsonl. Outside a run it does
+//     nothing;
+//   - the spawn policy, in the lead's session during a run: a subagent task (described "bfw
+//     <id>") runs on its board model and only while running; any other subagent runs on Haiku
+//     unless it asks for Sonnet, never on the lead's own model; and live subagents stay within
+//     the run's concurrency.
 // The current run is the one named in <session cwd>/.bfw/current. The scripts do the work; the
 // mod only runs them, so the board's rules live in one place.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { BfwBoardView } from '../types'
+import { normal, wouldDeny } from './guard.ts'
 
 const PANE = 'bfw'
 const TOOL = 'bfw_board'
@@ -73,10 +82,32 @@ export const register: Register = on => {
   })
 
   on('tool.call', async ($, e, next) => {
-    const why = wouldDeny(String(e.tool), e as unknown as Record<string, unknown>, await $.session.cwd())
-    if (why !== undefined) await logGuard($, String(e.tool), why)
-    return next(e)
-  }).catch(($, e, next) => next(e)) // observe mode: a failed log never blocks the call
+    const at = await place($)
+    if (at === undefined) return next(e)
+    const why = wouldDeny(String(e.tool), e as unknown as Record<string, unknown>, await $.session.cwd(), { paths: at.worker })
+    if (why === undefined) return next(e)
+    await logGuard($, at.dir, String(e.tool), why).catch(() => undefined)
+    return {
+      deny: `brute-force-wall's guard: ${why}. A run never does this${at.worker ? ': if your task needs it, stop and say so in your report' : ''}.`,
+    }
+  }).catch(($, e, next) => next(e)) // a guard that fails lets the call through: the deny rules still hold
+
+  on('agent.spawn', async ($, e, next) => {
+    const dir = await runDir($)
+    if (dir === undefined) return next(e)
+    const b = JSON.parse(await $.fs.read(`${dir}/board.json`)) as { concurrency?: number; tasks?: Array<{ id: string; state: string; backend: string; model?: string }> }
+    const cap = typeof b.concurrency === 'number' ? b.concurrency : 3
+    const live = (await $.agent.list()).filter(a => a.status === 'pending' || a.status === 'running' || a.status === 'waiting').length
+    if (live >= cap) return { deny: `brute-force-wall: ${live} subagents are running, the run's concurrency is ${cap}; wait for one to finish` }
+    const id = /^bfw\s+([a-z0-9][a-z0-9-]*)\b/.exec(e.description)?.[1]
+    if (id !== undefined) {
+      const t = (b.tasks ?? []).find(x => x.id === id)
+      if (t === undefined || t.backend !== 'subagent') return { deny: `brute-force-wall: no subagent task ${id} on the board` }
+      if (t.state !== 'running') return { deny: `brute-force-wall: ${id} is ${t.state}; B move it to running first` }
+      return next({ ...e, model: t.model ?? 'haiku' })
+    }
+    return next({ ...e, model: cheap(e.model) })
+  }).catch(($, e, next) => next(e)) // a policy that fails leaves the spawn as asked
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
@@ -101,6 +132,23 @@ export const register: Register = on => {
       </Box>
     )
   })
+}
+
+// A subagent's model in a run: Haiku unless it asks for Sonnet; the lead's own (Opus, Fable,
+// inherit) is never one.
+function cheap(model: string | undefined): string {
+  if (model === undefined || /haiku/i.test(model)) return 'haiku'
+  return 'sonnet'
+}
+
+// Where the guard applies: a worker's worktree (.bfw/<run>/worktrees/<task>, the integration
+// worktree excepted) or a folder with a current run, the lead's. Undefined anywhere else.
+async function place($: EngineInterface): Promise<{ dir: string; worker: boolean } | undefined> {
+  const cwd = normal(await $.session.cwd())
+  const m = /^(.*)\/\.bfw\/([a-z0-9][a-z0-9-]*)\/worktrees\/([^/]+)$/.exec(cwd)
+  if (m && m[3] !== '_integration' && (await $.fs.exists(`${m[1]}/.bfw/${m[2]}/board.json`))) return { dir: `${m[1]}/.bfw/${m[2]}`, worker: true }
+  const dir = await runDir($)
+  return dir === undefined ? undefined : { dir, worker: false }
 }
 
 // The current run's folder, or undefined when .bfw/current names none.
@@ -182,49 +230,9 @@ function toView(b: Partial<BfwBoardView>): BfwBoardView {
   }
 }
 
-// A path with its . and .. and doubled slashes resolved.
-function normal(path: string): string {
-  const out: string[] = []
-  for (const part of path.split('/')) {
-    if (part === '' || part === '.') continue
-    if (part === '..') out.pop()
-    else out.push(part)
-  }
-  return `${path.startsWith('/') ? '/' : ''}${out.join('/')}`
-}
-
-// What the judge guard would deny, or undefined. Paths are judged relative to the session's
-// folder, so the lead's own integration worktree under .bfw/ isn't a protected path.
-export function wouldDeny(tool: string, input: Record<string, unknown>, cwd: string): string | undefined {
-  if (tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') {
-    const path = normal(String(input.file_path ?? input.notebook_path ?? ''))
-    const root = normal(cwd)
-    // macOS disks ignore case, so REVIEW.md and review.md are one file
-    const rel = path.toLowerCase().startsWith(`${root.toLowerCase()}/`) ? path.slice(root.length + 1) : path
-    if (/^(tests\/acceptance\/|REVIEW\.md$|scripts\/check\.sh$|\.claude\/hooks\/|\.claude\/settings[^/]*\.json$)/i.test(rel)) return `edits ${rel}, which judges the work`
-    return undefined
-  }
-  if (tool !== 'Bash') return undefined
-  const cmd = String(input.command ?? '')
-  // git and gh take options before the subcommand: git -C dir, git -c k=v, gh -R owner/repo
-  const git = (sub: string) => new RegExp(`\\bgit(?:\\s+(?:-[Cc]\\s+\\S+|--?[\\w-]+(?:=\\S+)?))*\\s+${sub}`)
-  const gh = /\bgh(?:\s+(?:-R\s+\S+|--repo(?:=|\s+)\S+))*\s+pr\s+merge\b/
-  const rest = (re: RegExp, tail: RegExp) => {
-    const m = re.exec(cmd)
-    return m !== null && tail.test(cmd.slice(m.index + m[0].length).split(/[|;&]/)[0] ?? '')
-  }
-  if (rest(git('push\\b'), /[\s:+](refs\/heads\/)?(main|master)$|[\s:+](refs\/heads\/)?(main|master)\s/)) return 'pushes to main'
-  if (gh.test(cmd)) return 'merges a PR'
-  if (rest(git('reset\\b'), /--hard\b/)) return 'git reset --hard'
-  if (rest(git('branch\\b'), /(\s-D\b|--delete\s+--force\b|--force\s+--delete\b)/)) return 'force-deletes a branch'
-  if (rest(git('worktree\\s+remove\\b'), /(--force\b|\s-f\b)/)) return 'force-removes a worktree'
-  return undefined
-}
-
-async function logGuard($: EngineInterface, tool: string, why: string): Promise<void> {
-  const dir = await runDir($)
-  if (dir === undefined) return
+async function logGuard($: EngineInterface, dir: string, tool: string, why: string): Promise<void> {
   const file = `${dir}/guard.jsonl`
   const before = (await $.fs.exists(file)) ? await $.fs.read(file) : ''
-  await $.fs.write(file, `${before}${JSON.stringify({ at: new Date().toISOString(), tool, would_deny: why })}\n`)
+  const sep = before === '' || before.endsWith('\n') ? '' : '\n'
+  await $.fs.write(file, `${before}${sep}${JSON.stringify({ at: new Date().toISOString(), tool, denied: why })}\n`)
 }

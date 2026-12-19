@@ -79,9 +79,9 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
    2. `D attach <id> --session <the session's id>`. Its 90-minute limit counts from `D start`.
 
    A cloud session sends you no note when it ends; `D wait` reads its pushed report. For each
-   subagent task, `B move` it to `running`, spawn an Agent with
-   `model` set to the task's model and the task in its prompt, and `B report` its answer, which
-   must end with a `bfw-report` block.
+   subagent task, `B move` it to `running`, spawn an Agent described `bfw <id>` with the task
+   in its prompt (the mod runs it on the task's model, and refuses it unless the task is
+   running), and `B report` its answer, which must end with a `bfw-report` block.
 8. **Wait.** Run `D wait` in the background (`run_in_background`); you are woken when it exits,
    having moved finished tasks to `review`, `failed`, `blocked` or `split`. Don't poll in a
    loop: each wake-up re-reads your whole context. After each wake-up, start whatever
@@ -95,10 +95,11 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
      worktree is clean, its head is the sha the worker verified, and the done_check passes on
      the merged result. Otherwise it blocks the task and leaves the integration branch as it
      was.
-   - **Blocking findings:** `D fix <id>` with the findings on stdin resumes the same worker
-     for its one fix round, then `D wait` again. A cloud task can't be resumed from here:
-     block it (`B move`) and add a new task for the findings, local or cloud. After the fix round, review once more with a
-     fresh reviewer: merge, or block.
+   - **Blocking findings:** `D fix <id>` with the findings on stdin gives the same worker its
+     one fix round, then `D wait` again. A local worker is resumed; a cloud task's findings go
+     into its own session, and `D wait` waits for a new report on its branch (one that
+     rewrites the branch fails the task). After the fix round, review once more with a fresh
+     reviewer: merge, or block.
 10. **After each task ends** (merged, failed, blocked, split): `D finish <id>` releases its
     worktree, branch and data at once; for a cloud task also its branch on origin (only once
     merged) and its session, which it asks to archive itself. A blocked or failed task's
@@ -127,16 +128,23 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
     Anything else the audit lists is your job: fix what keeps it (a dirty worktree, an
     unmerged task branch), keep it with `L kept <id> --reason "<why>"`, or, with the user's
     yes, delete an unmerged branch with `L discard <id> --sha <its tip> --reason "<why>"`.
-    "Released" on a cloud session means it was asked to archive itself: it does only if the
-    allow rule for `archive_session` is in `.claude/settings.json` on the branch the session
-    started from. Where you have `list_events`, check that its last call went through; a
-    session waiting at a permission prompt is one to name for the user to archive.
+    A cloud session is only `asked` to archive itself, and the audit holds until you've seen it
+    go: read its last events with `list_events` (or open the link the audit gives). Once its
+    `archive_session` call went through, `L released <id>`. One waiting at a permission prompt
+    is the user's to approve or archive in the app; name it with its link in the report.
 13. **Report.** What merged, what didn't and why, the run's cost against its budget (`B
     status`), what finish-run kept and why, and the one step left to the user: taking
     `bfw/<run>/main` into their branch. Never merge into `main` and never push yourself.
 
 ## Rules
 
+- **The mod enforces the run, so expect its denies.** In your session it denies pushing to
+  main, merging a PR, `git reset --hard`, force-deleting a branch or worktree, and any command
+  it can't read (a whole command in an unquoted variable, a script piped into a shell from a
+  program it can't follow). In a worker's worktree it also denies edits to the files that
+  judge the work. Each deny goes to `.bfw/<run>/guard.jsonl`. Every subagent you spawn runs on
+  Haiku unless you ask for Sonnet, never on your own model, and no more than the run's
+  concurrency at once.
 - **Read reports, not transcripts.** A worker's stream is in `.bfw/<run>/workers/`; open it
   only to debug a failure, and then only its tail.
 - **Blocked means the user decides** unless the fix is obvious and inside the spec: a new task

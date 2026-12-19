@@ -44,6 +44,9 @@ type Run = { code: number | null; out: string; err: string };
 const FAKE = `#!/bin/sh
 printf '%s\\n' "$*" >> "$BFW_FAKE_DIR/calls.log"
 if [ "$1" = -p ] && case " $* " in *" --cloud "*) true;; *) false;; esac; then
+  if [ "$(cat "$BFW_FAKE_DIR/cloud" 2>/dev/null)" = sendfail ]; then echo "not signed in" >&2; exit 1; fi
+  if [ "$(cat "$BFW_FAKE_DIR/cloud" 2>/dev/null)" = slow ]; then sleep 2; fi
+  if [ "$(cat "$BFW_FAKE_DIR/cloud" 2>/dev/null)" = hang ]; then echo "Sent to cloud session."; exec sleep 30; fi
   echo "Sent to cloud session."
   exit 0
 fi
@@ -100,8 +103,8 @@ function setUp({ ignored = true } = {}) {
   chmodSync(claude, 0o755);
   const dir = join(repo, ".bfw", "r1");
   const env: NodeJS.ProcessEnv = { ...process.env, BFW_NODE: process.execPath, BFW_CLAUDE: claude, BFW_FAKE_DIR: fakes, BFW_GRACE_MS: "300", BFW_CLAUDE_TMP: join(root, "ctmp") };
-  const run = (args: string[], input = ""): Run => {
-    const r = spawnSync(process.execPath, [DRIVER, ...args, "--dir", dir], { cwd: repo, input, encoding: "utf8", env });
+  const run = (args: string[], input = "", extra: NodeJS.ProcessEnv = {}): Run => {
+    const r = spawnSync(process.execPath, [DRIVER, ...args, "--dir", dir], { cwd: repo, input, encoding: "utf8", env: { ...env, ...extra } });
     return { code: r.status, out: r.stdout, err: r.stderr };
   };
   const ok = (args: string[], input = "") => {
@@ -489,9 +492,20 @@ function withOrigin({ launch = false } = {}) {
   const origin = join(s.root, "origin.git");
   sh(s.root, "git", "init", "-q", "--bare", "-b", "main", origin);
   sh(s.repo, "git", "remote", "add", "origin", origin);
+  // what the setup skill commits: a cloud worker may archive its own session
+  allowArchive(s.repo, ARCHIVE_RULE);
   sh(s.repo, "git", "push", "-q", "origin", "main");
   s.ok(["init", "--run", "r1", "--base", "main"], spec);
   return { ...s, origin };
+}
+
+const ARCHIVE_RULE = { permissions: { allow: ["mcp__claude-code-remote__archive_session"] } };
+
+function allowArchive(repo: string, settings: unknown) {
+  mkdirSync(join(repo, ".claude"), { recursive: true });
+  writeFileSync(join(repo, ".claude", "settings.json"), typeof settings === "string" ? settings : JSON.stringify(settings));
+  sh(repo, "git", "add", ".claude/settings.json");
+  sh(repo, "git", "commit", "-qm", "settings");
 }
 
 const cloudTask = (id: string, extra: Record<string, unknown> = {}) => ({ id, title: id, files: [`${id}/**`], depends_on: [], done_check: `test -f ${id}/done.txt`, backend: "cloud", model: "sonnet", ...extra });
@@ -563,7 +577,7 @@ test("C2-C6 a cloud task: start pushes the integration branch and claims it, att
   const fin = s.ok(["finish", "c"]);
   assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/c"], { cwd: s.repo }).status, 1, "local branch deleted");
   assert.ok(!remoteHas(s, "bfw/r1/c"), `the merged task branch is deleted on origin: ${fin.out}`);
-  assert.match(fin.out, /archive cloud session session_01abc \(asked the session to archive itself\)/);
+  assert.match(fin.out, /asked\tarchive cloud session session_01abc \(asked the session to archive itself; see https:\/\/claude\.ai\/code\/session_01abc\)/);
 });
 
 test("C2 start refuses a cloud task with no origin, or an origin whose integration branch went elsewhere, and claims nothing", () => {
@@ -613,18 +627,6 @@ test("C4 a cloud worker that never reports fails after the timeout; a report wit
   assert.equal(late.status, 0, late.stderr);
   assert.equal(s.task("a").state, "failed");
   assert.match(s.task("a").reason, /no report/);
-});
-
-test("C7 a cloud task gets no fix round", () => {
-  const s = withOrigin();
-  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
-  s.ok(["start", "c"]);
-  s.ok(["attach", "c", "--session", "session_c"]);
-  fakeCloud(s, "c");
-  s.ok(["poll"]);
-  const r = s.run(["fix", "c"], "a finding");
-  assert.equal(r.code, 1);
-  assert.match(r.err, /cloud/);
 });
 
 test("C4 wait waits on cloud tasks too, fetching at its own slower pace", () => {
@@ -779,9 +781,14 @@ test("F3 finish-run deletes the integration branch, here and on origin, once its
   // the user takes the result
   sh(s.repo, "git", "merge", "-q", "--no-ff", "--no-edit", "bfw/r1/main");
   sh(s.repo, "git", "push", "-q", "origin", "main");
-  const r = s.ok(["finish-run"]);
+  const r = s.run(["finish-run"]);
   assert.match(r.out, /released\tbfw\/r1\/main on origin \(merged into origin\/main\)/);
-  assert.match(r.out, /audit: nothing left behind/);
+  // asked isn't archived: the audit holds until the lead has seen the session go
+  assert.equal(r.code, 1);
+  assert.match(r.out, /left: .* asked cloud session session_01abc/);
+  const session = s.ledger().find(x => x.kind === "cloud-session")!;
+  assert.equal(spawnSync(process.execPath, [LEDGER, "released", session.id!, "--dir", s.dir]).status, 0);
+  assert.match(spawnSync(process.execPath, [LEDGER, "audit", "--dir", s.dir], { encoding: "utf8" }).stdout, /audit: nothing left behind/);
   assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 1);
   assert.ok(!remoteHas(s, "bfw/r1/main"));
   assert.ok(s.ledger().every(x => x.state === "released" || x.state === "gone"), JSON.stringify(s.ledger().filter(x => x.state !== "released" && x.state !== "gone")));
@@ -857,4 +864,179 @@ test("F9 finish-run asks origin for its default branch instead of trusting a sta
   assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/main"], { cwd: s.repo }).status, 0);
   const twice = s.run(["finish-run", "--into", "main", "--into", "old"]);
   assert.equal(twice.code, 1, "a flag given twice is an error");
+});
+
+// The cloud worker's fix round: more work on its branch, then a new report commit, pushed.
+function fakeFix(s: ReturnType<typeof withOrigin>, id: string, { rewrite = false } = {}) {
+  const clone = join(s.root, `cloud-${id}`);
+  if (rewrite) sh(clone, "git", "reset", "-q", "--hard", "origin/bfw/r1/main");
+  writeFileSync(join(clone, `${id}-fix.txt`), "fixed\n");
+  sh(clone, "git", "add", "-A");
+  sh(clone, "git", "commit", "-qm", `${id}: the fix`);
+  const work = sh(clone, "git", "rev-parse", "HEAD");
+  const report = JSON.stringify({ status: "done", summary: `${id} fixed`, verified_sha: work, checks: [], left_running: [] });
+  sh(clone, "git", "commit", "-q", "--allow-empty", "-m", "bfw-report", "-m", "```bfw-report\n" + report + "\n```");
+  sh(clone, "git", "push", "-q", ...(rewrite ? ["-f"] : []), "origin", `bfw/r1/${id}`);
+  return work;
+}
+
+function cloudInReview(s: ReturnType<typeof withOrigin>) {
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  s.ok(["start", "c"]);
+  s.ok(["attach", "c", "--session", "session_01abc"]);
+  fakeCloud(s, "c");
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "review");
+}
+
+test("C11 a cloud task's fix round: the findings go into its session, and only a new report ends it", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  s.ok(["fix", "c"], "the test for x is missing");
+  assert.match(readFileSync(join(s.fakes, "calls.log"), "utf8"), /^-p [\s\S]*the test for x is missing[\s\S]* --cloud session_01abc$/m);
+  assert.equal(s.task("c").state, "running");
+  assert.equal(s.task("c").rounds, 1);
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "running", "the first round's report isn't the fix's");
+  const work = fakeFix(s, "c");
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "review");
+  assert.equal(s.task("c").verified_sha, work);
+  s.ok(["merge", "c"]);
+  assert.ok(existsSync(join(s.integration, "c-fix.txt")));
+  assert.equal(s.run(["fix", "c"], "again").code, 1, "one fix round");
+});
+
+test("C12 a fix round that rewrites the branch fails the task", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  s.ok(["fix", "c"], "findings");
+  fakeFix(s, "c", { rewrite: true });
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "failed");
+  assert.match(s.task("c").reason ?? "", /rewr|history|force/);
+});
+
+test("C13 a fix that can't reach the session leaves the task in review", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  writeFileSync(join(s.fakes, "cloud"), "sendfail");
+  const r = s.run(["fix", "c"], "findings");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /not signed in/);
+  assert.equal(s.task("c").state, "review");
+  assert.equal(s.task("c").rounds, 0);
+});
+
+test("C14 a fix round whose record is lost, or whose branch is deleted, fails the task with the reason", () => {
+  for (const [how, why] of [["missing", /fix-base/], ["garbage", /fix-base/], ["deleted", /deleted|no longer on origin/]] as const) {
+    const s = withOrigin();
+    cloudInReview(s);
+    s.ok(["fix", "c"], "findings");
+    assert.equal(s.task("c").worker, "session_01abc", "the session stays on the board");
+    const base = join(s.dir, "briefs", "c.fix-base");
+    if (how === "missing") rmSync(base);
+    if (how === "garbage") writeFileSync(base, "not a sha\n");
+    if (how === "deleted") sh(s.root, "git", "--git-dir", s.origin, "update-ref", "-d", "refs/heads/bfw/r1/c");
+    s.ok(["poll"]);
+    assert.equal(s.task("c").state, "failed", how);
+    assert.match(s.task("c").reason ?? "", why, how);
+  }
+});
+
+test("C15 a send that hangs after delivering counts as sent, so a retry never sends the findings twice", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  writeFileSync(join(s.fakes, "cloud"), "hang");
+  const r = s.run(["fix", "c"], "findings", { BFW_SEND_TIMEOUT_SEC: "2" });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /didn't exit|may not have/);
+  assert.equal(s.task("c").state, "running");
+  assert.equal(s.task("c").rounds, 1);
+});
+
+test("C16 two fixes at once send the findings once", async () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  writeFileSync(join(s.fakes, "cloud"), "slow");
+  const one = () => new Promise<number | null>(done => {
+    const p = spawn(process.execPath, [DRIVER, "fix", "c", "--dir", s.dir], { cwd: s.repo, env: s.env });
+    p.stdin.end("findings");
+    p.on("close", done);
+  });
+  const codes = await Promise.all([one(), one()]);
+  assert.deepEqual(codes.sort(), [0, 1]);
+  const sent = readFileSync(join(s.fakes, "calls.log"), "utf8").split("\n").filter(l => / --cloud session_01abc$/.test(l));
+  assert.equal(sent.length, 1);
+  assert.equal(s.task("c").rounds, 1);
+});
+
+test("C17 a send timeout that isn't a positive number is refused before anything is sent", () => {
+  for (const bad of ["abc", "0", "-5", "1e999"]) {
+    const s = withOrigin();
+    cloudInReview(s);
+    const r = s.run(["fix", "c"], "findings", { BFW_SEND_TIMEOUT_SEC: bad });
+    assert.equal(r.code, 1, bad);
+    assert.match(r.err, /BFW_SEND_TIMEOUT_SEC/, bad);
+    assert.equal(s.task("c").state, "review", bad);
+    const log = join(s.fakes, "calls.log");
+    assert.doesNotMatch(existsSync(log) ? readFileSync(log, "utf8") : "", /--cloud session_01abc/, bad);
+  }
+});
+
+test("C18 start refuses a cloud task when the branch its session starts from doesn't allow it to archive itself", () => {
+  const cases: Array<[string, unknown, boolean]> = [
+    ["no rule", { permissions: { allow: ["Bash(ls:*)"] } }, false],
+    ["denied too", { permissions: { allow: ["mcp__claude-code-remote__archive_session"], deny: ["mcp__claude-code-remote__archive_session"] } }, false],
+    ["not JSON", "{ nope", false],
+    ["no file", null, false],
+    ["the server's tools", { permissions: { allow: ["mcp__claude-code-remote"] } }, true],
+    ["a wildcard", { permissions: { allow: ["mcp__claude-code-remote__*"] } }, true],
+    ["nested in an array", { permissions: { allow: [["mcp__claude-code-remote__archive_session"]] } }, false],
+    ["with a BOM", "\uFEFF" + JSON.stringify({ permissions: { allow: ["mcp__claude-code-remote__archive_session"] } }), true],
+    ["over 1 MiB", JSON.stringify({ permissions: { allow: ["mcp__claude-code-remote__archive_session"] }, pad: "x".repeat(1_500_000) }), true],
+  ];
+  for (const [name, settings, ok] of cases) {
+    const s = withOrigin();
+    if (settings === null) {
+      sh(s.repo, "git", "rm", "-q", ".claude/settings.json");
+      sh(s.repo, "git", "commit", "-qm", "no settings");
+    } else allowArchive(s.repo, settings);
+    sh(s.repo, "git", "push", "-q", "origin", "main");
+    s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+    const r = s.run(["start", "c"]);
+    if (ok) {
+      assert.equal(r.code, 0, `${name}: ${r.err}`);
+      continue;
+    }
+    assert.equal(r.code, 1, name);
+    assert.match(r.err, /archive_session/, name);
+    assert.match(r.err, /settings\.json/, name);
+    assert.equal(s.task("c").state, "todo", `${name}: nothing claimed`);
+    assert.ok(!remoteHas(s, "bfw/r1/main"), `${name}: nothing pushed`);
+  }
+});
+
+test("C19 the rule must be on the lead's pushed branch too, since a session may start from it", () => {
+  const s = withOrigin();
+  sh(s.repo, "git", "checkout", "-q", "-b", "lead");
+  allowArchive(s.repo, { permissions: { allow: [] } });
+  sh(s.repo, "git", "push", "-q", "origin", "lead");
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  const r = s.run(["start", "c"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /origin\/lead/);
+});
+
+test("C20 start refuses when origin's default branch can't be found, whatever the lead's branch allows", () => {
+  const s = withOrigin();
+  sh(s.root, "git", "--git-dir", s.origin, "symbolic-ref", "HEAD", "refs/heads/nope");
+  sh(s.repo, "git", "checkout", "-q", "-b", "lead");
+  sh(s.repo, "git", "push", "-q", "origin", "lead");
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  const r = s.run(["start", "c"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /default branch/);
+  assert.match(r.err, /archive_session/);
+  assert.equal(s.task("c").state, "todo");
 });

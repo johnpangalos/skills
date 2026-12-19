@@ -584,7 +584,13 @@ branches or sessions behind. The conclusions and the code are what must survive.
   prompt. The rule must be on the branch the session starts from (the lead's pushed branch, else
   the default branch): tested, `claude --cloud --allowedTools ...` does not carry it to the
   session, which then waits at a permission prompt. The ledger can't see that from the CLI, so
-  "released" means "asked"; the lead checks with `list_events` where it has it.
+  the record goes to `asked`, not `released`, and the audit fails until the lead has seen the
+  session archived (`list_events`, or the link the audit prints) and runs `L released <id>`.
+  Cleanup never asks twice. `D start` refuses a cloud task unless `.claude/settings.json` on
+  origin's default branch, and on the lead's branch if it is pushed, allows `archive_session`
+  (the tool, `mcp__claude-code-remote__*` or the whole server) and doesn't deny it. Found when a
+  test session started from a branch without the rule waited at the prompt while the audit
+  passed.
   The rule lets a worker archive any of the user's sessions, not only its own: the
   brief never asks for that, and archiving can be undone. Nothing deletes a cloud session, so
   archived is as clean as it gets.
@@ -610,3 +616,61 @@ branches or sessions behind. The conclusions and the code are what must survive.
 - **Cloud sessions make their own `claude/<name>` branch** in their container. Workers never
   push it (the brief keeps them on `bfw/` branches), so it never reaches origin; today's
   sessions confirmed none did.
+
+## Phase 4 results: what changed in this plan
+
+- **The guard enforces, in runs only.** `hooks/shell.ts` reads a command the way the shell
+  splits it (separators, quotes, escapes, comments, redirections, heredocs) and follows what
+  runs other commands (`$(…)`, backticks, `sh -c`, `eval`, `env -S`, `xargs`, `find -exec`,
+  heredocs, here-strings, `<(…)` and literal `echo`/`printf` pipes into a shell, `source`,
+  `sh -s`, `xargs -I`, functions and `coproc`, the `$(…)` inside `${…}`, `$((…))` and unquoted
+  heredoc bodies, and wrappers like `env`, `sudo`, `time`, `timeout`, `nice`). An expansion is a placeholder, quoted or not, so a script that
+  `eval` or `sh -c` runs keeps its literal parts. `hooks/guard.ts` judges the commands: push to
+  main (any refspec spelling, patterns like `refs/heads/*`, `--all`, `--mirror`, deletes),
+  `gh pr merge` and the merge APIs (REST and GraphQL), `reset --hard` (not a path after `--`),
+  force branch deletes in any flag spelling, `worktree remove --force`, and git aliases defined
+  with `-c`, chains of them included; an alias from `--config-env` or `GIT_CONFIG_*` is
+  unreadable. It denies what it can't read where a judged command may hide: a
+  whole command in an unquoted variable, a script piped from a program it can't follow, or a
+  variable where a judged git command takes a flag or a refspec (`-"$F"` counts as a flag).
+  - Where: in a worker's worktree, commands and the judged files; in the lead's session (a
+    folder with `.bfw/current`), commands only, since the lead writes the acceptance tests.
+    Outside a run nothing. Each deny is logged to `.bfw/<run>/guard.jsonl`. A guard that throws
+    lets the call through: the settings' deny rules still hold.
+  - **False positives, measured.** Every Bash command in this machine's transcripts (25,389)
+    went through the guard: 40 denies are the judged commands themselves (`reset --hard`,
+    `branch -D`, `worktree remove --force`, `pr merge`, a push to master), and 54 are "can't
+    read" (41 a whole command in an unquoted variable like `$R < $f`, which quoting fixes; 9 a
+    variable where a push, branch or worktree remove takes its refspec or flag; 4 a script a
+    shell reads from a program, like `source <(sed …)`). The first sweep found 1,904, nearly all
+    from treating a word with a variable in it as wholly unknown and from not skipping `X=$Y`
+    assignments; both are fixed and covered by the tables.
+  - **Breaking pass.** A Haiku pass tried about 290 commands and found 17 evasions (glob
+    refspecs, GraphQL merges, `nohup --`, `caffeinate -i`, `coproc`, `function f {…}`,
+    `sh -s --`, `xargs -I{} sh -c '{}'`, `<(…)` and `/dev/stdin` into a shell, `$(…)` inside
+    `${…}`, `$((…))` and an unquoted heredoc, `"$@"`, `-"$F"`, alias chains, `--config-env`,
+    `GIT_CONFIG_*`) and 2 false positives (`reset -- --hard`, nesting past 8 levels); all are
+    fixed and in the tables. The longest command it tried took 54 ms.
+  - Not covered: a script file a worker writes and then runs (`sh x.sh`), git aliases from
+    config files, and a symlink to a protected folder (the mod can't resolve links). The
+    settings' deny rules and the Stop hook still hold there.
+- **Spawn policy.** In the lead's session during a run, a subagent task is spawned described
+  `bfw <id>`: the mod refuses it unless the task is running and runs it on the task's model.
+  Any other subagent runs on Haiku unless it asks for Sonnet, never on the lead's model. Live
+  subagents stay within the run's concurrency.
+- **Cloud fix rounds.** `D fix` on a cloud task sends the findings into its session with
+  `claude -p … --cloud <id>` and records the branch's tip in `briefs/<id>.fix-base`. `poll`
+  ignores that old report, waits for a new one on top of it, and fails the task if the branch
+  was rewritten or deleted, or the record is lost. A send that fails leaves the task in review;
+  one that hangs past `BFW_SEND_TIMEOUT_SEC` (120) counts as sent, so the findings never go
+  twice; a lock file makes two fixes at once send them once.
+- **The guard is local only.** The guard acts only where a session's folder is a run's worktree, so in a cloud worker's
+  session it does nothing; the worker skill asks it
+  to hold to the same rules; the lead's review and `merge`'s checks are what catch a breach.
+- **No commit gate.** The Stop hook already runs `check.sh` every turn, and `merge` enforces
+  the done_check on the merged tree and the verified sha. A gate on each `git commit` would run
+  `check.sh` again per commit, and its `Verified:` trailer couldn't be true of the committed
+  tree, since the check runs on the working tree. The report's `verified_sha` stays the record.
+- **Budgets** were already in place: local workers run with `--max-budget-usd`, the board
+  pauses dispatch at 80% of the run's budget, and the spawn policy keeps subagents cheap. A
+  cloud session has no budget cap the driver can set.

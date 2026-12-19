@@ -81,5 +81,6 @@ You do these, since they live on GitHub. Suggest them in the report with the exa
 What was installed where, the checks `scripts/check.sh` runs and how long it took, the proof
 (exit 2 on the broken test, exit 0 after), every `{{…}}` you had to guess, and the two GitHub
 settings above. Leave committing to the user, and say that cloud sessions read
-`.claude/settings.json` from the pushed default branch: until it is committed and pushed there,
-a cloud worker's archive of its own session waits at a permission prompt.
+`.claude/settings.json` from the branch they start on (the pushed default branch, or the lead's
+branch if it is pushed): until the archive rule is committed and pushed there, a cloud worker's
+archive of its own session waits at a permission prompt, so `D start` refuses cloud tasks.

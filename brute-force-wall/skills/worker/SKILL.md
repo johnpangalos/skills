@@ -71,4 +71,14 @@ untracked files for you.
 ## A fix round
 
 If the lead resumes you with review findings, fix only those, run the checks again, commit, and
-end with a fresh report block. There is one fix round; make it count.
+end with a fresh report block. There is one fix round; make it count. In a cloud session the
+findings arrive as a new message: commit the fixes on top of your report commit, end with a new
+empty report commit, and push; never force-push.
+
+## The guard
+
+In a local worktree, the brute-force-wall mod denies what could undo or bypass the checks:
+pushing to main, merging a PR, `git reset --hard`, force deletes, edits to `tests/acceptance/`,
+`REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings*.json`, and commands it
+can't read. It doesn't act in a cloud session; hold to the same rules there. If it denies something
+your task needs, don't work around it: stop and say so in your report.
