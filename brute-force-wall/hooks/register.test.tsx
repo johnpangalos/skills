@@ -34,7 +34,9 @@ function engine(on: On, { run = true } = {}) {
   on('process.run', (_, e) => {
     const r = e as { argv: readonly string[]; init?: { stdin?: string } }
     runs.push({ argv: r.argv, stdin: r.init?.stdin })
-    return { value: { exitCode: 0, stdout: `ran ${String(r.argv[1]).split('/').pop()} ${r.argv[2]}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    // board.ts show prints the board; everything else says what ran
+    const stdout = r.argv[2] === 'show' ? (files[`${CWD}/.bfw/r1/board.json`] ?? '') : `ran ${String(r.argv[1]).split('/').pop()} ${r.argv[2]}\n`
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('command.register', (_, e) => ({ value: { command: (e as { name: string }).name } }))
   on('tool.register', (_, e) => ({ value: { tool: (e as { name: string }).name } }))
@@ -112,6 +114,9 @@ test('/bfw runs the board script for the current run, and says so when there is 
   expect((await $.command.run(bfw('budget 1e3'))).text).toContain('Usage')
   await $.command.run(bfw('cleanup'))
   expect(runs.some(r => r.argv.some(a => a.endsWith('ledger.ts')) && !r.argv.includes('--apply'))).toBe(true)
+  await $.command.run(bfw('cleanup --apply --include-remote'))
+  expect(runs.some(r => r.argv.includes('--apply') && r.argv.includes('--include-remote'))).toBe(true)
+  expect((await $.command.run(bfw('cleanup --force'))).text).toContain('Usage')
 })
 
 test('/bfw with no current run says so and runs nothing', async ($, on) => {
@@ -169,7 +174,23 @@ test('the pane draws a board with fields missing or of the wrong type', async ($
 })
 
 test('/bfw abort says so when the board script answers with something that is not JSON', async ($, on) => {
-  engine(on)
+  const { files } = engine(on)
+  files[`${CWD}/.bfw/r1/board.json`] = 'not json'
   await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
   expect((await $.command.run(bfw('abort'))).text).toContain('could not read the board')
+})
+
+test('/bfw abort stops running local and cloud tasks, then shows the cleanup dry run', async ($, on) => {
+  const { files, runs } = engine(on)
+  files[`${CWD}/.bfw/r1/board.json`] = JSON.stringify({ ...BOARD, tasks: [
+    { id: 'l', state: 'running', backend: 'local' },
+    { id: 'c', state: 'running', backend: 'cloud' },
+    { id: 's', state: 'running', backend: 'subagent' },
+    { id: 'd', state: 'merged', backend: 'local' },
+  ] })
+  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
+  await $.command.run(bfw('abort'))
+  const stops = runs.filter(r => r.argv.includes('stop')).map(r => r.argv[3])
+  expect(stops).toEqual(['l', 'c'])
+  expect(runs.some(r => r.argv.some(a => a.endsWith('ledger.ts')) && r.argv.includes('cleanup') && !r.argv.includes('--apply'))).toBe(true)
 })

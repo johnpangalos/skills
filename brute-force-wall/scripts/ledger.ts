@@ -51,7 +51,8 @@ type Args = { cmd: string; pos: string[]; opts: Record<string, string>; flags: S
 const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
   plan <kind> --<field> <value>...   record a resource before creating it; prints its id
                                      (worktree: --copied <path,...> for ignored files the run
-                                     copies in; dir: the folder must not exist yet)
+                                     copies in; remote-branch: --into <ref> it is merged into,
+                                     default HEAD; dir: the folder must not exist yet)
                                      kinds: ${Object.entries(KINDS).map(([k, f]) => `${k} (${f.join(", ")})`).join("; ")}
   live <id> [--<field> <value>...]   it exists now
   kept <id> --reason <why>           left in place on purpose
@@ -397,7 +398,21 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
       if (!sha) return { what, result: "gone" };
       const f = git(repo, "fetch", "-q", String(r.remote), `refs/heads/${r.name}`);
       if (f.code !== 0) return failed(f);
-      if (git(repo, "merge-base", "--is-ancestor", sha, "HEAD").code !== 0) return { what, result: "kept", detail: "unmerged" };
+      // A cloud task's branch ends in an empty report commit that is never merged: judge the
+      // commit under any empty ones at the tip.
+      let work = sha;
+      for (let i = 0; i < 10; i++) {
+        const tree = git(repo, "rev-parse", `${work}^{tree}`).out.trim();
+        const parent = git(repo, "rev-parse", "--verify", "--quiet", `${work}^1`).out.trim();
+        // only a plain empty commit: a merge's other parents hold work of their own
+        const merge = git(repo, "rev-parse", "--verify", "--quiet", `${work}^2`).code === 0;
+        if (parent === "" || merge || git(repo, "rev-parse", `${parent}^{tree}`).out.trim() !== tree) break;
+        work = parent;
+      }
+      // merged into the ref the run merges it into (--into), or the checkout's HEAD; a ref that
+      // is gone by now (the integration branch, deleted after you merged it) falls back to HEAD
+      const into = r.into !== undefined && git(repo, "rev-parse", "--verify", "--quiet", `${String(r.into)}^{commit}`).code === 0 ? String(r.into) : "HEAD";
+      if (git(repo, "merge-base", "--is-ancestor", work, into).code !== 0) return { what, result: "kept", detail: `unmerged into ${into}` };
       const d = git(repo, "push", "-q", String(r.remote), "--delete", String(r.name));
       return d.code === 0 ? { what, result: "released" } : failed(d);
     }

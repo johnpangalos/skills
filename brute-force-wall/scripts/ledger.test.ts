@@ -429,6 +429,56 @@ test("C3 --include-remote closes the pr and deletes only a merged remote branch"
   assert.match(r.out, /session_abc/);
 });
 
+test("C9 a remote branch with --into is deleted once merged into that ref, not HEAD", () => {
+  const s = setUp();
+  const origin = join(s.root, "origin.git");
+  sh(s.root, "git", "init", "-q", "--bare", origin);
+  sh(s.repo, "git", "remote", "add", "origin", origin);
+  sh(s.repo, "git", "checkout", "-q", "-b", "bfw/r1/t");
+  writeFileSync(join(s.repo, "t.txt"), "t\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "task");
+  sh(s.repo, "git", "push", "-q", "origin", "bfw/r1/t");
+  sh(s.repo, "git", "checkout", "-q", "-b", "bfw/r1/main", "main");
+  sh(s.repo, "git", "merge", "-q", "--no-ff", "--no-edit", "bfw/r1/t");
+  sh(s.repo, "git", "checkout", "-q", "main");
+  const into = idOf(s.run("plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", "bfw/r1/t", "--into", "bfw/r1/main"));
+  s.run("live", into);
+  assert.equal(s.run("cleanup", "--apply", "--include-remote").code, 0);
+  assert.equal(list(s.run)[0]!.state, "released");
+  assert.equal(sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/r1/t"), "");
+});
+
+test("C9 an empty report commit at the tip is skipped, but one that is a merge is not: its other parent may be unmerged work", () => {
+  const s = setUp();
+  const origin = join(s.root, "origin.git");
+  sh(s.root, "git", "init", "-q", "--bare", origin);
+  sh(s.repo, "git", "remote", "add", "origin", origin);
+  sh(s.repo, "git", "checkout", "-q", "-b", "side");
+  writeFileSync(join(s.repo, "q.txt"), "hidden\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "hidden work");
+  for (const [name, merge] of [["plain", false], ["merged", true]] as const) {
+    sh(s.repo, "git", "checkout", "-q", "-b", `bfw/r1/${name}`, "main");
+    writeFileSync(join(s.repo, `${name}.txt`), "work\n");
+    sh(s.repo, "git", "add", "-A");
+    sh(s.repo, "git", "commit", "-qm", "work");
+    const work = sh(s.repo, "git", "rev-parse", "HEAD");
+    if (merge) sh(s.repo, "git", "merge", "-q", "-s", "ours", "--no-ff", "-m", "bfw-report", "side");
+    else sh(s.repo, "git", "commit", "-q", "--allow-empty", "-m", "bfw-report");
+    sh(s.repo, "git", "push", "-q", "origin", `bfw/r1/${name}`);
+    sh(s.repo, "git", "checkout", "-q", "main");
+    sh(s.repo, "git", "merge", "-q", "--no-ff", "--no-edit", work);
+  }
+  const ids = ["plain", "merged"].map(n => idOf(s.run("plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", `bfw/r1/${n}`)));
+  ids.forEach(id => s.run("live", id));
+  assert.equal(s.run("cleanup", "--apply", "--include-remote").code, 0);
+  const st = Object.fromEntries(list(s.run).map(x => [x.id, x.state]));
+  assert.equal(st[ids[0]!], "released");
+  assert.equal(st[ids[1]!], "kept");
+  assert.notEqual(sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/r1/merged"), "");
+});
+
 test("C4 a second --apply does nothing", () => {
   const w = world();
   try {

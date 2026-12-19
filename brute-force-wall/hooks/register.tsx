@@ -1,6 +1,6 @@
 // brute-force-wall's mod, Phase 2 (observe mode). It gives the lead:
 //   - the bfw_board tool: the board ops (scripts/board.ts) without a shell;
-//   - /bfw status | pause | resume | budget <usd> | cleanup [--apply] | abort | pane;
+//   - /bfw status | pause | resume | budget <usd> | cleanup [--apply] [--include-remote] | abort | pane;
 //   - a pane with the current run's tasks, refreshed from board.json;
 //   - the judge guard, observing only: what it would deny goes to .bfw/<run>/guard.jsonl.
 // The current run is the one named in <session cwd>/.bfw/current. The scripts do the work; the
@@ -21,7 +21,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'bfw',
       description: 'brute-force-wall: the current run',
-      argumentHint: 'status | pause | resume | budget <usd> | cleanup [--apply] | abort | pane',
+      argumentHint: 'status | pause | resume | budget <usd> | cleanup [--apply] [--include-remote] | abort | pane',
     })
     await $.tool.register({
       name: TOOL,
@@ -64,9 +64,12 @@ export const register: Register = on => {
       const usd = Number(rest[0])
       return { text: await say($, 'board.ts', ['budget'], JSON.stringify({ usd })) }
     }
-    if (sub === 'cleanup') return { text: await say($, 'ledger.ts', rest[0] === '--apply' ? ['cleanup', '--apply'] : ['cleanup'], '') }
+    if (sub === 'cleanup') {
+      if (rest.some(a => a !== '--apply' && a !== '--include-remote')) return { text: 'Usage: /bfw cleanup [--apply] [--include-remote]' }
+      return { text: await say($, 'ledger.ts', ['cleanup', ...new Set(rest)], '') }
+    }
     if (sub === 'abort') return { text: await abort($) }
-    return { text: `Unknown: /bfw ${sub}. Try status, pause, resume, budget <usd>, cleanup [--apply], abort or pane.` }
+    return { text: `Unknown: /bfw ${sub}. Try status, pause, resume, budget <usd>, cleanup [--apply] [--include-remote], abort or pane.` }
   })
 
   on('tool.call', async ($, e, next) => {
@@ -121,7 +124,8 @@ async function say($: EngineInterface, name: string, args: string[], stdin: stri
   return `${r.stdout}${r.exitCode === 0 ? '' : r.stderr}`.trim() || '(no output)'
 }
 
-// Stops every running local worker, then shows what cleanup would release.
+// Stops every running local worker and blocks every running cloud task (its session is stopped
+// in the app), then shows what cleanup would release.
 async function abort($: EngineInterface): Promise<string> {
   const shown = await script($, 'board.ts', ['show'], '')
   if (shown.exitCode !== 0) return shown.stderr
@@ -132,7 +136,7 @@ async function abort($: EngineInterface): Promise<string> {
     return `could not read the board: ${shown.stdout.slice(0, 200)}`
   }
   const lines: string[] = []
-  for (const t of tasks.filter(x => x.state === 'running' && x.backend === 'local')) {
+  for (const t of tasks.filter(x => x.state === 'running' && (x.backend === 'local' || x.backend === 'cloud'))) {
     lines.push(await say($, 'driver.ts', ['stop', t.id], ''))
   }
   lines.push(await say($, 'ledger.ts', ['cleanup'], ''))

@@ -270,6 +270,17 @@ test("B3 worker sets the worker of a running task, and only of a running one", (
   assert.equal(s.board().tasks[0].worker, "123");
 });
 
+test("C1 a cloud task is accepted, its done needs a sha, and its split sub-tasks stay cloud", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("c", { backend: "cloud", model: "sonnet" }), task("d", { backend: "cloud", model: "sonnet" })] });
+  s.ok("move", { id: "c", to: "running" });
+  s.ok("report", { id: "c", text: report({ status: "done", summary: "s", checks: [], left_running: [] }) });
+  assert.equal(s.board().tasks[0].state, "failed", "done without a sha");
+  s.ok("move", { id: "d", to: "running" });
+  s.ok("report", { id: "d", text: report({ status: "split", summary: "s", checks: [], left_running: [], split: [{ id: "x", title: "x", files: ["d/x"], done_check: "true" }] }) });
+  assert.equal(s.board().tasks.find((x: { id: string }) => x.id === "d-x").backend, "cloud");
+});
+
 test("B7 unknown op, missing --dir, and help", () => {
   const s = setUp();
   assert.equal(s.op("frobnicate").code, 1);

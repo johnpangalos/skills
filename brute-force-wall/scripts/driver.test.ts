@@ -2,7 +2,7 @@
 // `node --test "brute-force-wall/scripts/*.test.ts"`, from the repo root.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -448,9 +448,10 @@ test("D7 gate runs scripts/check.sh on the integration worktree", () => {
 
 // ---------- D8, E1 ----------
 
-test("D8 the driver never pushes, calls gh, forces, or resets", () => {
+test("D8 C8 the driver pushes in one place only, never calls gh, forces, or resets", () => {
   const src = readFileSync(DRIVER, "utf8");
-  for (const bad of [/"push"/, /"gh"/, /--force/, /"-D"/, /"--hard"/, /reset/]) assert.doesNotMatch(src, bad);
+  for (const bad of [/"gh"/, /--force/, /"-f"/, /"\+/, /"-D"/, /"--hard"/, /reset/]) assert.doesNotMatch(src, bad);
+  assert.equal(src.match(/"push"/g)?.length, 1, "one push, in pushIntegration");
 });
 
 test("E1 ledger cleanup --id acts only on the named records", () => {
@@ -463,4 +464,201 @@ test("E1 ledger cleanup --id acts only on the named records", () => {
   const after_ = Object.fromEntries(s.ledger().map(x => [x.id, x.state]));
   assert.equal(after_[wt.id!], "released");
   assert.equal(after_[br.id!], "live");
+});
+
+// ---------- Phase 3: cloud tasks ----------
+
+// A run whose repo has an origin: a bare repo in the temp root.
+function withOrigin() {
+  const s = setUp();
+  const origin = join(s.root, "origin.git");
+  sh(s.root, "git", "init", "-q", "--bare", "-b", "main", origin);
+  sh(s.repo, "git", "remote", "add", "origin", origin);
+  sh(s.repo, "git", "push", "-q", "origin", "main");
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  return { ...s, origin };
+}
+
+const cloudTask = (id: string, extra: Record<string, unknown> = {}) => ({ id, title: id, files: [`${id}/**`], depends_on: [], done_check: `test -f ${id}/done.txt`, backend: "cloud", model: "sonnet", ...extra });
+
+// What a cloud worker does with its brief: branch from origin's integration branch, commit,
+// end with an empty commit carrying the report, push.
+function fakeCloud(s: ReturnType<typeof withOrigin>, id: string, { sha, extra, side }: { sha?: string; extra?: boolean; side?: boolean } = {}) {
+  const clone = join(s.root, `cloud-${id}`);
+  sh(s.root, "git", "clone", "-q", s.origin, clone);
+  sh(clone, "git", "config", "user.email", "c@example.invalid");
+  sh(clone, "git", "config", "user.name", "c");
+  sh(clone, "git", "checkout", "-q", "-b", `bfw/r1/${id}`, "origin/bfw/r1/main");
+  mkdirSync(join(clone, id));
+  writeFileSync(join(clone, id, "done.txt"), "ok\n");
+  sh(clone, "git", "add", "-A");
+  sh(clone, "git", "commit", "-qm", `${id}: the work`);
+  const work = sh(clone, "git", "rev-parse", "HEAD");
+  const report = JSON.stringify({ status: "done", summary: `${id} done`, verified_sha: sha ?? work, checks: [`test -f ${id}/done.txt: passed`], left_running: [] });
+  const message = "```bfw-report\n" + report + "\n```";
+  if (extra) {
+    writeFileSync(join(clone, id, "extra.txt"), "slipped in\n");
+    sh(clone, "git", "add", "-A");
+  }
+  if (side) {
+    // a report commit that is a merge: its second parent is work the lead never sees
+    sh(clone, "git", "checkout", "-q", "-b", "side", "origin/bfw/r1/main");
+    writeFileSync(join(clone, "q.txt"), "hidden\n");
+    sh(clone, "git", "add", "-A");
+    sh(clone, "git", "commit", "-qm", "hidden work");
+    sh(clone, "git", "checkout", "-q", `bfw/r1/${id}`);
+    sh(clone, "git", "merge", "-q", "-s", "ours", "--no-ff", "-m", "bfw-report", "-m", message, "side");
+  } else sh(clone, "git", "commit", "-q", "--allow-empty", "-m", "bfw-report", "-m", message);
+  sh(clone, "git", "push", "-q", "origin", `bfw/r1/${id}`);
+  return work;
+}
+
+const remoteHas = (s: ReturnType<typeof withOrigin>, ref: string) => spawnSync("git", ["ls-remote", "--exit-code", s.origin, `refs/heads/${ref}`]).status === 0;
+
+test("C2-C6 a cloud task: start pushes the integration branch and claims it, attach records the session, poll reads the pushed report, merge pushes the result", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  const started = s.ok(["start", "c"]);
+  assert.match(started.out, /briefs\/c\.md/);
+  assert.match(started.out, /attach c --session/);
+  assert.ok(remoteHas(s, "bfw/r1/main"), "the integration branch is on origin");
+  assert.equal(s.task("c").state, "running");
+  assert.ok(!existsSync(join(s.dir, "worktrees", "c")), "no worktree for a cloud task");
+  const brief = readFileSync(join(s.dir, "briefs", "c.md"), "utf8");
+  assert.match(brief, /origin\/bfw\/r1\/main/);
+  assert.match(brief, /--allow-empty/);
+  s.ok(["attach", "c", "--session", "session_01abc"]);
+  assert.equal(s.task("c").worker, "session_01abc");
+  assert.ok(s.ledger().some(r => r.kind === "cloud-session" && r.session === "session_01abc" && r.state === "live"));
+
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "running", "nothing pushed yet");
+  const work = fakeCloud(s, "c");
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "review");
+  assert.equal(s.task("c").verified_sha, work);
+
+  s.ok(["merge", "c"]);
+  assert.equal(s.task("c").state, "merged");
+  const pushed = sh(s.repo, "git", "ls-remote", s.origin, "refs/heads/bfw/r1/main").split(/\s/)[0];
+  assert.equal(pushed, sh(s.integration, "git", "rev-parse", "HEAD"), "merge pushed the integration branch");
+  assert.ok(existsSync(join(s.integration, "c", "done.txt")));
+  assert.equal(sh(s.integration, "git", "log", "-1", "--format=%P").split(" ")[1], work, "the report commit isn't merged");
+
+  const fin = s.ok(["finish", "c"]);
+  assert.match(fin.out, /include-remote/);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/c"], { cwd: s.repo }).status, 1, "local branch deleted");
+  const dry = spawnSync(process.execPath, [LEDGER, "cleanup", "--dir", s.dir], { cwd: s.repo, encoding: "utf8" });
+  assert.match(dry.stdout, /remote branch origin\/bfw\/r1\/c: needs --include-remote/);
+  assert.match(dry.stdout, /archive cloud session session_01abc/);
+  const apply = spawnSync(process.execPath, [LEDGER, "cleanup", "--apply", "--include-remote", "--dir", s.dir], { cwd: s.repo, encoding: "utf8" });
+  assert.ok(!remoteHas(s, "bfw/r1/c"), `the merged task branch is deleted on origin: ${apply.stdout}${apply.stderr}`);
+});
+
+test("C2 start refuses a cloud task with no origin, or an origin whose integration branch went elsewhere, and claims nothing", () => {
+  const s = initialised();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  const r = s.run(["start", "c"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /origin/);
+  assert.equal(s.task("c").state, "todo");
+
+  const o = withOrigin();
+  o.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  const other = join(o.root, "other");
+  sh(o.root, "git", "clone", "-q", o.origin, other);
+  sh(other, "git", "commit", "-q", "--allow-empty", "-m", "someone else", "--author", "x <x@example.invalid>");
+  sh(other, "git", "-c", "user.email=x@example.invalid", "-c", "user.name=x", "push", "-q", "origin", "HEAD:refs/heads/bfw/r1/main");
+  const d = o.run(["start", "c"]);
+  assert.equal(d.code, 1);
+  assert.match(d.err, /diverged|not .*ancestor|elsewhere/);
+  assert.equal(o.task("c").state, "todo");
+});
+
+test("C3 attach refuses a task that isn't a running cloud task, and an id that isn't a session id", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c"), { ...cloudTask("l"), backend: "local" }] }));
+  assert.equal(s.run(["attach", "c", "--session", "session_1"]).code, 1, "not running");
+  s.ok(["start", "c"]);
+  assert.equal(s.run(["attach", "c", "--session", "rm -rf /"]).code, 1);
+  assert.equal(s.run(["attach", "c", "--session", ""]).code, 1);
+  assert.equal(s.run(["attach", "l", "--session", "session_1"]).code, 1, "not cloud");
+  s.ok(["attach", "c", "--session", "cse_123"]);
+});
+
+test("C4 a cloud worker that never reports fails after the timeout; a report with the wrong sha fails it", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("a"), cloudTask("b")] }));
+  s.ok(["start", "a"]);
+  s.ok(["start", "b"]);
+  s.ok(["attach", "a", "--session", "session_a"]);
+  s.ok(["attach", "b", "--session", "session_b"]);
+  fakeCloud(s, "b", { sha: "abcdef1234567" });
+  s.ok(["poll"]);
+  assert.equal(s.task("a").state, "running");
+  assert.equal(s.task("b").state, "failed");
+  assert.match(s.task("b").reason, /sha/);
+  const late = spawnSync(process.execPath, [DRIVER, "poll", "--dir", s.dir], { cwd: s.repo, env: { ...s.env, BFW_CLOUD_TIMEOUT_MIN: "0" }, encoding: "utf8" });
+  assert.equal(late.status, 0, late.stderr);
+  assert.equal(s.task("a").state, "failed");
+  assert.match(s.task("a").reason, /no report/);
+});
+
+test("C7 a cloud task gets no fix round", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  s.ok(["start", "c"]);
+  s.ok(["attach", "c", "--session", "session_c"]);
+  fakeCloud(s, "c");
+  s.ok(["poll"]);
+  const r = s.run(["fix", "c"], "a finding");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /cloud/);
+});
+
+test("C4 wait waits on cloud tasks too, fetching at its own slower pace", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  s.ok(["start", "c"]);
+  s.ok(["attach", "c", "--session", "session_c"]);
+  const quick = spawnSync(process.execPath, [DRIVER, "wait", "--timeout-sec", "2", "--dir", s.dir], { cwd: s.repo, env: { ...s.env, BFW_CLOUD_POLL_SEC: "1" }, encoding: "utf8" });
+  assert.match(quick.stdout, /still running after 2 s: c/);
+  fakeCloud(s, "c");
+  const done = spawnSync(process.execPath, [DRIVER, "wait", "--timeout-sec", "10", "--dir", s.dir], { cwd: s.repo, env: { ...s.env, BFW_CLOUD_POLL_SEC: "1" }, encoding: "utf8" });
+  assert.match(done.stdout, /c: review/);
+});
+
+test("C4 a report commit that changes files, or is a merge, fails the task; cleanup keeps such a branch", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("x"), cloudTask("m")] }));
+  for (const id of ["x", "m"]) {
+    s.ok(["start", id]);
+    s.ok(["attach", id, "--session", `session_${id}`]);
+  }
+  fakeCloud(s, "x", { extra: true });
+  fakeCloud(s, "m", { side: true });
+  s.ok(["poll"]);
+  assert.equal(s.task("x").state, "failed");
+  assert.match(s.task("x").reason, /report commit/);
+  assert.equal(s.task("m").state, "failed");
+  assert.match(s.task("m").reason, /report commit/);
+  const apply = spawnSync(process.execPath, [LEDGER, "cleanup", "--apply", "--include-remote", "--dir", s.dir], { cwd: s.repo, encoding: "utf8" });
+  assert.ok(remoteHas(s, "bfw/r1/m"), `the hidden work isn't deleted: ${apply.stdout}`);
+  assert.ok(remoteHas(s, "bfw/r1/x"));
+});
+
+test("C4 origin being unreachable doesn't count toward the no-report timeout", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  s.ok(["start", "c"]);
+  s.ok(["attach", "c", "--session", "session_c"]);
+  fakeCloud(s, "c");
+  const away = `${s.origin}.away`;
+  renameSync(s.origin, away);
+  const r = spawnSync(process.execPath, [DRIVER, "poll", "--dir", s.dir], { cwd: s.repo, env: { ...s.env, BFW_CLOUD_TIMEOUT_MIN: "0" }, encoding: "utf8" });
+  assert.match(r.stderr, /couldn't fetch/);
+  assert.equal(s.task("c").state, "running");
+  renameSync(away, s.origin);
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "review");
 });

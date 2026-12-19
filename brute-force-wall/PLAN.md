@@ -500,3 +500,61 @@ If it costs more without one of those gains, it doesn't ship.
   file in it was copied in.
 - **A claim with no worker.** `start` and `fix` claim the task (`started_at`) before launching.
   If the driver dies in between, `poll`/`wait` fail the task after 60 s, with nothing to wait for.
+
+## Phase 3 results: what changed in this plan
+
+- **The lead starts cloud workers; the driver does the rest.** No script can start an
+  Anthropic-hosted cloud session, so `driver start <cloud task>` gets everything ready and the
+  lead calls `start_session` (`target: "cloud"`) with the brief, then `driver attach <task>
+  --session <id>`. The user's approval of a task plan that names cloud tasks is the ask for
+  those sessions.
+- **The worker moves onto the run's branch itself.** A cloud session starts from the lead's own
+  pushed branch (or the default branch), not from `bfw/<run>/main`, so the cloud brief opens
+  with `git fetch origin bfw/<run>/main` and `git checkout -b bfw/<run>/<task>` from it. The
+  branch the session starts on must carry the setup (check.sh, the Stop hook, deny rules): the
+  repo's hooks and rules load from it.
+- **The report is an empty commit.** The worker ends with `git commit --allow-empty` whose
+  message is the bfw-report block, and pushes. `poll`/`wait` fetch the task branch and read the
+  tip's message; the verified commit is its first parent, so the report never enters a merge.
+  `wait` fetches cloud branches every 30 s (`BFW_CLOUD_POLL_SEC`) and fails a task with no
+  report after 90 min (`BFW_CLOUD_TIMEOUT_MIN`).
+- **Local merge, then push.** A cloud task merges like a local one (the verified commit, the
+  done_check on the merged tree), from a local branch made at that commit and ledgered. Then
+  the driver pushes `bfw/<run>/main` so later cloud tasks start from it. That is the driver's
+  only push: never with force, and never over an origin copy with commits the run didn't make.
+  No PRs yet: CI on task PRs into `bfw/<run>/main` is a later addition, not a correctness need.
+- **No fix round for a cloud task.** A cloud session can't be resumed from a script; a blocking
+  finding blocks the task, and the lead adds a new one.
+- **Cleanup.** Remote branches carry `--into bfw/<run>/main`; cleanup skips empty commits at a
+  branch's tip (the report) and deletes it only once the work under them is merged there, and
+  only with `--include-remote` after the user's yes. Cloud sessions are listed for the user to
+  archive; neither a script nor the lead can.
+- **Breaking pass (Haiku).** It found 3 failures, all fixed with tests seen failing first:
+  - a report commit that was a merge hid its second parent's work from cleanup, which then
+    deleted the branch;
+  - an origin outage counted toward the no-report timeout;
+  - a report commit that changed files was merged without those changes.
+
+  A report commit must now have one parent and no changes, and cleanup's walk past empty
+  commits stops at a merge. It held on these:
+  - pushes after the report;
+  - a force-push to a new history;
+  - hidden work between the verified sha and the report;
+  - two reports at once;
+  - split and blocked reports;
+  - a branch already on origin.
+- **Real run (P1), run `p3` on `johnpangalos/skills`.** One local and one cloud task, both
+  Haiku-sized marker files, passed end to end:
+  - The local worker cost $0.007. Its merge pushed `bfw/p3/main` while the cloud task was
+    open.
+  - The cloud worker followed the brief as written: it fetched and branched from that pushed
+    `bfw/p3/main` (so it had the local task's work), changed one file and pushed `bfw/p3/c`
+    with an empty report commit. So a cloud session may push `bfw/...` branches.
+  - `poll` moved the task to review. The merge, gate and push all worked.
+  - `cleanup --include-remote` deleted `origin/bfw/p3/c` and rightly kept `bfw/p3/main` (merged
+    into nothing). The lead deleted that branch by hand, with the user's yes.
+  - Learned: **a lead under Remote Control can't start cloud sessions.** The app refuses
+    `start_session` with target cloud there. The lead skill now says what to do then: hand the
+    user the brief, or run the task locally.
+  - Phase 4: `D finish-run` should delete `bfw/<run>/main` (local and origin) once the user
+    has taken the result, since cleanup correctly won't.

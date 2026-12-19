@@ -10,7 +10,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
-export type Backend = "local" | "subagent";
+export type Backend = "local" | "cloud" | "subagent";
 export type State = "todo" | "running" | "review" | "merged" | "failed" | "split" | "blocked";
 export type Task = {
   id: string;
@@ -46,7 +46,7 @@ export type Board = {
 
 export class Fail extends Error {}
 
-const BACKENDS = new Set(["local", "subagent"]);
+const BACKENDS = new Set(["local", "cloud", "subagent"]);
 const MOVES: Record<State, State[]> = {
   todo: ["running"],
   running: ["review", "failed", "split", "blocked"],
@@ -63,7 +63,7 @@ const PAUSE_AT = 0.8; // dispatch stops once this share of the run's budget is s
 
 const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdin)
   init    {goal, done[], out_of_scope[], budget_usd?, concurrency?}
-  add     {tasks: [{id, title, files[], depends_on[], done_check, backend: local|subagent, model, budget_usd?}]}
+  add     {tasks: [{id, title, files[], depends_on[], done_check, backend: local|cloud|subagent, model, budget_usd?}]}
   move    {id, to, worker?, branch?, verified_sha?, reason?}   todo → running → review → merged;
           running → failed | split | blocked; review → running (one fix round) | failed | blocked;
           blocked → todo
@@ -129,7 +129,7 @@ const OPS: Record<string, Op> = {
     const text = typeof input.text === "string" ? input.text : "";
     let rep: Record<string, unknown>;
     try {
-      rep = parseReport(text, t.backend === "local");
+      rep = parseReport(text, t.backend !== "subagent");
     } catch (err) {
       move(board, t, "failed", { reason: `no valid report: ${(err as Error).message}` });
       return { board, out: `${t.id}: failed (${t.reason})\n` };
@@ -275,7 +275,7 @@ function newTask(raw: unknown, parent: string): Task {
     cost_usd: 0,
   };
   if (t.files.length === 0) throw new Fail(`${t.id}: files can't be empty`);
-  if (!BACKENDS.has(t.backend)) throw new Fail(`${t.id}: backend must be local or subagent`);
+  if (!BACKENDS.has(t.backend)) throw new Fail(`${t.id}: backend must be local, cloud or subagent`);
   if (!ID.test(t.id)) throw new Fail(`task id ${t.id} is too long`);
   if (t.id === "main") throw new Fail("task id main is taken: the run's integration branch is bfw/<run>/main");
   if (r.budget_usd !== undefined) t.budget_usd = money(r.budget_usd, "budget_usd");

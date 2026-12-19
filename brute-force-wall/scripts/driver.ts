@@ -24,6 +24,7 @@ import { type Board, boardOp, Fail, readBoard, type Task, whyNot } from "./board
 
 const LEDGER = new URL("./ledger.ts", import.meta.url).pathname;
 const BRIEF = new URL("../skills/worker/brief.md", import.meta.url).pathname;
+const CLOUD_BRIEF = new URL("../skills/worker/cloud-brief.md", import.meta.url).pathname;
 const INTEGRATION = "_integration";
 const TOOLS = "Bash,Read,Edit,Write,Glob,Grep,Agent,Skill";
 const RUN_ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
@@ -39,7 +40,8 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
   fix <task>                      (findings as text on stdin) resume the worker for its fix round
   merge <task>                    merge a reviewed task into bfw/<run>/main if its check passes
   finish <task>                   release the task's worktree, branch, Claude data and process
-  stop <task>                     stop a running worker
+  stop <task>                     stop a running worker (a cloud task: block it; you stop the session)
+  attach <task> --session <id>    record the cloud session started for a cloud task
   gate                            run scripts/check.sh on the integration worktree`;
 
 type Ctx = { dir: string; run: string; repo: string; flags: Record<string, string> };
@@ -68,7 +70,7 @@ function main(argv: string[]): number {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, start, poll, wait, fix, merge, finish, stop, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, start, attach, poll, wait, fix, merge, finish, stop, gate };
 
 // ---------- commands ----------
 
@@ -101,13 +103,14 @@ function add(c: Ctx): number {
 function start(c: Ctx, pos: string[]): number {
   const board = needBoard(c);
   const t = task(board, pos[0]);
-  if (t.backend !== "local") throw new Fail(`${t.id} is a ${t.backend} task: the lead runs it with the Agent tool, not the driver`);
+  if (t.backend === "subagent") throw new Fail(`${t.id} is a subagent task: the lead runs it with the Agent tool, not the driver`);
   if (t.state !== "todo") throw new Fail(`${t.id} is ${t.state}, not todo`);
   const why = whyNot(board, t);
   if (why !== undefined) throw new Fail(`${t.id} can't start: ${why}`);
   const branch = `bfw/${c.run}/${t.id}`;
   const path = join(c.dir, "worktrees", t.id);
   notThere(c, branch, path);
+  if (t.backend === "cloud") return startCloud(c, board, t, branch);
 
   // Claim the task first, under the board's lock: of two starts racing for clashing files, one
   // wins here and the other has made nothing yet.
@@ -147,6 +150,7 @@ function launchTask(c: Ctx, board: Board, t: Task, branch: string, path: string)
 
 function fix(c: Ctx, pos: string[]): number {
   const t = task(needBoard(c), pos[0]);
+  if (t.backend === "cloud") throw new Fail(`${t.id} is a cloud task: a cloud session can't be resumed from here, so block it or add a new task for the findings`);
   if (t.state !== "review") throw new Fail(`${t.id} is ${t.state}; only a task in review gets a fix round`);
   if (t.rounds >= 1) throw new Fail(`${t.id} already had its fix round`);
   const findings = readFileSync(0, "utf8").trim();
@@ -212,10 +216,15 @@ function wait(c: Ctx): number {
   const limit = Number(c.flags["timeout-sec"] ?? 600);
   if (!Number.isFinite(limit) || limit <= 0) throw new Fail("--timeout-sec must be a number of seconds");
   const until = Date.now() + limit * 1000;
+  // A local worker is a file to read; a cloud one is a fetch from origin, so it is asked less often.
+  const cloudEvery = Number(process.env.BFW_CLOUD_POLL_SEC ?? 30) * 1000;
+  let cloudAt = 0;
   for (;;) {
-    const changed = pollOnce(c);
+    const cloud = Date.now() >= cloudAt;
+    if (cloud) cloudAt = Date.now() + cloudEvery;
+    const changed = pollOnce(c, cloud);
     if (changed.length > 0) return out(changed.join(""));
-    const running = needBoard(c).tasks.filter(t => t.state === "running" && t.backend === "local");
+    const running = needBoard(c).tasks.filter(t => t.state === "running" && t.backend !== "subagent");
     if (running.length === 0) return out("nothing running\n");
     if (Date.now() > until) return out(`still running after ${limit} s: ${running.map(t => t.id).join(", ")}\n`);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
@@ -223,10 +232,17 @@ function wait(c: Ctx): number {
 }
 
 // Reads every finished local worker into the board; returns a line per task it moved.
-function pollOnce(c: Ctx): string[] {
+function pollOnce(c: Ctx, cloud = true): string[] {
   const moved: string[] = [];
   for (const t of needBoard(c).tasks) {
-    if (t.state !== "running" || t.backend !== "local") continue;
+    if (t.state !== "running") continue;
+    if (t.backend === "cloud") {
+      if (!cloud) continue;
+      const line = pollCloud(c, t);
+      if (line !== undefined) moved.push(line);
+      continue;
+    }
+    if (t.backend !== "local") continue;
     if (!t.worker) {
       // Claimed by a start (or fix) that died before its worker began: nothing will ever report.
       const grace = Number(process.env.BFW_CLAIM_GRACE_MS ?? 60_000);
@@ -259,11 +275,18 @@ function merge(c: Ctx, pos: string[]): number {
     process.stderr.write(`${t.id}: blocked: ${reason}\n`);
     return 1;
   };
-  if (mustGit(wt, "status", "--porcelain") !== "") return block("its worktree has uncommitted changes");
-  const head = mustGit(wt, "rev-parse", "HEAD");
-  if (!t.verified_sha || !head.startsWith(t.verified_sha)) return block(`its head ${head.slice(0, 12)} isn't the verified sha ${t.verified_sha ?? "(none)"}`);
-  const tip = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).out.trim();
-  if (tip !== head) return block(`its branch ${branch} is at ${tip.slice(0, 12) || "nothing"}, not the verified sha ${head.slice(0, 12)}`);
+  let head: string;
+  if (t.backend === "cloud") {
+    const got = cloudHead(c, t, branch);
+    if (typeof got !== "string") return block(got.why);
+    head = got;
+  } else {
+    if (mustGit(wt, "status", "--porcelain") !== "") return block("its worktree has uncommitted changes");
+    head = mustGit(wt, "rev-parse", "HEAD");
+    if (!t.verified_sha || !head.startsWith(t.verified_sha)) return block(`its head ${head.slice(0, 12)} isn't the verified sha ${t.verified_sha ?? "(none)"}`);
+    const tip = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).out.trim();
+    if (tip !== head) return block(`its branch ${branch} is at ${tip.slice(0, 12) || "nothing"}, not the verified sha ${head.slice(0, 12)}`);
+  }
 
   // From here the integration worktree was clean, so anything in it that isn't the merge came
   // from the done_check; on every way out but success it goes back to how it was.
@@ -308,7 +331,148 @@ function merge(c: Ctx, pos: string[]): number {
     return block(`merge failed: ${(err as Error).message.split("\n")[0]}`);
   }
   out(boardOp(c.dir, "move", { id: t.id, to: "merged" }));
-  return out(`${t.id}: merged into bfw/${c.run}/main\n`);
+  out(`${t.id}: merged into bfw/${c.run}/main\n`);
+  if (hasCloud(c)) {
+    // cloud tasks start from origin's copy, so it must hold every merge before the next starts
+    const p = pushIntegration(c);
+    if (p !== undefined) {
+      process.stderr.write(`${t.id} is merged here, but pushing bfw/${c.run}/main failed: ${p}\nPush it before the next cloud task starts.\n`);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// ---------- cloud tasks ----------
+// A cloud worker is a cloud session the lead starts with the app's start_session: no script can.
+// The driver gets everything else ready, and reads the result from what the worker pushes: its
+// branch bfw/<run>/<task>, ending in an empty commit whose message is the report.
+
+function startCloud(c: Ctx, board: Board, t: Task, branch: string): number {
+  if (git(c.repo, "remote", "get-url", "origin").code !== 0) throw new Fail(`${t.id} is a cloud task, and this repo has no origin remote to share branches through`);
+  if (git(c.repo, "ls-remote", "--exit-code", "origin", `refs/heads/${branch}`).code === 0) throw new Fail(`branch ${branch} already exists on origin`);
+  const problem = integrationProblem(c);
+  if (problem !== undefined) throw new Fail(problem);
+  out(boardOp(c.dir, "move", { id: t.id, to: "running", branch }));
+  try {
+    const p = pushIntegration(c);
+    if (p !== undefined) throw new Fail(p);
+    const r = ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", branch, "--into", `bfw/${c.run}/main`, "--task", t.id);
+    mkdirSync(join(c.dir, "briefs"), { recursive: true });
+    const file = join(c.dir, "briefs", `${t.id}.md`);
+    writeFileSync(file, briefFor(board, t, branch, CLOUD_BRIEF));
+    out(`${t.id}: ready for a cloud session. Start it with start_session (target "cloud"), the brief in ${file}, then run:\n  driver attach ${t.id} --session <its id>\n(remote branch record ${r})\n`);
+    return 0;
+  } catch (err) {
+    boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `couldn't start: ${(err as Error).message}` });
+    throw err;
+  }
+}
+
+function attach(c: Ctx, pos: string[]): number {
+  const t = task(needBoard(c), pos[0]);
+  const session = c.flags.session ?? "";
+  if (t.backend !== "cloud") throw new Fail(`${t.id} is a ${t.backend} task, not a cloud one`);
+  if (t.state !== "running") throw new Fail(`${t.id} is ${t.state}; attach the session right after start`);
+  if (!/^(session_|cse_)[A-Za-z0-9_-]{1,100}$/.test(session)) throw new Fail(`--session ${JSON.stringify(session)} isn't a cloud session id (session_… or cse_…)`);
+  const id = ledger(c, "plan", "cloud-session", "--session", session, "--task", t.id);
+  ledger(c, "live", id);
+  out(boardOp(c.dir, "worker", { id: t.id, worker: session }));
+  return 0;
+}
+
+// Reads a running cloud task's pushed report, if there is one; returns a line if it moved.
+function pollCloud(c: Ctx, t: Task): string | undefined {
+  const branch = t.branch ?? `bfw/${c.run}/${t.id}`;
+  const f = git(c.repo, "fetch", "-q", "origin", `refs/heads/${branch}`);
+  if (f.code === 0) {
+    const tip = mustGit(c.repo, "rev-parse", "FETCH_HEAD");
+    const rec = taskRecords(c, t).find(r => r.kind === "remote-branch");
+    if (rec !== undefined) runLedger(c, "live", rec.id);
+    const message = mustGit(c.repo, "log", "-1", "--format=%B", tip);
+    if (message.includes("```bfw-report")) {
+      const bad = reportShape(c, tip);
+      if (bad !== undefined) return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `the report commit ${bad}; it must be an empty commit on top of the work` });
+      const parent = git(c.repo, "rev-parse", "--verify", "--quiet", `${tip}^1`).out.trim();
+      const sha = /"verified_sha"\s*:\s*"([0-9a-f]{7,40})"/.exec(message)?.[1];
+      if (sha !== undefined && !parent.startsWith(sha)) {
+        return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `the report's verified_sha ${sha} isn't the commit under the report (${parent.slice(0, 12)})` });
+      }
+      return boardOp(c.dir, "report", { id: t.id, text: message });
+    }
+  } else if (!/couldn't find remote ref|not our ref/i.test(f.err)) {
+    // origin unreachable: no news either way, so it doesn't count toward the timeout
+    process.stderr.write(`${t.id}: couldn't fetch ${branch}: ${f.err.trim().split("\n")[0]}\n`);
+    return undefined;
+  }
+  const limit = Number(process.env.BFW_CLOUD_TIMEOUT_MIN ?? 90) * 60_000;
+  const since = Date.parse(t.started_at ?? "");
+  if (Number.isFinite(since) && Date.now() - since >= limit) {
+    return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `no report from the cloud worker after ${limit / 60_000} min; stop its session in the app` });
+  }
+  return undefined;
+}
+
+// The commit to merge for a cloud task: the verified commit under its report, made a local
+// branch (ledgered, tracking the integration branch so it can be deleted once merged there).
+function cloudHead(c: Ctx, t: Task, branch: string): string | { why: string } {
+  const f = git(c.repo, "fetch", "-q", "origin", `refs/heads/${branch}`);
+  if (f.code !== 0) return { why: `couldn't fetch ${branch}: ${f.err.trim().split("\n")[0]}` };
+  const tip = mustGit(c.repo, "rev-parse", "FETCH_HEAD");
+  const head = git(c.repo, "rev-parse", "--verify", "--quiet", `${tip}^1`).out.trim();
+  if (!mustGit(c.repo, "log", "-1", "--format=%B", tip).includes("```bfw-report")) return { why: `${branch} on origin no longer ends in its report commit` };
+  const bad = reportShape(c, tip);
+  if (bad !== undefined) return { why: `the report commit ${bad}` };
+  if (!t.verified_sha || !head.startsWith(t.verified_sha)) return { why: `the commit under its report ${head.slice(0, 12)} isn't the verified sha ${t.verified_sha ?? "(none)"}` };
+  const have = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).out.trim();
+  if (have === "") {
+    const b = ledger(c, "plan", "branch", "--repo", c.repo, "--name", branch, "--task", t.id);
+    mustGit(c.repo, "branch", "--no-track", branch, head);
+    mustGit(c.repo, "branch", `--set-upstream-to=bfw/${c.run}/main`, branch);
+    ledger(c, "live", b);
+  } else if (have !== head) return { why: `a local ${branch} already exists at ${have.slice(0, 12)}` };
+  return head;
+}
+
+// What is wrong with a report commit, or undefined: it must have one parent and change nothing,
+// so that merging the commit under it merges everything the branch holds.
+function reportShape(c: Ctx, tip: string): string | undefined {
+  const parents = mustGit(c.repo, "rev-list", "--parents", "-n", "1", tip).split(" ").length - 1;
+  if (parents !== 1) return `has ${parents} parents`;
+  if (mustGit(c.repo, "rev-parse", `${tip}^{tree}`) !== mustGit(c.repo, "rev-parse", `${tip}^1^{tree}`)) return "changes files";
+  return undefined;
+}
+
+function hasCloud(c: Ctx): boolean {
+  return needBoard(c).tasks.some(t => t.backend === "cloud");
+}
+
+// Why bfw/<run>/main can't go to origin, or undefined: origin unreachable, or its copy has
+// commits this run's lacks.
+function integrationProblem(c: Ctx): string | undefined {
+  const main = `bfw/${c.run}/main`;
+  const remote = git(c.repo, "ls-remote", "origin", `refs/heads/${main}`);
+  if (remote.code !== 0) return `couldn't reach origin: ${remote.err.trim().split("\n")[0]}`;
+  const theirs = remote.out.split(/\s/)[0] ?? "";
+  if (theirs === "") return undefined;
+  const f = git(c.repo, "fetch", "-q", "origin", `refs/heads/${main}`);
+  if (f.code !== 0) return `couldn't fetch ${main}: ${f.err.trim().split("\n")[0]}`;
+  if (git(c.repo, "merge-base", "--is-ancestor", theirs, main).code !== 0) return `${main} on origin has diverged from this one (it has commits this run didn't make); not pushing over it`;
+  return undefined;
+}
+
+// Puts bfw/<run>/main on origin: the only push the driver makes, never with force. If origin's
+// copy has commits this one lacks, nothing is pushed: someone else wrote there. Returns why it
+// failed, or undefined.
+function pushIntegration(c: Ctx): string | undefined {
+  const main = `bfw/${c.run}/main`;
+  const problem = integrationProblem(c);
+  if (problem !== undefined) return problem;
+  if (!taskRecords(c, { id: "", branch: main } as Task).some(r => r.kind === "remote-branch")) {
+    ledger(c, "live", ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", main));
+  }
+  const p = git(c.repo, "push", "-q", "origin", `refs/heads/${main}:refs/heads/${main}`);
+  return p.code === 0 ? undefined : `push failed: ${(p.err || p.out).trim().split("\n")[0]}`;
 }
 
 // The files listed under "## Copy into worktrees" in the main checkout's BRUTE_FORCE_WALL.md that
@@ -350,12 +514,17 @@ function finish(c: Ctx, pos: string[]): number {
   if (ids.length === 0) return out(`${t.id}: nothing to release\n`);
   const r = runLedger(c, "cleanup", "--apply", "--id", ids.join(","));
   out(r.out);
+  if (t.backend === "cloud") out(`${t.id}: its branch on origin goes with \`ledger cleanup --apply --include-remote\` once you agree; archive its cloud session in the app\n`);
   if (r.code !== 0) process.stderr.write(r.err);
   return r.code === 0 ? 0 : 1;
 }
 
 function stop(c: Ctx, pos: string[]): number {
   const t = task(needBoard(c), pos[0]);
+  if (t.backend === "cloud" && t.state === "running") {
+    out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
+    return out(`${t.id}: blocked. Its cloud session ${t.worker ?? "(not attached)"} can only be stopped in the app or at https://claude.ai/code\n`);
+  }
   if (t.state !== "running" || !t.worker) throw new Fail(`${t.id} has no running worker`);
   const proc = taskRecords(c, t).find(r => r.kind === "process" && r.pid === t.worker);
   if (proc === undefined) throw new Fail(`${t.id}'s worker ${t.worker} isn't in the ledger`);
@@ -380,7 +549,7 @@ function gate(c: Ctx): number {
 
 // ---------- helpers ----------
 
-function briefFor(board: Board, t: Task, branch: string): string {
+function briefFor(board: Board, t: Task, branch: string, template = BRIEF): string {
   const list = (xs: string[]) => (xs.length ? xs.map(x => `- ${x}`).join("\n") : "- (none)");
   const fill: Record<string, string> = {
     ID: t.id,
@@ -392,8 +561,9 @@ function briefFor(board: Board, t: Task, branch: string): string {
     OUT_OF_SCOPE: list(board.spec.out_of_scope),
     FILES: t.files.map(f => `\`${f}\``).join(", "),
     DONE_CHECK: t.done_check,
+    BASE: `bfw/${board.run}/main`,
   };
-  return readFileSync(BRIEF, "utf8").replace(/\{\{([A-Z_]+)\}\}/g, (m, k: string) => fill[k] ?? m);
+  return readFileSync(template, "utf8").replace(/\{\{([A-Z_]+)\}\}/g, (m, k: string) => fill[k] ?? m);
 }
 
 // The stream's last result event, if the worker got that far.
@@ -427,7 +597,7 @@ function taskRecords(c: Ctx, t: Task): Array<{ id: string; kind: string; pid?: s
   const recs = JSON.parse(runLedger(c, "list", "--json").out || "[]") as Array<Record<string, string>>;
   return recs
     .filter(r => r.state === "live" || r.state === "planned" || (r.state === "kept" && r.kept_by === "cleanup"))
-    .filter(r => (r.kind === "worktree" && r.path === path) || (r.kind === "branch" && r.name === (t.branch ?? `bfw/${c.run}/${t.id}`)) || (r.kind === "claude-data" && r.path === path) || (r.kind === "process" && r.task === t.id))
+    .filter(r => (r.kind === "worktree" && r.path === path) || ((r.kind === "branch" || r.kind === "remote-branch") && r.name === (t.branch ?? `bfw/${c.run}/${t.id}`)) || (r.kind === "claude-data" && r.path === path) || ((r.kind === "process" || r.kind === "cloud-session") && r.task === t.id))
     .map(r => ({ id: r.id!, kind: r.kind!, pid: r.pid === undefined ? undefined : String(r.pid) }));
 }
 

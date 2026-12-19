@@ -51,16 +51,37 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
      two whose globs could touch the same file.
    - **done_check** is a command that passes only when the task is done: usually the
      acceptance tests the task makes pass, plus its own unit tests.
-   - **backend:** `local` for anything that changes code (its own branch and worktree);
-     `subagent` for read-only work such as mapping code or probing, which you run yourself
-     with the Agent tool.
+   - **backend:** `local` for code that needs this machine (secrets in `.env`, a simulator, a
+     local database, a browser: `BRUTE_FORCE_WALL.md`'s Routing says which); `cloud` for code
+     that needs only the repo and runs long enough to be worth about 2 minutes of start-up,
+     or when this machine may sleep; `subagent` for read-only work such as mapping code or
+     probing, which you run yourself with the Agent tool. Cloud needs an `origin` on GitHub.
    - **model:** `sonnet` for most code, `haiku` for mechanical changes. **budget_usd** caps a
      worker's spend.
    - Fewer, larger tasks cost less than many small ones: each worker pays its own start-up.
 6. **Your second stop: ask the user to approve the task plan.** Show `B status` and the
-   dependency order.
+   dependency order. If any task is `cloud`, say so plainly: the run pushes `bfw/<run>/main`
+   and the workers push `bfw/<run>/<task>` to origin, and each cloud task is a cloud session
+   on their account. Their yes to the plan is their ask for those cloud sessions.
 7. **Dispatch.** `B next` lists what can start now (at most 3 at once). For each local task,
-   `D start <id>`. For each subagent task, `B move` it to `running`, spawn an Agent with
+   `D start <id>`. For each cloud task:
+   1. `D start <id>` pushes `bfw/<run>/main` to origin, claims the task and writes its brief.
+   2. Start a cloud session with `start_session` (`target: "cloud"`, `initiation: "user_asked"`),
+      the brief file's text as the prompt and its title as the title. The session starts from
+      your own pushed branch (or the default branch), so that branch must carry the setup:
+      `scripts/check.sh`, the Stop hook and the deny rules. The brief moves it onto
+      `bfw/<run>/main` itself.
+   3. `D attach <id> --session <the id start_session returned>`.
+
+   If `start_session` refuses (the app can't start cloud sessions while the user drives this
+   one over Remote Control), send the user the brief file to start the session themselves and
+   attach the id they give you, or ask whether to run it locally instead: block the cloud
+   task (`B move`) and `D add` a local task with the same files and done check (tasks that
+   depend on the cloud one must then depend on the new one). Its 90-minute limit counts from
+   `D start`.
+
+   A cloud session sends you no note when it ends; `D wait` reads its pushed report. For each
+   subagent task, `B move` it to `running`, spawn an Agent with
    `model` set to the task's model and the task in its prompt, and `B report` its answer, which
    must end with a `bfw-report` block.
 8. **Wait.** Run `D wait` in the background (`run_in_background`); you are woken when it exits,
@@ -77,7 +98,8 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
      the merged result. Otherwise it blocks the task and leaves the integration branch as it
      was.
    - **Blocking findings:** `D fix <id>` with the findings on stdin resumes the same worker
-     for its one fix round, then `D wait` again. After the fix round, review once more with a
+     for its one fix round, then `D wait` again. A cloud task can't be resumed from here:
+     block it (`B move`) and add a new task for the findings, local or cloud. After the fix round, review once more with a
      fresh reviewer: merge, or block.
 10. **After each task ends** (merged, failed, blocked, split): `D finish <id>` releases its
     worktree, branch and data at once. A blocked or failed task's branch is kept if unmerged;
@@ -86,7 +108,9 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
 11. **Gate.** When every task is merged: `D gate` (scripts/check.sh), the acceptance tests and
     one end-to-end `verify` in the integration worktree. A failure becomes a new task.
 12. **Cleanup.** `L cleanup` (a dry run) shows what is left; `L cleanup --apply` releases it;
-    `L audit` must pass. The integration branch stays (it is unmerged into your base: that's
+    `L audit` must pass. With cloud tasks, ask the user before `L cleanup --apply
+    --include-remote`, which deletes the task branches on origin that are merged into
+    `bfw/<run>/main`; and list each cloud session for them to archive in the app (you can't). The integration branch stays (it is unmerged into your base: that's
     the deliverable), as does anything kept with a reason. Delete `.bfw/current`.
 13. **Report.** What merged, what didn't and why, the run's cost against its budget (`B
     status`), anything kept, and the one command left to the user: merging `bfw/<run>/main`
@@ -100,4 +124,5 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
   with a clearer brief, a split, or dropping it.
 - **Budget:** the board stops new starts at 80% of `budget_usd`. Ask the user before raising it
   (`B budget`).
-- **Stop cleanly.** To abort, `D stop` each running task, then cleanup as in step 12.
+- **Stop cleanly.** To abort, `D stop` each running task, then cleanup as in step 12. `D stop`
+  on a cloud task only blocks it: tell the user which session to stop in the app.

@@ -60,6 +60,14 @@ Your last message ends with exactly one block and nothing after it:
 
 A report the lead can't parse fails the task, so keep the block valid JSON.
 
+## In a cloud session
+
+Your brief says so, and how to start: branch from `origin/bfw/<run>/main`. The lead can't
+see your session, only what you push. So push your branch as you go, and end with the report
+as an empty commit on top of your work (`git commit --allow-empty`), then push it. The commit
+under the report is your `verified_sha`. Keep scratch out of the repo: the cloud pushes
+untracked files for you.
+
 ## A fix round
 
 If the lead resumes you with review findings, fix only those, run the checks again, commit, and
