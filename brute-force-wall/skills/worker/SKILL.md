@@ -29,8 +29,9 @@ files, prove it with the done check, and report honestly.
 
 1. Commit everything. `git status` must be clean.
 2. Run the done check from the worktree root and see it pass.
-3. Run `scripts/check.sh` if the repo has one. The Stop hook runs it too and sends you back if
-   it fails.
+3. Run `scripts/check.sh` if the repo has one. Failures in acceptance tests your done check
+   doesn't run belong to other tasks, which pass once those merge: leave them, and say so in
+   your report. The Stop hook runs your done check and sends you back if it fails.
 4. Your report's `verified_sha` is the commit you just checked (`git rev-parse HEAD`). The lead
    merges only that exact commit, so if you change anything, commit and check again.
 5. Stop every process you started: servers, watchers, background jobs. List any you couldn't.
@@ -74,6 +75,10 @@ If the lead resumes you with review findings, fix only those, run the checks aga
 end with a fresh report block. There is one fix round; make it count. In a cloud session the
 findings arrive as a new message: commit the fixes on top of your report commit, end with a new
 empty report commit, and push; never force-push.
+
+If your brief has "Earlier work on this task", an earlier worker stopped before you. Its
+commits are on your branch and what it left uncommitted is in your worktree: read them first,
+keep what is right, and finish the task.
 
 ## The guard
 

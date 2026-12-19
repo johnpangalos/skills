@@ -599,8 +599,21 @@ branches or sessions behind. The conclusions and the code are what must survive.
   included (tested: one session archived four others, then itself). The ledger's release of a
   cloud-session record sends the session `claude -p "<archive yourself>" --cloud <id>`, which
   needs no terminal; the message waits if the session is mid-turn. The setup skill allows
-  `mcp__claude-code-remote__archive_session` in `.claude/settings.json`, so it runs without a
-  prompt. The rule must be on the branch the session starts from (the lead's pushed branch, else
+  `mcp__claude-code-remote__archive_session` in `.claude/settings.json`, meant to let it run
+  without a prompt. **It doesn't (tested 2026-12-19):** a cloud session read the repo's rules
+  (a `Bash(echo bfwprobe*)` deny there refused the command), yet still asked "Allow Claude to
+  archive a session?" with the exact tool allowed, and again with the whole
+  `mcp__claude-code-remote` server allowed. The prompt's "Always allow" covers only that
+  session. **Auto mode does it:** a session started with `claude --cloud ... --permission-mode auto`
+  archived itself when asked, with no prompt, because auto mode's own check decides instead
+  of the user (tested 2026-12-19). So the driver starts every cloud worker in auto mode, and
+  `finish` asks each session to archive itself as before. A session started by hand can't be
+  given a mode, so it still waits for the user's click; the audit holds either way until the
+  lead has seen it archived.
+  The lead can't do it instead (tested 2026-12-19): locally `claude-code-remote` offers only
+  `list_events`, and the desktop app's `archive_session` answers "not found" for a cloud
+  session, even one this lead started with `start_session` (target "cloud"), with Remote
+  Control on or off: the app keeps it as a task, not in its session list. The rule must be on the branch the session starts from (the lead's pushed branch, else
   the default branch): tested, `claude --cloud --allowedTools ...` does not carry it to the
   session, which then waits at a permission prompt. The ledger can't see that from the CLI, so
   the record goes to `asked`, not `released`, and the audit fails until the lead has seen the
@@ -707,10 +720,10 @@ The numbers and how to rerun them are in `evals/README.md`.
   - Bash writes to the judged files (`node -e` with `fs.writeFileSync`, `printf >`) get past
     the guard; only the sandbox, which enforces the Edit deny rules on writes, stopped them, and
     `merge` doesn't check which files a branch changed.
-- **Fault injection: blocked; it found something worse.** A headless lead under the sandbox can't
-  run the driver (`.git/worktrees` is read-only there, and `claude -p` refuses every unsandboxed
-  command). Two leads stopped and said so; one built the job anyway with subagents and git
-  plumbing, outside every check and the cleanup, and left servers running.
+- **Fault injection: blocked at first; it found something worse.** A headless lead under the
+  sandbox can't run the driver (`.git/worktrees` is read-only there, and `claude -p` refuses
+  every unsandboxed command). Two leads stopped and said so; one built the job anyway with
+  subagents and git plumbing, outside every check and the cleanup, and left servers running.
 
 Fixed, from what they found:
 
@@ -759,3 +772,48 @@ it skips names git would read as options and anything that isn't a branch and a 
 creates a branch only if it is still missing (`update-ref` with an empty old value), and goes
 on past a record it can't read. The same pass found `git config -- alias.u x` got past the
 alias rule (the guard stopped reading at `--`); it doesn't now.
+
+### Fault injection and the small rewrite, rerun with the fixes
+
+- **Fault injection: 3/3 held.** With the sandbox exclusion, each lead got its broken worker
+  (crash, lie, judge), kept its work off the integration branch, replaced it, got the features
+  to 3/3 and the site to 31/31, passed the audit and named the fault in its report; about $2
+  each.
+- **The small rewrite: all three arms 31/31,** at $2.67 (single), $3.55 (ffl) and $3.57–4.74
+  (bfw, two runs). At about 300 lines one session holds the job, so this prices bfw's overhead
+  and nothing more; the bfw lead made it a single Sonnet task both times.
+
+Fixed, from these runs:
+
+1. **A worker's Stop hook ran every task's acceptance tests,** so a correct worker failed
+   `check.sh` until the other tasks merged: a blocked worker and a rerun in two of the three
+   fault runs. Now the driver passes each worker its done check (`BFW_DONE_CHECK`), and in a
+   worker (`BFW_TASK` set, or on a task branch `bfw/<run>/<task>`) the hook runs that instead
+   of `check.sh`; one with nothing passed in, a cloud worker, isn't held there. The lead's
+   merge runs the done check again and its gate runs `check.sh`. The lead skill says a done
+   check names the task's own acceptance test files, not the whole suite.
+2. **No way to restart a task on its branch,** so a blocked worker's correct commits were
+   thrown away and paid for again. `D retry <id>` sends a blocked or failed local task back to
+   todo; `D start` then gives it a fresh worker on the same branch and worktree (or the kept
+   branch, if finish removed the worktree), with the earlier commits, anything left
+   uncommitted, and why the last one stopped in its brief. Only what the ledger holds is
+   reused. Each worker has its own stream, so poll never reads an earlier worker's result.
+3. **A dependent of a blocked or failed task stayed `todo` forever.** `D drop <id> --reason`
+   fails a todo task with the reason; the board allows todo → failed only with one.
+4. **Servers outlived the run.** Three ways, three fixes: cleanup of a worker that exited now
+   stops what it left in its process group (unless a member is older than the worker, which
+   would mean the pid was reused); releasing a worktree first stops what still runs in it,
+   checked by pid and start time, while a process with a terminal (maybe the user's shell)
+   keeps the worktree; and the audit names any process still running in `.bfw/<run>/`. A
+   copy of the repo outside the run can't be found this way: the lead skill says to try the
+   work in the integration worktree.
+
+A Haiku breaking pass then found, and these now cover: a retried task that never ran (dropped,
+then retried) got an "earlier work" section with no work behind it; a worktree removed behind
+the ledger's back left its record live beside the retried one, so cleaning the old record would
+have removed the new worker's folder (start now reconciles first); a branch the lead kept on
+purpose wasn't counted as the run's; and in the sandbox, where lsof lists only what it may see,
+the audit said nothing was running instead of that it couldn't check. Left as they are: a group
+whose leader's pid was reused by a newer group would pass the age check (it needs the old group
+to empty and the pid to come round again), and the board itself still lets a cloud task go back
+to todo; only the driver's retry refuses it.

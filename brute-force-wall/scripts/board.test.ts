@@ -112,6 +112,47 @@ test("B3 transitions follow the state machine; anything else is refused and chan
   s.ok("move", { id: "b", to: "todo" });
 });
 
+test("B9 a blocked or failed task can go back to todo for another worker; a todo task can be dropped, with a reason", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("a"), task("b"), task("c")] });
+  s.ok("move", { id: "a", to: "running", worker: "1", branch: "bfw/r1/a" });
+  s.ok("move", { id: "a", to: "review", verified_sha: "abc1234" });
+  s.ok("move", { id: "a", to: "running" });
+  s.ok("move", { id: "a", to: "failed", reason: "crashed" });
+  s.ok("move", { id: "a", to: "todo" });
+  let a = s.board().tasks[0];
+  assert.equal(a.state, "todo");
+  assert.equal(a.attempts, 1, "a retry counts");
+  assert.equal(a.rounds, 0, "the new worker gets its own fix round");
+  assert.equal(a.branch, "bfw/r1/a", "it keeps its branch");
+  assert.equal(a.reason, "crashed", "and why the last one stopped, for the next brief");
+  for (const k of ["worker", "verified_sha"]) assert.equal(a[k], undefined, k);
+  s.ok("move", { id: "a", to: "running", worker: "2" });
+  s.ok("move", { id: "a", to: "blocked", reason: "needs b" });
+  s.ok("move", { id: "a", to: "todo" });
+  a = s.board().tasks[0];
+  assert.equal(a.attempts, 2);
+  const bare = s.op("move", { id: "b", to: "failed" });
+  assert.equal(bare.code, 1, "dropping a task needs the reason");
+  assert.match(bare.err, /reason/);
+  assert.equal(s.op("move", { id: "b", to: "failed", reason: "  " }).code, 1);
+  s.ok("move", { id: "b", to: "failed", reason: "dropped: a is blocked" });
+  assert.equal(s.board().tasks[1].state, "failed");
+  assert.equal(s.board().tasks[1].reason, "dropped: a is blocked");
+  assert.equal(s.op("move", { id: "c", to: "blocked", reason: "x" }).code, 1, "todo goes only to running or failed");
+  s.ok("move", { id: "c", to: "running" });
+  s.ok("move", { id: "c", to: "review", verified_sha: "abc1234" });
+  s.ok("move", { id: "c", to: "merged" });
+  assert.equal(s.op("move", { id: "c", to: "todo" }).code, 1, "merged stays merged");
+  // a cloud task's branch is on origin, made by its own session: another worker can't take it up
+  s.ok("add", { tasks: [task("d", { backend: "cloud" })] });
+  s.ok("move", { id: "d", to: "running" });
+  s.ok("move", { id: "d", to: "failed", reason: "no report" });
+  const cloud = s.op("move", { id: "d", to: "todo" });
+  assert.equal(cloud.code, 1);
+  assert.match(cloud.err, /cloud/);
+});
+
 test("B3 running needs merged deps, no file clash, room under the cap, not paused, budget left", () => {
   const s = started();
   s.ok("add", {

@@ -975,3 +975,18 @@ test("C21 an asked session can't go back to live, and a session id must look lik
     assert.match(r.err, /session/);
   }
 });
+
+test("C22 cleanup asks each session to archive itself, and released takes several ids", () => {
+  const s = setUp();
+  const ids = ["session_one", "session_two"].map(x => idOf(s.run("plan", "cloud-session", "--session", x)));
+  ids.forEach(id => s.run("live", id));
+  assert.equal(s.run("cleanup", "--apply", "--include-remote").code, 0);
+  const asks = s.calls().split("\n").filter(l => /archive_session/.test(l));
+  assert.equal(asks.length, 2, asks.join("\n"));
+  for (const x of ["session_one", "session_two"]) assert.ok(asks.some(l => new RegExp(`on this session \\(${x}\\).* --cloud ${x} $`).test(l)), x);
+  assert.equal(s.run("released").code, 1, "released needs an id");
+  assert.equal(s.run("released", ids[0]!, "nope").code, 1);
+  assert.equal(list(s.run).find(x => x.id === ids[0])!.state, "asked", "a bad id releases nothing");
+  assert.equal(s.run("released", ...ids).code, 0);
+  assert.equal(s.run("audit").code, 0);
+});

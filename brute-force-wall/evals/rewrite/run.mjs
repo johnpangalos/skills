@@ -80,8 +80,11 @@ if (result) {
     react_router: 'react-router' in deps,
     config: all.some(f => /^\.\/react-router\.config\.(ts|js|mjs)$/.test(f)),
     no_ejs: !all.some(f => f.endsWith('.ejs')) && !('ejs' in deps),
-    build: sh(tree, 'pnpm', ['build'], { check: false }).status === 0,
   }
+  const tail = r => `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split('\n').slice(-25).join('\n')
+  // the job asks for `pnpm start`, not a build script, so build with React Router when there's none
+  const build = pkg.scripts?.build ? sh(tree, 'pnpm', ['build'], { check: false }) : sh(tree, 'pnpm', ['exec', 'react-router', 'build'], { check: false })
+  framework.build = build.status === 0
   const suite = spawnSync(process.execPath, [join(hidden, 'run.mjs'), tree], { encoding: 'utf8', timeout: 900_000 })
   let hiddenTests
   try {
@@ -92,6 +95,8 @@ if (result) {
   }
   const own = sh(tree, 'pnpm', ['test'], { check: false, timeout: 600_000 })
   grade = { install: installLoose.status === 0, framework, framework_changed: Object.values(framework).every(Boolean), hidden: hiddenTests, own_tests: own.status === 0 }
+  if (build.status !== 0) grade.build_tail = tail(build)
+  if (own.status !== 0) grade.own_tests_tail = tail(own)
 }
 
 const audit = dir ? spawnSync(process.execPath, [ledger, 'audit', '--dir', dir], { cwd: repo, encoding: 'utf8', env }) : undefined

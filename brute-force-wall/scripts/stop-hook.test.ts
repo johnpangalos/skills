@@ -29,12 +29,16 @@ function repo(check: string | undefined) {
   writeFileSync(join(project, "README"), "x\n");
   git("add", "-A");
   git("commit", "-qm", "init");
-  const run = (stdin: string) => {
-    const r = spawnSync("sh", [HOOK], { cwd: project, input: stdin, encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: project, TMPDIR: tmp } });
+  const run = (stdin: string, extra: NodeJS.ProcessEnv = {}) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_PROJECT_DIR: project, TMPDIR: tmp };
+    delete env.BFW_TASK;
+    delete env.BFW_DONE_CHECK;
+    const r = spawnSync("sh", [HOOK], { cwd: project, input: stdin, encoding: "utf8", env: { ...env, ...extra } });
     return { code: r.status, out: r.stdout, err: r.stderr };
   };
   const status = () => git("status", "--porcelain").stdout;
-  return { project, tmp, run, status };
+  const branch = (name: string) => git("checkout", "-q", "-b", name);
+  return { project, tmp, run, status, branch };
 }
 
 const input = (session: string) => JSON.stringify({ session_id: session, hook_event_name: "Stop", stop_hook_active: false });
@@ -102,4 +106,59 @@ test("H6 hostile session ids and input still give a safe counter path", () => {
     assert.equal(t.status(), "");
     for (const f of readdirSync(t.tmp)) assert.doesNotMatch(f, /[/]|\.\./);
   }
+});
+
+// A worker's done check: the driver passes it in. check.sh would run every task's acceptance
+// tests, and other tasks' pass only once those tasks merge.
+const worker = (check: string) => ({ BFW_TASK: "a", BFW_DONE_CHECK: check });
+
+test("H7 in a worker the hook runs the task's done check, not check.sh", () => {
+  const t = repo(FAIL);
+  const pass = t.run(input("s1"), worker("test -f README && echo 'it''s \"fine\"'"));
+  assert.equal(pass.code, 0, pass.err);
+  const fail = t.run(input("s1"), worker("echo 'want done.txt' && test -f done.txt"));
+  assert.equal(fail.code, 2);
+  assert.match(fail.err, /done check/);
+  assert.match(fail.err, /want done\.txt/);
+  assert.doesNotMatch(fail.err, /expected 3, got 4/, "check.sh didn't run");
+});
+
+test("H7 a worker's failing done check gives up after 3 tries, like check.sh", () => {
+  const t = repo(PASS);
+  for (let i = 1; i <= 3; i++) assert.equal(t.run(input("s1"), worker("false")).code, 2, `try ${i}`);
+  const fourth = t.run(input("s1"), worker("false"));
+  assert.equal(fourth.code, 0);
+  assert.match(fourth.err, /giving up/i);
+  assert.equal(t.status(), "");
+});
+
+test("H7 the done check runs from the worktree root, wherever the hook starts", () => {
+  const t = repo(PASS);
+  mkdirSync(join(t.project, "sub"));
+  const r = spawnSync("sh", [HOOK], { cwd: join(t.project, "sub"), input: input("s1"), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: t.project, TMPDIR: t.tmp, ...worker("test -f README") } });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test("H8 a worker with no done check passed in (a cloud worker) isn't held by check.sh", () => {
+  const t = repo(FAIL);
+  for (const env of [{ BFW_TASK: "a" }, { BFW_TASK: "a", BFW_DONE_CHECK: "" }, { BFW_TASK: "a", BFW_DONE_CHECK: "   " }]) {
+    const r = t.run(input("s1"), env);
+    assert.equal(r.code, 0, JSON.stringify(env));
+    assert.match(r.err, /done check/);
+  }
+  t.branch("bfw/r1/a");
+  const cloud = t.run(input("s2"));
+  assert.equal(cloud.code, 0, "on a task branch with nothing passed in");
+  assert.match(cloud.err, /done check/);
+});
+
+test("H8 the lead on the integration branch, and anyone on another branch, still gets check.sh", () => {
+  const t = repo(FAIL);
+  assert.equal(t.run(input("s1")).code, 2);
+  t.branch("bfw/r1/main");
+  assert.equal(t.run(input("s2")).code, 2);
+  t.branch("bfwx/r1/a");
+  assert.equal(t.run(input("s3")).code, 2);
+  t.branch("feature/bfw/r1/a");
+  assert.equal(t.run(input("s4")).code, 2);
 });

@@ -8,7 +8,7 @@
 //                                                                       and command; dir: writes a
 //                                                                       .bfw-owned marker)
 //   node ledger.ts kept <id> --reason <why> --dir …
-//   node ledger.ts released <id> --dir …        (a cloud session: once the lead has seen it archived)
+//   node ledger.ts released <id>... --dir …     (cloud sessions: once the lead has seen them archived)
 //   node ledger.ts list [--json] --dir …
 //   node ledger.ts reconcile [--repo <path>] [--json] --dir …        compare with what exists
 //   node ledger.ts cleanup [--apply] [--include-remote] [--id <id,...>] [--json] --dir …
@@ -21,7 +21,7 @@
 // git, gh and claude run as $BFW_GIT, $BFW_GH and $BFW_CLAUDE when set.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, type Dirent, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, type Dirent, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
 const KINDS: Record<string, string[]> = {
@@ -58,8 +58,8 @@ const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
                                      kinds: ${Object.entries(KINDS).map(([k, f]) => `${k} (${f.join(", ")})`).join("; ")}
   live <id> [--<field> <value>...]   it exists now
   kept <id> --reason <why>           left in place on purpose
-  released <id>                      cleaned up (a cloud session cleanup asked to archive itself:
-                                     once you have seen it archived)
+  released <id>...                   cleaned up (cloud sessions cleanup asked to be archived:
+                                     once you have seen them archived)
   discard <id> --sha <sha> --reason <why>
                                      delete a branch or remote branch even if unmerged, only
                                      while it is still at <sha>: the lead's judgment
@@ -268,7 +268,9 @@ function discard(l: Ledger, a: Args): number {
 }
 
 function released(l: Ledger, a: Args): number {
-  l.setState(movable(l, a), "released");
+  if (a.pos.length === 0) throw new Fail("released needs a record id");
+  const rs = a.pos.map(id => movable(l, { ...a, pos: [id] }));
+  for (const r of rs) l.setState(r, "released");
   return 0;
 }
 
@@ -347,6 +349,16 @@ function cleanup(l: Ledger, a: Args): number {
   rs.sort((x, y) => ORDER.indexOf(x.kind) - ORDER.indexOf(y.kind));
   const actions: Action[] = [];
   const pruned = new Set<string>();
+  const settle = (r: Rec, res: ReturnType<typeof release>) => {
+    if (res.result === "error") {
+      if (r.error !== res.detail) l.update(r, { error: res.detail }); // a repeat run adds nothing
+    } else {
+      if (res.result === "kept" && r.kept_by !== "cleanup") l.update(r, { kept_by: "cleanup" });
+      // a repeat run that keeps it for the same reason adds nothing
+      if (res.result !== r.state || (res.result === "kept" && res.detail !== r.reason)) l.setState(r, res.result, res.result === "kept" ? res.detail : undefined);
+    }
+    actions.push({ id: r.id, kind: r.kind, what: res.what, result: res.result, ...(res.detail ? { detail: res.detail } : {}) });
+  };
   for (const r of rs) {
     const act = (what: string, result: Action["result"], detail?: string) => actions.push({ id: r.id, kind: r.kind, what, result, ...(detail ? { detail } : {}) });
     if (r.state === "planned" && exists(r) === false) {
@@ -368,17 +380,8 @@ function cleanup(l: Ledger, a: Args): number {
       act(plannedAction(r), "would");
       continue;
     }
-    const res = release(l, r);
-    if (res.result === "error") {
-      if (r.error !== res.detail) l.update(r, { error: res.detail }); // a repeat run adds nothing
-      if (r.kind === "worktree") pruned.add(String(r.repo));
-    } else {
-      if (r.kind === "worktree") pruned.add(String(r.repo));
-      if (res.result === "kept" && r.kept_by !== "cleanup") l.update(r, { kept_by: "cleanup" });
-      // a repeat run that keeps it for the same reason adds nothing
-      if (res.result !== r.state || (res.result === "kept" && res.detail !== r.reason)) l.setState(r, res.result, res.result === "kept" ? res.detail : undefined);
-    }
-    act(res.what, res.result, res.detail);
+    if (r.kind === "worktree") pruned.add(String(r.repo));
+    settle(r, r.kind === "cloud-session" ? archiveSelf(r) : release(l, r));
   }
   for (const rp of pruned) git(rp, "worktree", "prune");
   const errors = actions.filter(x => x.result === "error").length;
@@ -411,7 +414,14 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
     case "process": {
       const pid = Number(r.pid);
       const now = identity(pid);
-      if (now === undefined) return { what, result: "gone", detail: "not running" };
+      if (now === undefined) {
+        // The worker exited, but what it started (a dev server) may still run in its group.
+        const left = r.group === "1" ? leftInGroup(pid, r.started) : [];
+        if (left === "not ours") return { what, result: "kept", detail: `its group ${pid} holds processes older than the worker, so they aren't its: stop them yourself, then run released on it` };
+        if (left.length === 0) return { what, result: "gone", detail: "not running" };
+        stop(pid, true);
+        return { what, result: "released", detail: `the worker had exited; stopped what it left running: ${named(left)}` };
+      }
       if (r.started === undefined) return { what, result: "error", detail: "recorded without its start time (ps was unavailable at live), so it can't be checked: stop it yourself, then run released on it" };
       if (now === UNVERIFIABLE) return { what, result: "error", detail: "can't check that this pid is still the recorded process (ps is unavailable, e.g. in the sandbox); run cleanup where ps works" };
       if (now === undefined || now.started !== r.started || now.command !== r.command) return { what, result: "gone", detail: "not running, or its pid now belongs to another process" };
@@ -430,8 +440,19 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
         const named = precious.slice(0, 5).join(", ") + (precious.length > 5 ? ` and ${precious.length - 5} more` : "");
         return { what, result: "kept", detail: `ignored files that aren't rebuildable: ${named}` };
       }
+      // A server the worker or the lead started there would outlive the folder. One with a
+      // terminal may be the user's own shell: it keeps the worktree instead.
+      const running = processesIn(String(r.path));
+      const term = running?.filter(p => p.tty) ?? [];
+      if (term.length > 0) return { what, result: "kept", detail: `a process with a terminal runs in it: ${named(term)}; stop it or leave the folder` };
+      for (const p of running ?? []) {
+        const now = identity(p.pid);
+        if (now !== undefined && now !== UNVERIFIABLE && now.started === p.started && now.command === p.command) stop(p.pid);
+      }
       const c = git(String(r.repo), "worktree", "remove", String(r.path));
-      return c.code === 0 ? { what, result: "released" } : failed(c);
+      if (c.code !== 0) return failed(c);
+      const note = running === undefined ? "couldn't check for processes running in it" : running.length > 0 ? `stopped what ran in it: ${named(running)}` : undefined;
+      return { what, result: "released", ...(note ? { detail: note } : {}) };
     }
     case "branch": {
       const c = git(String(r.repo), "branch", "-d", String(r.name));
@@ -480,18 +501,6 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
       rmSync(path, { recursive: true, force: true });
       return { what, result: "released" };
     }
-    case "cloud-session": {
-      // No command archives a cloud session, but the session can archive itself: its tools
-      // include archive_session. The message waits if the session is still mid-turn.
-      const session = String(r.session);
-      const ask = `bfw cleanup: this session's task is finished and its result is saved in git. Call archive_session on this session (${session}) and nothing else.`;
-      const wait = Number(process.env.BFW_ARCHIVE_TIMEOUT_SEC) || 120;
-      const c = spawnSync(process.env.BFW_CLAUDE || "claude", ["-p", ask, "--cloud", session], { encoding: "utf8", timeout: wait * 1000, killSignal: "SIGKILL" });
-      if (c.error) return { what, result: "error", detail: (c.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `the session didn't answer in ${wait}s` : c.error.message };
-      // asked, not released: the CLI can't see whether it did, and one waiting at a permission
-      // prompt never will. The audit holds until the lead has seen it archived.
-      return c.status === 0 ? { what, result: "asked", detail: `asked the session to archive itself; see https://claude.ai/code/${session}` } : failed({ out: c.stdout, err: c.stderr });
-    }
     case "claude-data": {
       const c = run(process.env.BFW_CLAUDE || "claude", ["purge", "-y", String(r.path)]);
       if (c.code !== 0) return failed(c);
@@ -505,25 +514,50 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
   return { what, result: "skipped" };
 }
 
+// No command archives a cloud session, but the session can archive itself: its tools include
+// archive_session. It asks before that tool runs, whatever the repo's settings allow, unless it
+// runs in auto mode, which the driver starts it in (tested): then its own check decides. One
+// started by hand waits for the user's approval there. The message waits if it is mid-turn.
+function archiveSelf(r: Rec): ReturnType<typeof release> {
+  const what = plannedAction(r);
+  const session = String(r.session);
+  const ask = `bfw cleanup: this session's task is finished and its result is saved in git. Call archive_session on this session (${session}) and nothing else.`;
+  const wait = Number(process.env.BFW_ARCHIVE_TIMEOUT_SEC) || 120;
+  const c = spawnSync(process.env.BFW_CLAUDE || "claude", ["-p", ask, "--cloud", session], { encoding: "utf8", timeout: wait * 1000, killSignal: "SIGKILL" });
+  if (c.error) return { what, result: "error", detail: (c.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `the session didn't answer in ${wait}s` : c.error.message };
+  if (c.status !== 0) return { what, result: "error", detail: (c.stderr || c.stdout).trim().split("\n")[0] ?? "" };
+  // asked, not released: the CLI can't see whether it did, and one waiting at a permission
+  // prompt never will. The audit holds until the lead has seen it archived.
+  return { what, result: "asked", detail: `asked the session to archive itself; see https://claude.ai/code/${session}` };
+}
+
 function audit(l: Ledger, a: Args): number {
   const rep = compare(l, a.opts.repo, false);
   // a keep counts only with the lead's reason: one cleanup decided (unmerged, dirty) still needs
   // the lead to fix it or say why it stays
   const left = rep.records.filter(r => r.state === "planned" || r.state === "live" || r.state === "asked" || (r.state === "kept" && (!r.reason?.trim() || r.kept_by === "cleanup")));
-  const ok = left.length === 0 && rep.orphans.length === 0;
-  if (a.flags.has("json")) out(`${JSON.stringify({ ok, left, orphans: rep.orphans }, null, 2)}\n`);
+  // anything still running in the run's folder, whoever started it (the lead's dev server too)
+  const running = processesIn(l.dir);
+  const ok = left.length === 0 && rep.orphans.length === 0 && (running?.length ?? 0) === 0;
+  const unchecked = running === undefined ? `audit: couldn't check for processes running in ${l.dir}\n` : "";
+  if (a.flags.has("json")) out(`${JSON.stringify({ ok, left, orphans: rep.orphans, running: running ?? null }, null, 2)}\n`);
   else
     out(
-      ok
-        ? "audit: nothing left behind\n"
-        : [...left.map(r => `left: ${r.id} ${r.state} ${describe(r)}${r.kept_by === "cleanup" ? ` (kept by cleanup (${r.reason}))` : ""}${r.state === "asked" ? asked(r) : ""}\n`), ...rep.orphans.map(o => `orphan: ${o.kind} ${o.branch ?? o.name} ${o.path ?? ""}\n`)].join(""),
+      unchecked +
+        (ok
+          ? "audit: nothing left behind\n"
+          : [
+              ...left.map(r => `left: ${r.id} ${r.state} ${describe(r)}${r.kept_by === "cleanup" ? ` (kept by cleanup (${r.reason}))` : ""}${r.state === "asked" ? asked(r) : ""}\n`),
+              ...rep.orphans.map(o => `orphan: ${o.kind} ${o.branch ?? o.name} ${o.path ?? ""}\n`),
+              ...(running ?? []).map(p => `left: process ${p.pid} ${p.command} runs in ${p.cwd}\n`),
+            ].join("")),
     );
   return ok ? 0 : 1;
 }
 
 // What the lead does about a session asked to archive itself.
 function asked(r: Rec): string {
-  return ` (asked to archive itself: once https://claude.ai/code/${r.session} shows it archived, run \`ledger released ${r.id}\`; if it waits at a permission prompt, the user approves or archives it there)`;
+  return ` (asked to archive itself: once https://claude.ai/code/${r.session} shows it archived, run \`ledger released ${r.id}\`; if it waits at a permission prompt (a session started by hand, not in auto mode), the user approves or archives it there)`;
 }
 
 // ---------- what exists ----------
@@ -532,7 +566,11 @@ function exists(r: Rec): boolean | undefined {
   switch (r.kind) {
     case "process": {
       const now = identity(Number(r.pid));
-      if (now === undefined) return false;
+      if (now === undefined) {
+        // the worker is gone, but not while what it started still runs in its group
+        const left = r.group === "1" ? leftInGroup(Number(r.pid), r.started) : [];
+        return left === "not ours" || left.length > 0;
+      }
       if (now === UNVERIFIABLE) return r.state === "planned" ? true : undefined;
       if (r.started === undefined) return true; // planned: nothing to compare yet
       return now.started === r.started && now.command === r.command;
@@ -564,6 +602,74 @@ function identity(pid: number): { started: string; command: string } | undefined
   const started = run("ps", ["-o", "lstart=", "-p", String(pid)]).out.trim();
   const command = run("ps", ["-o", "command=", "-p", String(pid)]).out.trim();
   return started && command ? { started, command } : undefined;
+}
+
+// What still runs in the process group a worker led, after the worker itself exited. A pid isn't
+// reused while a group with that id has members, so with the leader gone the group is the one it
+// made, unless the pid was reused after the group emptied and a newer process made a group of its
+// own: then its members started before the worker did not, so any member older than the worker
+// makes it "not ours".
+function leftInGroup(pgid: number, started: unknown): Array<{ pid: number; command: string }> | "not ours" {
+  if (typeof started !== "string" || !Number.isFinite(Date.parse(started))) return [];
+  try {
+    process.kill(-pgid, 0);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EPERM") return [];
+  }
+  const ps = run("ps", ["-A", "-o", "pid=", "-o", "pgid="]);
+  if (ps.code !== 0) return [];
+  const members: Array<{ pid: number; command: string }> = [];
+  for (const line of ps.out.split("\n")) {
+    const [pid, group] = line.trim().split(/\s+/).map(Number);
+    if (group !== pgid || !pid) continue;
+    const who = identity(pid);
+    if (who === undefined || who === UNVERIFIABLE) continue;
+    if (Date.parse(who.started) < Date.parse(started)) return "not ours";
+    members.push({ pid, command: who.command });
+  }
+  return members;
+}
+
+// The processes whose working folder is dir or inside it, with what identifies them (to check
+// before a signal) and whether they have a terminal. undefined when they can't be listed (no
+// lsof and no /proc, or the sandbox hiding them).
+function processesIn(dir: string): Array<{ pid: number; cwd: string; command: string; started: string; tty: boolean }> | undefined {
+  // in the sandbox lsof lists only the processes it may see, without an error: ps refusing to
+  // run on this very process is the sign
+  if (identity(process.pid) === UNVERIFIABLE) return undefined;
+  const root = realOrResolved(dir);
+  const cwds: Array<[number, string]> = [];
+  const l = run("lsof", ["-n", "-P", "-w", "-d", "cwd", "-F", "pn"]);
+  if (l.code !== 127 && l.out.trim() !== "") {
+    let pid = 0;
+    for (const line of l.out.split("\n")) {
+      if (line.startsWith("p")) pid = Number(line.slice(1));
+      else if (line.startsWith("n") && pid > 0) cwds.push([pid, line.slice(1)]);
+    }
+  } else if (existsSync("/proc/self/cwd")) {
+    for (const n of readdirSync("/proc")) {
+      if (!/^\d+$/.test(n)) continue;
+      try {
+        cwds.push([Number(n), readlinkSync(`/proc/${n}/cwd`)]);
+      } catch {
+        // gone, or not ours to read
+      }
+    }
+  } else return undefined;
+  const found = [];
+  for (const [pid, cwd] of cwds) {
+    if (pid === process.pid || (cwd !== root && !cwd.startsWith(`${root}/`))) continue;
+    const who = identity(pid);
+    if (who === UNVERIFIABLE) return undefined; // ps is blocked: the list can't be trusted
+    if (who === undefined) continue;
+    const tty = run("ps", ["-o", "tty=", "-p", String(pid)]).out.trim();
+    found.push({ pid, cwd, ...who, tty: tty !== "" && !/^\?+$/.test(tty) });
+  }
+  return found;
+}
+
+function named(ps: Array<{ pid: number; command: string }>): string {
+  return ps.map(p => `${p.pid} ${p.command.slice(0, 80)}`).join(", ");
 }
 
 // Stops a process we checked is the one recorded. With group, the process leads its own group

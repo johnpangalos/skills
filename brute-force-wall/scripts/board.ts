@@ -23,6 +23,7 @@ export type Task = {
   budget_usd?: number;
   state: State;
   rounds: number;
+  attempts?: number; // times it went back to todo for a fresh worker (the driver's retry)
   cost_usd: number;
   parent?: string;
   worker?: string;
@@ -53,12 +54,12 @@ export const JUDGED = /^(tests\/acceptance(\/|$)|REVIEW\.md$|scripts\/check\.sh$
 
 const BACKENDS = new Set(["local", "cloud", "subagent"]);
 const MOVES: Record<State, State[]> = {
-  todo: ["running"],
+  todo: ["running", "failed"],
   running: ["review", "failed", "split", "blocked"],
   review: ["running", "merged", "failed", "blocked"],
   blocked: ["todo"],
   merged: [],
-  failed: [],
+  failed: ["todo"],
   split: [],
 };
 const ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -71,7 +72,8 @@ const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdi
   add     {tasks: [{id, title, files[], depends_on[], done_check, backend: local|cloud|subagent, model, budget_usd?}]}
   move    {id, to, worker?, branch?, verified_sha?, reason?}   todo → running → review → merged;
           running → failed | split | blocked; review → running (one fix round) | failed | blocked;
-          blocked → todo
+          blocked | failed → todo (another worker, on the same branch; not a cloud task); todo →
+          failed (dropped, with the reason)
   worker  {id, worker}     record the pid of a running task's worker (the driver claims the task
                            with move first, then starts the worker)
   report  {id, text}       read a worker's \`\`\`bfw-report block and move the task by it
@@ -221,6 +223,15 @@ function move(board: Board, t: Task, to: State, input: Record<string, unknown>):
   if (to === "running" && t.state === "review") {
     if (t.rounds >= 1) throw new Fail(`${t.id} already had its fix round; a fresh gate or blocked comes next`);
     t.rounds += 1;
+  }
+  if (to === "failed" && t.state === "todo" && (typeof input.reason !== "string" || input.reason.trim() === "")) throw new Fail(`${t.id}: dropping a task that never ran needs the reason`);
+  if (to === "todo" && t.backend === "cloud") throw new Fail(`${t.id} is a cloud task: its branch is on origin, made by its own session, so another worker can't take it up; add a new task instead`);
+  if (to === "todo") {
+    // another worker, on the same branch: it gets its own fix round, and the reason the last one
+    // stopped stays for its brief
+    t.attempts = (t.attempts ?? 0) + 1;
+    t.rounds = 0;
+    for (const k of ["worker", "verified_sha", "summary", "checks", "left_running"] as const) delete t[k];
   }
   if (to === "review") {
     if (typeof input.verified_sha !== "string" || !SHA.test(input.verified_sha)) throw new Fail(`${t.id}: review needs the verified_sha the worker checked`);

@@ -41,7 +41,9 @@ The task is done when this command passes, run from the repo's root:
   your work.
 - Keep scratch files out of the repo (use `$TMPDIR`): anything untracked is pushed for you.
 - Commit everything, then run the done check and, if the repo has one, `scripts/check.sh`, on
-  that commit. That commit is your `verified_sha` (`git rev-parse HEAD`).
+  that commit. That commit is your `verified_sha` (`git rev-parse HEAD`). `scripts/check.sh`
+  may fail on other tasks' acceptance tests, which pass once those tasks merge: leave those,
+  and say so in your report.
 - Stop every process you started before you report.
 - If the task is too big for one worker, report `split` with sub-tasks, each with its own files
   and done check.

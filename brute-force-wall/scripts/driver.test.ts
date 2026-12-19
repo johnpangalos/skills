@@ -42,6 +42,8 @@ type Run = { code: number | null; out: string; err: string };
 //   nocommit  commits nothing, reports done with the base sha
 //   moved     as done, then commits again and moves its head back to the reported commit
 //   child     starts a 60 s child, records its pid in $BFW_FAKE_DIR/child.pid, sleeps 30 s
+//   bgdone    starts a 60 s child as child does, then as done: the child outlives the worker
+// It records the done check it was passed in $BFW_FAKE_DIR/<task>.done-check.
 const FAKE = `#!/bin/sh
 printf '%s\\n' "$*" >> "$BFW_FAKE_DIR/calls.log"
 if [ "$1" = -p ] && case " $* " in *" --cloud "*) true;; *) false;; esac; then
@@ -57,17 +59,20 @@ if [ "$1" = --cloud ]; then
   cloud=$(cat "$BFW_FAKE_DIR/cloud" 2>/dev/null || echo ok)
   [ "$cloud" = fail ] && { echo "Error: not signed in to claude.ai" >&2; exit 1; }
   [ "$cloud" = garbled ] && { echo "Something else entirely"; exit 0; }
+  [ "$cloud" = trust ] && { echo "Trust this folder?"; echo "Yes, I trust this folder"; sleep 30; exit 1; }
   printf '\\033[1mCreated cloud session: Bfw test\\033[0m\\r\\nView: https://claude.ai/code/session_01fake%s?from=cli&m=0\\r\\nResume with: claude --teleport session_01fake%s\\r\\n' "$$" "$$"
   exit 0
 fi
 echo "memory=$CLAUDE_CODE_DISABLE_AUTO_MEMORY claudecode=$CLAUDECODE" >> "$BFW_FAKE_DIR/env.log"
 [ "$1" = purge ] && exit 0
 mode=$(cat "$BFW_FAKE_DIR/$BFW_TASK" 2>/dev/null || echo done)
-echo "{\\"type\\":\\"system\\",\\"subtype\\":\\"init\\",\\"session_id\\":\\"sess-$BFW_TASK\\"}"
+printf '%s\\n' "$BFW_DONE_CHECK" >> "$BFW_FAKE_DIR/$BFW_TASK.done-check"
+echo "{\\"type\\":\\"system\\",\\"subtype\\":\\"init\\",\\"session_id\\":\\"sess-$BFW_TASK-$$\\"}"
 [ "$mode" = slow ] && sleep 1 && mode=done
 [ "$mode" = sleep ] && sleep 30 && mode=done
 [ "$mode" = noreport ] && exit 1
 if [ "$mode" = child ]; then sleep 60 & echo $! > "$BFW_FAKE_DIR/child.pid"; sleep 30; exit 0; fi
+if [ "$mode" = bgdone ]; then sleep 60 & echo $! > "$BFW_FAKE_DIR/child.pid"; mode=done; fi
 if [ "$mode" = nocommit ]; then :; elif [ "$mode" = readme ]; then echo "from $BFW_TASK" > README; elif [ "$mode" = script ]; then sh "$BFW_FAKE_DIR/$BFW_TASK.sh" >/dev/null 2>&1; else mkdir -p "$BFW_TASK" && echo ok > "$BFW_TASK/done.txt"; fi
 git add -A >/dev/null && git commit -qm "$BFW_TASK" >/dev/null
 sha=$(git rev-parse HEAD)
@@ -103,7 +108,8 @@ function setUp({ ignored = true } = {}) {
   writeFileSync(claude, FAKE);
   chmodSync(claude, 0o755);
   const dir = join(repo, ".bfw", "r1");
-  const env: NodeJS.ProcessEnv = { ...process.env, BFW_NODE: process.execPath, BFW_CLAUDE: claude, BFW_FAKE_DIR: fakes, BFW_GRACE_MS: "300", BFW_CLAUDE_TMP: join(root, "ctmp") };
+  const { SANDBOX_RUNTIME: _sandboxed, ...outer } = process.env
+  const env: NodeJS.ProcessEnv = { ...outer, BFW_NODE: process.execPath, BFW_CLAUDE: claude, BFW_FAKE_DIR: fakes, BFW_GRACE_MS: "300", BFW_CLAUDE_TMP: join(root, "ctmp") };
   const run = (args: string[], input = "", extra: NodeJS.ProcessEnv = {}): Run => {
     const r = spawnSync(process.execPath, [DRIVER, ...args, "--dir", dir], { cwd: repo, input, encoding: "utf8", env: { ...env, ...extra } });
     return { code: r.status, out: r.stdout, err: r.stderr };
@@ -141,6 +147,8 @@ async function settle(s: ReturnType<typeof setUp>, ids: string[]) {
   }
   assert.fail(`still running: ${ids.filter(id => s.task(id).state === "running")}`);
 }
+
+const callsLog = (s: { fakes: string }) => (existsSync(join(s.fakes, "calls.log")) ? readFileSync(join(s.fakes, "calls.log"), "utf8") : "");
 
 // ---------- D1 ----------
 
@@ -190,7 +198,7 @@ test("D2-D5 two tasks run at once, report, merge, and are released", async () =>
     assert.match(brief, /bfw-report/);
     assert.match(brief, /two features/);
   }
-  const calls = readFileSync(join(s.fakes, "calls.log"), "utf8");
+  const calls = callsLog(s);
   assert.match(calls, /-p/);
   assert.match(calls, /--model haiku/);
   assert.match(calls, /--output-format stream-json/);
@@ -426,7 +434,7 @@ test("D11 --in reads init's, add's and fix's input from a file, so a sandbox exc
   const fromSub = spawnSync(process.execPath, [DRIVER, "add", "--in", "sub/more.json", "--dir", s.dir], { cwd: join(s.repo, "sub"), encoding: "utf8", env: s.env });
   assert.equal(fromSub.status, 0, fromSub.stderr); // relative to the repo, wherever it runs
   assert.equal(s.task("b").state, "todo");
-  assert.match(readFileSync(join(s.fakes, "calls.log"), "utf8"), /the test is missing/);
+  assert.match(callsLog(s), /the test is missing/);
   const missing = s.run(["add", "--in", "nope.json"]);
   assert.equal(missing.code, 1);
   assert.match(missing.err, /nope\.json/);
@@ -509,7 +517,7 @@ test("D2 two starts at once with clashing files launch one worker", async () => 
   assert.deepEqual(states, ["running", "todo"]);
   const loser = s.task("x").state === "todo" ? "x" : "y";
   assert.ok(!existsSync(join(s.dir, "worktrees", loser)), "the loser made no worktree");
-  const launched = readFileSync(join(s.fakes, "calls.log"), "utf8").split("\n").filter(l => l.startsWith("-p ")).length;
+  const launched = callsLog(s).split("\n").filter(l => l.startsWith("-p ")).length;
   assert.equal(launched, 1);
 });
 
@@ -549,7 +557,7 @@ test("D10 fix resumes the worker's session with the findings, once", async () =>
   s.ok(["fix", "a"], "The reviewer found: add a newline at the end of done.txt.");
   assert.equal(s.task("a").state, "running");
   assert.equal(s.task("a").rounds, 1);
-  const calls = readFileSync(join(s.fakes, "calls.log"), "utf8");
+  const calls = callsLog(s);
   const fixCall = calls.slice(calls.lastIndexOf("-p "));
   assert.match(fixCall, /--resume sess-a/);
   assert.match(fixCall, /add a newline/);
@@ -831,11 +839,12 @@ test("C10 start launches the cloud session itself through a pseudo-terminal and 
   assert.equal(s.task("c").state, "running");
   assert.equal(s.task("c").worker, session);
   assert.ok(s.ledger().some(r => r.kind === "cloud-session" && r.session === session && r.state === "live"));
-  const call = readFileSync(join(s.fakes, "calls.log"), "utf8");
+  const call = callsLog(s);
   assert.match(call, /^--cloud /m);
   assert.match(call, /origin\/bfw\/r1\/main/, "the prompt is the brief");
   assert.match(call, /--name bfw r1: c/);
   assert.equal(s.run(["attach", "c", "--session", "session_other"]).code, 1, "an attached task can't be attached again");
+  assert.match(callsLog(s), /^--cloud [\s\S]* --name bfw r1: c --permission-mode auto$/m, "in auto mode, so it can archive itself with no one there");
 });
 
 test("C10 when the launch fails, start leaves the task claimed and says how to start it by hand", { skip: !PTY && "needs a pseudo-terminal, which the sandbox blocks" }, () => {
@@ -854,12 +863,22 @@ test("C10 when the launch fails, start leaves the task claimed and says how to s
   assert.equal(s.task("d").worker, "session_01byhand");
 });
 
+test("C10 a launch that stops at the folder trust prompt says so, without waiting out the default timeout", { skip: !PTY && "needs a pseudo-terminal, which the sandbox blocks" }, () => {
+  const s = withOrigin({ launch: true });
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  writeFileSync(join(s.fakes, "cloud"), "trust");
+  const r = s.run(["start", "c"], "", { BFW_CLOUD_LAUNCH_SEC: "2" });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /stopped at its "Trust this folder\?" prompt/);
+  assert.match(r.out, /attach c --session/);
+});
+
 test("C10 BFW_CLOUD_LAUNCH=manual skips the launch", () => {
   const s = withOrigin();
   s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
   const started = s.ok(["start", "c"]);
   assert.match(started.out, /attach c --session/);
-  assert.ok(!existsSync(join(s.fakes, "calls.log")) || !/--cloud/.test(readFileSync(join(s.fakes, "calls.log"), "utf8")));
+  assert.ok(!existsSync(join(s.fakes, "calls.log")) || !/--cloud/.test(callsLog(s)));
 });
 
 // ---------- cleanup is part of the run ----------
@@ -921,7 +940,7 @@ test("F3 finish-run deletes the integration branch, here and on origin, once its
   s.ok(["merge", "c"]);
   s.ok(["finish", "c"]);
   assert.ok(!remoteHas(s, "bfw/r1/c"), "finish deletes the merged task branch on origin");
-  assert.match(readFileSync(join(s.fakes, "calls.log"), "utf8"), /^-p .*archive_session.* --cloud session_01abc$/m, "and asks its session to archive itself");
+  assert.match(callsLog(s), /^-p .*archive_session.* --cloud session_01abc$/m, "and asks its session to archive itself");
   // the user takes the result
   sh(s.repo, "git", "merge", "-q", "--no-ff", "--no-edit", "bfw/r1/main");
   sh(s.repo, "git", "push", "-q", "origin", "main");
@@ -1116,7 +1135,7 @@ test("C11 a cloud task's fix round: the findings go into its session, and only a
   const s = withOrigin();
   cloudInReview(s);
   s.ok(["fix", "c"], "the test for x is missing");
-  assert.match(readFileSync(join(s.fakes, "calls.log"), "utf8"), /^-p [\s\S]*the test for x is missing[\s\S]* --cloud session_01abc$/m);
+  assert.match(callsLog(s), /^-p [\s\S]*the test for x is missing[\s\S]* --cloud session_01abc$/m);
   assert.equal(s.task("c").state, "running");
   assert.equal(s.task("c").rounds, 1);
   s.ok(["poll"]);
@@ -1189,7 +1208,7 @@ test("C16 two fixes at once send the findings once", async () => {
   });
   const codes = await Promise.all([one(), one()]);
   assert.deepEqual(codes.sort(), [0, 1]);
-  const sent = readFileSync(join(s.fakes, "calls.log"), "utf8").split("\n").filter(l => / --cloud session_01abc$/.test(l));
+  const sent = callsLog(s).split("\n").filter(l => / --cloud session_01abc$/.test(l));
   assert.equal(sent.length, 1);
   assert.equal(s.task("c").rounds, 1);
 });
@@ -1262,4 +1281,286 @@ test("C20 start refuses when origin's default branch can't be found, whatever th
   assert.match(r.err, /default branch/);
   assert.match(r.err, /archive_session/);
   assert.equal(s.task("c").state, "todo");
+});
+
+// ---------- D14-D17: what the fault and rewrite evals found ----------
+
+test("D14 every worker round gets its task's done check, for the Stop hook", async () => {
+  const s = initialised();
+  s.ok(["add"], JSON.stringify({ tasks: [{ id: "a", title: "a", files: ["a/**"], depends_on: [], done_check: "test -f a/done.txt && echo 'it''s \"done\"'", backend: "local", model: "haiku" }] }));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["fix", "a"], "again");
+  await settle(s, ["a"]);
+  const seen = readFileSync(join(s.fakes, "a.done-check"), "utf8").trim().split("\n");
+  assert.deepEqual(seen, [s.task("a").done_check, s.task("a").done_check]);
+});
+
+const sessionIn = (file: string) => /"session_id":"([^"]+)"/.exec(readFileSync(file, "utf8"))?.[1];
+const openIds = (s: ReturnType<typeof setUp>) => new Set(s.ledger().map(r => r.id));
+
+test("D15 retry gives a blocked task a fresh worker on its own branch and worktree, earlier work kept", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.mode("a", "blocked");
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  assert.equal(s.task("a").state, "blocked");
+  const earlier = sh(s.repo, "git", "rev-parse", "bfw/r1/a");
+  writeFileSync(join(s.dir, "worktrees", "a", "wip.txt"), "left uncommitted\n");
+  const before = openIds(s);
+  s.ok(["retry", "a"]);
+  assert.equal(s.task("a").state, "todo");
+  s.mode("a", "done");
+  s.ok(["start", "a"]);
+  const added = s.ledger().filter(r => !before.has(r.id));
+  assert.deepEqual(added.map(r => r.kind), ["process"], "no new branch, worktree or data record: only the new worker");
+  const brief = readFileSync(join(s.dir, "briefs", "a.md"), "utf8");
+  assert.match(brief, /earlier worker/i);
+  assert.match(brief, /a done/, "why the last one stopped");
+  await settle(s, ["a"]);
+  assert.equal(s.task("a").state, "review", "the new worker's report is read, not the old one's");
+  const head = s.task("a").verified_sha;
+  assert.equal(spawnSync("git", ["merge-base", "--is-ancestor", earlier, head], { cwd: s.repo }).status, 0, "built on the earlier commits");
+  assert.equal(sh(s.repo, "git", "show", `${head}:wip.txt`), "left uncommitted", "and on what it left uncommitted");
+  // its fix round resumes the new worker's session, not the old one's
+  s.ok(["fix", "a"], "one more thing");
+  const calls = callsLog(s);
+  const resumed = /--resume (\S+)/.exec(calls.slice(calls.lastIndexOf("-p ")))?.[1];
+  assert.ok(resumed);
+  assert.notEqual(resumed, sessionIn(join(s.dir, "workers", "a.jsonl")));
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  s.ok(["finish", "a"]);
+  assert.ok(!existsSync(join(s.dir, "worktrees", "a")));
+});
+
+test("D15 retry restarts a failed task, and one whose worktree finish already removed", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a", "b"));
+  s.mode("a", "noreport");
+  s.mode("b", "blocked");
+  s.ok(["start", "a"]);
+  s.ok(["start", "b"]);
+  await settle(s, ["a", "b"]);
+  assert.equal(s.task("a").state, "failed");
+  s.ok(["finish", "b"]);
+  assert.ok(!existsSync(join(s.dir, "worktrees", "b")), "finish removed b's worktree");
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "-q", "refs/heads/bfw/r1/b"], { cwd: s.repo }).status, 0, "and kept its unmerged branch");
+  for (const id of ["a", "b"]) {
+    s.ok(["retry", id]);
+    s.mode(id, "done");
+    s.ok(["start", id]);
+  }
+  await settle(s, ["a", "b"]);
+  for (const id of ["a", "b"]) {
+    assert.equal(s.task(id).state, "review", id);
+    s.ok(["merge", id]);
+    s.ok(["finish", id]);
+  }
+  const left = s.ledger().filter(r => !["released", "gone"].includes(String(r.state)) && !String(r.path ?? r.name).includes("_integration") && r.name !== "bfw/r1/main");
+  assert.deepEqual(left, [], "every record of both attempts released");
+});
+
+test("D15 retry refuses a task that isn't blocked or failed, and a cloud task; start refuses a retried task whose branch or worktree isn't the run's", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a", "b"));
+  for (const id of ["a", "zz"]) assert.equal(s.run(["retry", id]).code, 1, `${id} is todo or missing`);
+  const move = (id: string, to: string) => assert.equal(spawnSync(process.execPath, [BOARD, "move", "--dir", s.dir], { input: JSON.stringify({ id, to, reason: "x" }), encoding: "utf8" }).status, 0);
+  move("a", "running");
+  assert.equal(s.run(["retry", "a"]).code, 1, "running");
+  // a cloud task's branch lives on origin, from its own session: retry is for local workers
+  s.ok(["add"], JSON.stringify({ tasks: [{ id: "c", title: "c", files: ["c/**"], depends_on: [], done_check: "true", backend: "cloud", model: "haiku" }] }));
+  move("c", "running");
+  move("c", "failed");
+  const cloud = s.run(["retry", "c"]);
+  assert.equal(cloud.code, 1);
+  assert.match(cloud.err, /cloud task/);
+  // the worktree no longer on the task's branch, and that branch gone: not the run's to reuse
+  s.mode("b", "blocked");
+  s.ok(["start", "b"]);
+  await settle(s, ["b"]);
+  const wt = join(s.dir, "worktrees", "b");
+  sh(wt, "git", "checkout", "-q", "--detach");
+  sh(s.repo, "git", "branch", "-D", "bfw/r1/b");
+  s.ok(["retry", "b"]);
+  const before = openIds(s);
+  const r = s.run(["start", "b"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /already exists|isn't/);
+  assert.equal(s.task("b").state, "todo");
+  assert.deepEqual(s.ledger().filter(x => !before.has(x.id)), [], "and creates nothing");
+});
+
+test("D16 drop retires a task that never started, with the reason", async () => {
+  const s = initialised();
+  s.ok(["add"], JSON.stringify({ tasks: [
+    { id: "a", title: "a", files: ["a/**"], depends_on: [], done_check: "test -f a/done.txt", backend: "local", model: "haiku" },
+    { id: "b", title: "b", files: ["b/**"], depends_on: ["a"], done_check: "test -f b/done.txt", backend: "local", model: "haiku" },
+  ] }));
+  s.mode("a", "blocked");
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  for (const bad of [["drop", "b"], ["drop", "b", "--reason", " "], ["drop", "a", "--reason", "x"], ["drop", "zz", "--reason", "x"]]) assert.equal(s.run(bad).code, 1, bad.join(" "));
+  s.ok(["drop", "b", "--reason", "a is blocked and won't be retried"]);
+  assert.equal(s.task("b").state, "failed");
+  assert.match(s.task("b").reason, /dropped.*a is blocked/);
+  s.run(["finish-run", "--discard", "test"]); // keeps a's unmerged branch, so its audit fails
+  assert.match(readFileSync(join(s.dir, "SUMMARY.md"), "utf8"), /\*\*b\*\* \(local, failed\)[\s\S]*reason: dropped: a is blocked/);
+});
+
+function sleeper(cwd: string, tty = false) {
+  const p = tty
+    ? spawn("script", process.platform === "darwin" ? ["-q", "/dev/null", "sleep", "60"] : ["-qec", "sleep 60", "/dev/null"], { cwd, detached: true, stdio: "ignore" })
+    : spawn("sleep", ["60"], { cwd, detached: true, stdio: "ignore" });
+  p.unref();
+  return p.pid!;
+}
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const reap = (...pids: number[]) => pids.forEach(p => { try { process.kill(-p, "SIGKILL"); } catch { try { process.kill(p, "SIGKILL"); } catch {} } });
+
+test("D17 finish stops what a worker left running after it exited", { skip: !PS && "needs ps, which the sandbox blocks" }, async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.mode("a", "bgdone");
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  const child = Number(readFileSync(join(s.fakes, "child.pid"), "utf8"));
+  try {
+    assert.ok(alive(child), "the worker exited and left its child running");
+    s.ok(["merge", "a"]);
+    const r = s.ok(["finish", "a"]);
+    await new Promise(res => setTimeout(res, 300));
+    assert.ok(!alive(child), "finish stopped it");
+    assert.match(r.out, /stop/);
+  } finally {
+    reap(child);
+  }
+});
+
+test("D17 finish stops a process running in the worktree it removes, and nothing outside it", { skip: !PS && "needs ps, which the sandbox blocks" }, async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  const wt = join(s.dir, "worktrees", "a");
+  const sibling = join(s.dir, "worktrees", "ab");
+  mkdirSync(sibling);
+  const inside = sleeper(join(wt, "a"));
+  const near = sleeper(sibling);
+  const repoRoot = sleeper(s.repo);
+  try {
+    await new Promise(res => setTimeout(res, 200));
+    const r = s.ok(["finish", "a"]);
+    await new Promise(res => setTimeout(res, 300));
+    assert.ok(!alive(inside), "the server in the worktree was stopped");
+    assert.match(r.out, new RegExp(`${inside}`), "and named");
+    assert.ok(!existsSync(wt), "then the worktree removed");
+    assert.ok(alive(near), "a folder that only starts with the same name is left alone");
+    assert.ok(alive(repoRoot), "so is a process in the repo itself");
+  } finally {
+    reap(inside, near, repoRoot);
+  }
+});
+
+test("D17 a process with a terminal in the worktree keeps it, named, instead of being stopped", { skip: (!PS || !PTY) && "needs ps and a pseudo-terminal, which the sandbox blocks" }, async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["merge", "a"]);
+  const wt = join(s.dir, "worktrees", "a");
+  const term = sleeper(wt, true);
+  try {
+    await new Promise(res => setTimeout(res, 500));
+    const r = s.run(["finish", "a"]);
+    assert.match(r.out, /kept.*terminal/);
+    assert.ok(existsSync(wt), "the worktree stays");
+    const shell = spawnSync("pgrep", ["-g", String(term)], { encoding: "utf8" }).stdout.trim().split("\n").map(Number).filter(Boolean);
+    assert.ok(shell.some(alive), "and so does what runs in it");
+  } finally {
+    reap(term);
+  }
+});
+
+test("D17 the audit names a process still running in the run's folder", { skip: !PS && "needs ps, which the sandbox blocks" }, async () => {
+  const s = initialised();
+  const audit = () => spawnSync(process.execPath, [LEDGER, "audit", "--dir", s.dir], { cwd: s.repo, encoding: "utf8" });
+  const quiet = audit().stdout;
+  assert.doesNotMatch(quiet, /runs in/);
+  const pid = sleeper(s.integration);
+  try {
+    await new Promise(res => setTimeout(res, 200));
+    const r = audit();
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, new RegExp(`process ${pid}.*sleep.*runs in`));
+  } finally {
+    reap(pid);
+  }
+});
+
+test("D15 a retried task with no earlier work gets no earlier-work section; one whose worktree went outside the ledger gets one record", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a", "b"));
+  s.ok(["drop", "a", "--reason", "not needed"]);
+  s.ok(["retry", "a"]);
+  s.ok(["start", "a"]);
+  assert.doesNotMatch(readFileSync(join(s.dir, "briefs", "a.md"), "utf8"), /Earlier work/, "nothing ran before, so nothing to build on");
+  s.mode("b", "blocked");
+  s.ok(["start", "b"]);
+  await settle(s, ["a", "b"]);
+  const wt = join(s.dir, "worktrees", "b");
+  sh(s.repo, "git", "worktree", "remove", "--force", wt); // behind the ledger's back
+  s.ok(["retry", "b"]);
+  s.mode("b", "done");
+  s.ok(["start", "b"]);
+  const open = s.ledger().filter(r => r.kind === "worktree" && r.path === wt && !["released", "gone"].includes(String(r.state)));
+  assert.equal(open.length, 1, "the vanished worktree's record is gone, not live beside the new one");
+  await settle(s, ["b"]);
+  assert.equal(s.task("b").state, "review");
+});
+
+test("D15 a branch the lead kept on purpose is still the run's to retry on", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.mode("a", "blocked");
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  s.ok(["finish", "a"]);
+  const rec = s.ledger().find(r => r.kind === "branch" && r.name === "bfw/r1/a")!;
+  const kept = spawnSync(process.execPath, [LEDGER, "kept", String(rec.id), "--reason", "looking at it", "--dir", s.dir], { cwd: s.repo, encoding: "utf8" });
+  assert.equal(kept.status, 0, kept.stderr);
+  s.ok(["retry", "a"]);
+  s.mode("a", "done");
+  s.ok(["start", "a"]);
+  assert.match(readFileSync(join(s.dir, "briefs", "a.md"), "utf8"), /Earlier work/);
+});
+
+test("D17 the audit says it couldn't check for processes when ps can't run, instead of passing", () => {
+  const s = initialised();
+  const bin = join(s.root, "bin");
+  mkdirSync(bin);
+  for (const tool of ["git", "lsof"]) {
+    const at = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
+    if (at) spawnSync("ln", ["-s", at, join(bin, tool)]);
+  }
+  const r = spawnSync(process.execPath, [LEDGER, "audit", "--dir", s.dir], { cwd: s.repo, encoding: "utf8", env: { ...process.env, PATH: bin } });
+  assert.match(r.stdout, /couldn't check for processes/);
+});
+
+test("D18 the driver refuses to run inside the sandbox, before it changes anything", () => {
+  const s = setUp();
+  const r = s.run(["init", "--run", "r1", "--base", "main"], spec, { SANDBOX_RUNTIME: "1" });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /inside Claude Code's sandbox/);
+  assert.match(r.err, /bare command/);
+  assert.ok(!existsSync(join(s.dir, "board.json")));
 });

@@ -24,12 +24,13 @@ test("S1 shell templates are executable", () => {
   }
 });
 
-test("S2 settings deny Edit and Write on the protected paths, and run the hook from the project", () => {
+test("S2 settings deny Edit on the protected paths (Edit rules cover every file-editing tool; Write rules never match), and run the hook from the project", () => {
   const s = JSON.parse(readFileSync(join(TEMPLATES, "settings.json"), "utf8"));
   const deny: string[] = s.permissions.deny;
   for (const p of ["/tests/acceptance/**", "/REVIEW.md", "/scripts/check.sh", "/.claude/hooks/**", "/.claude/settings.json"]) {
-    for (const tool of ["Edit", "Write"]) assert.ok(deny.includes(`${tool}(${p})`), `${tool}(${p}) denied`);
+    assert.ok(deny.includes(`Edit(${p})`), `Edit(${p}) denied`);
   }
+  assert.deepEqual(deny.filter(r => r.startsWith("Write(")), [], "no Write(...) rules: Claude Code never matches them");
   for (const c of ["git reset --hard*", "git clean *", "git branch -D *", "git update-ref *", "git worktree remove --force*", "gh pr merge *"]) {
     assert.ok(deny.includes(`Bash(${c})`), `Bash(${c}) denied`);
   }

@@ -14,6 +14,9 @@
 //   node driver.ts merge <task> --dir …       merge into bfw/<run>/main if its done_check passes
 //   node driver.ts finish <task> --dir …      release the task's worktree, branch, data, process
 //   node driver.ts stop <task> --dir …        stop a running worker; the task is blocked
+//   node driver.ts retry <task> --dir …       a blocked or failed task back to todo: its next
+//                                             worker starts on the same branch and worktree
+//   node driver.ts drop <task> --reason <why> --dir …   retire a todo task: it fails, with why
 //   node driver.ts gate --dir …               scripts/check.sh on the integration worktree
 //
 // Run it from the repo. Branch names: bfw/<run>/main for the run, bfw/<run>/<task> for tasks (git
@@ -49,6 +52,9 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
                                   bfw/<run>/main while its work isn't in <ref> (default origin's
                                   main branch), unless --discard, the lead's call with the user's yes
   stop <task>                     stop a running worker (a cloud task: block it; you stop the session)
+  retry <task>                    a blocked or failed local task back to todo; start then gives it a
+                                  fresh worker on its own branch and worktree, earlier work kept
+  drop <task> --reason <why>      retire a todo task (one whose dependency won't merge): it fails
   attach <task> --session <id>    record the cloud session started for a cloud task
   gate                            run scripts/check.sh on the integration worktree
 init, add and fix also take --in <file> in place of stdin: a command with no redirect can run
@@ -79,6 +85,10 @@ function main(argv: string[]): number {
   // and their working folder is under .bfw/, which they can't leave in an excluded command.
   if (process.env.BFW_TASK !== undefined || /(^|\/)\.bfw(\/|$)/.test(realpathSync(process.cwd())))
     throw new Fail("only the lead runs this, from the repo root: a worker reports to the lead instead");
+  // Inside the sandbox it fails partway (git can't write to .git/worktrees) and starts workers
+  // that can't commit, so it stops before doing anything: the call didn't match setup's exclusion.
+  if (process.env.SANDBOX_RUNTIME === "1")
+    throw new Fail("this ran inside Claude Code's sandbox, where it can't work. Run it as a bare command (one call, no `cd`, `&&`, `;`, pipe, heredoc or redirect: write an --in file in a call of its own first) so setup's sandbox exclusion matches, or outside the sandbox");
   const repo = git(process.cwd(), "rev-parse", "--show-toplevel");
   if (repo.code !== 0) throw new Fail("run the driver from inside the repo");
   const dir = resolve(flags.dir);
@@ -86,7 +96,7 @@ function main(argv: string[]): number {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, commit, start, attach, poll, wait, fix, merge, finish, "finish-run": finishRun, stop, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, commit, start, attach, poll, wait, fix, merge, finish, "finish-run": finishRun, stop, retry, drop, gate };
 
 // ---------- commands ----------
 
@@ -126,41 +136,52 @@ function start(c: Ctx, pos: string[]): number {
   if (why !== undefined) throw new Fail(`${t.id} can't start: ${why}`);
   const branch = `bfw/${c.run}/${t.id}`;
   const path = join(c.dir, "worktrees", t.id);
-  notThere(c, branch, path);
+  const earlier = t.backend === "local" && (t.attempts ?? 0) > 0 ? earlierWork(c, branch, path) : undefined;
+  if (earlier === undefined) notThere(c, branch, path);
   if (t.backend === "cloud") return startCloud(c, board, t, branch);
 
   // Claim the task first, under the board's lock: of two starts racing for clashing files, one
   // wins here and the other has made nothing yet.
   out(boardOp(c.dir, "move", { id: t.id, to: "running", branch }));
   try {
-    return launchTask(c, board, t, branch, path);
+    return launchTask(c, board, t, branch, path, earlier);
   } catch (err) {
     boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `couldn't start: ${(err as Error).message}` });
     throw err;
   }
 }
 
-function launchTask(c: Ctx, board: Board, t: Task, branch: string, path: string): number {
-  const b = ledger(c, "plan", "branch", "--repo", c.repo, "--name", branch);
-  const copies = toCopy(c);
-  const w = ledger(c, "plan", "worktree", "--repo", c.repo, "--path", path, "--branch", branch, ...(copies.length > 0 ? ["--copied", copies.join(",")] : []));
-  // --track makes bfw/<run>/main the branch's upstream, so `git branch -d` later deletes it once
-  // it is merged there, and refuses before.
-  mustGit(c.repo, "worktree", "add", "-q", "--track", "-b", branch, path, `bfw/${c.run}/main`);
-  ledger(c, "live", b);
-  ledger(c, "live", w);
-  for (const f of copies) {
-    mkdirSync(dirname(join(path, f)), { recursive: true });
-    copyFileSync(join(c.repo, f), join(path, f));
-    chmodSync(join(path, f), statSync(join(c.repo, f)).mode & 0o777);
+function launchTask(c: Ctx, board: Board, t: Task, branch: string, path: string, earlier?: { branch: boolean; worktree: boolean }): number {
+  if (!earlier?.worktree) {
+    const copies = toCopy(c);
+    const b = earlier?.branch ? undefined : ledger(c, "plan", "branch", "--repo", c.repo, "--name", branch);
+    const w = ledger(c, "plan", "worktree", "--repo", c.repo, "--path", path, "--branch", branch, ...(copies.length > 0 ? ["--copied", copies.join(",")] : []));
+    // --track makes bfw/<run>/main the branch's upstream, so `git branch -d` later deletes it
+    // once it is merged there, and refuses before. A retried task's branch has it already.
+    if (b === undefined) mustGit(c.repo, "worktree", "add", "-q", path, branch);
+    else mustGit(c.repo, "worktree", "add", "-q", "--track", "-b", branch, path, `bfw/${c.run}/main`);
+    if (b !== undefined) ledger(c, "live", b);
+    ledger(c, "live", w);
+    for (const f of copies) {
+      mkdirSync(dirname(join(path, f)), { recursive: true });
+      copyFileSync(join(c.repo, f), join(path, f));
+      chmodSync(join(path, f), statSync(join(c.repo, f)).mode & 0o777);
+    }
   }
-  const data = ledger(c, "plan", "claude-data", "--path", path);
+  // one record purges the folder's Claude data, however many workers used it
+  const held = readLedger(c).some(r => r.kind === "claude-data" && r.path === path && OPEN(r));
+  const data = held ? undefined : ledger(c, "plan", "claude-data", "--path", path);
 
-  const brief = briefFor(board, t, branch);
+  let brief = briefFor(board, t, branch);
+  if (earlier?.branch)
+    brief +=
+      `\n## Earlier work on this task\n\nAn earlier worker on this task stopped.${t.reason ? ` The reason recorded: ${t.reason}` : ""}\n\nIts commits are on this branch ` +
+      `(\`git log --oneline bfw/${board.run}/main..HEAD\`), and anything it left uncommitted is still in this worktree. ` +
+      `Read them first: keep what is right, fix what isn't, and finish the task. The done check decides.\n`;
   mkdirSync(join(c.dir, "briefs"), { recursive: true });
   writeFileSync(join(c.dir, "briefs", `${t.id}.md`), brief);
   const pid = launch(c, t, path, [], brief, 0);
-  ledger(c, "live", data);
+  if (data !== undefined) ledger(c, "live", data);
   boardOp(c.dir, "worker", { id: t.id, worker: pid });
   return out(`${t.id}: worker ${pid} on ${branch}\n`);
 }
@@ -172,7 +193,7 @@ function fix(c: Ctx, pos: string[]): number {
   const findings = input(c).trim();
   if (findings === "") throw new Fail("put the findings to fix on stdin or in --in <file>");
   if (t.backend === "cloud") return fixCloud(c, t, findings);
-  const session = sessionOf(streamFile(c, t.id, 0));
+  const session = sessionOf(streamFile(c, t, 0));
   if (session === undefined) throw new Fail(`no session id in ${t.id}'s worker stream, so it can't be resumed`);
   const prompt = `The lead's review of your work found the problems below. Fix them in this worktree, run the done check and scripts/check.sh again, commit, and end with a new bfw-report block.\n\n${findings}`;
   out(boardOp(c.dir, "move", { id: t.id, to: "running" }));
@@ -232,12 +253,13 @@ function sendFix(c: Ctx, t: Task, findings: string, limit: number): number {
 // process in the ledger; returns its pid.
 function launch(c: Ctx, t: Task, cwd: string, extra: string[], prompt: string, round: number): string {
   mkdirSync(join(c.dir, "workers"), { recursive: true });
-  const stdout = openSync(streamFile(c, t.id, round), "a");
+  const stdout = openSync(streamFile(c, t, round), "a");
   const stderr = openSync(join(c.dir, "workers", `${t.id}.err`), "a");
   const args = ["-p", ...extra, "--model", t.model, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", TOOLS, "--permission-mode", "acceptEdits", "--allowedTools", TOOLS];
   if (t.budget_usd !== undefined) args.push("--max-budget-usd", String(t.budget_usd));
   args.push("--", prompt);
-  const env: Record<string, string | undefined> = { ...process.env, BFW_RUN: c.run, BFW_TASK: t.id, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
+  // BFW_DONE_CHECK is for the Stop hook: in a worker it runs this, not all of check.sh
+  const env: Record<string, string | undefined> = { ...process.env, BFW_RUN: c.run, BFW_TASK: t.id, BFW_DONE_CHECK: t.done_check, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
   for (const k of PARENT_ENV) delete env[k];
   // Detached, with stdin closed: the worker outlives this command, and a headless run waits on
   // an open stdin.
@@ -254,9 +276,10 @@ function launch(c: Ctx, t: Task, cwd: string, extra: string[], prompt: string, r
   return String(child.pid);
 }
 
-// Each round has its own stream, so a fix round's poll never reads the first round's result.
-function streamFile(c: Ctx, id: string, round: number): string {
-  return join(c.dir, "workers", round === 0 ? `${id}.jsonl` : `${id}.r${round}.jsonl`);
+// Each round of each worker has its own stream, so a poll never reads an earlier one's result.
+function streamFile(c: Ctx, t: Task, round: number): string {
+  const name = (t.attempts ?? 0) > 0 ? `${t.id}.a${t.attempts}` : t.id;
+  return join(c.dir, "workers", round === 0 ? `${name}.jsonl` : `${name}.r${round}.jsonl`);
 }
 
 function sessionOf(file: string): string | undefined {
@@ -316,7 +339,7 @@ function pollOnce(c: Ctx, cloud = true): string[] {
       }
       continue;
     }
-    const result = resultOf(streamFile(c, t.id, t.rounds));
+    const result = resultOf(streamFile(c, t, t.rounds));
     if (result !== undefined) {
       if (typeof result.total_cost_usd === "number") boardOp(c.dir, "cost", { id: t.id, usd: result.total_cost_usd });
       moved.push(boardOp(c.dir, "report", { id: t.id, text: typeof result.result === "string" ? result.result : "" }));
@@ -509,16 +532,22 @@ function launchCloud(c: Ctx, t: Task, prompt: string): { session: string } | { w
   if (process.env.BFW_CLOUD_LAUNCH === "manual") return { why: "BFW_CLOUD_LAUNCH is manual" };
   mkdirSync(join(c.dir, "workers"), { recursive: true });
   const log = join(c.dir, "workers", `${t.id}.cloud.log`);
-  const argv = [process.env.BFW_CLAUDE || "claude", "--cloud", prompt, "--name", `bfw ${c.run}: ${t.id}`];
+  // auto mode: a cloud session asks before archive_session whatever the repo's settings allow,
+  // and in auto mode its own check decides instead, so the worker can archive itself at finish
+  // with no one there (tested). Its other tools go through that check too.
+  const argv = [process.env.BFW_CLAUDE || "claude", "--cloud", prompt, "--name", `bfw ${c.run}: ${t.id}`, "--permission-mode", "auto"];
   const env: Record<string, string | undefined> = { ...process.env };
   for (const k of PARENT_ENV) delete env[k];
   const quote = (a: string) => `'${a.replace(/'/g, "'\\''")}'`;
-  const args = process.platform === "darwin" ? ["-q", log, ...argv] : ["-qec", argv.map(quote).join(" "), log];
-  const r = spawnSync("script", args, { cwd: c.repo, env, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: 180_000 });
+  // flushed as it goes (-F, -f): a launch that hangs is killed, and its log says why
+  const args = process.platform === "darwin" ? ["-qF", log, ...argv] : ["-qefc", argv.map(quote).join(" "), log];
+  const r = spawnSync("script", args, { cwd: c.repo, env, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: (Number(process.env.BFW_CLOUD_LAUNCH_SEC) || 180) * 1000 });
   const text = existsSync(log) ? readFileSync(log, "utf8").replace(/\x1b\[[0-9;?<>=]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Za-z0-9]|\r|\x04/g, "") : "";
   // a session that was created counts, even if the command then hung or failed
   const id = /Created cloud session[^\n]*\n[\s\S]*?\b(session_[A-Za-z0-9_-]{1,100})/.exec(text)?.[1];
   if (id !== undefined) return { session: id };
+  // it waits at the prompt until the timeout: say why, not just that it timed out
+  if (/Trust this folder\?/.test(text)) return { why: `claude --cloud stopped at its "Trust this folder?" prompt: Claude Code hasn't trusted ${c.repo} yet. Run \`claude\` there once, trust it and quit` };
   if (r.error) return { why: `couldn't run script: ${r.error.message}` };
   const said = `${text}\n${r.stderr ?? ""}`.split("\n").map(l => l.trim()).filter(Boolean).slice(-2).join(" / ");
   return { why: `claude --cloud printed no session id (exit ${r.status ?? r.signal})${said ? `: ${said}` : ""}` };
@@ -655,6 +684,31 @@ function toCopy(c: Ctx): string[] {
   if (skipped.length > 0) process.stderr.write(`not copied: ${skipped.join(", ")}\n`);
   return ok;
 }
+
+// What a retried task's earlier worker left for the next one: its branch, if the ledger holds it,
+// and its worktree, if the ledger holds that and it is still on the branch. Anything else at
+// those names isn't the run's to reuse, and start refuses as for a new task.
+function earlierWork(c: Ctx, branch: string, path: string): { branch: boolean; worktree: boolean } {
+  // first record what went outside the ledger (a worktree removed by hand), so a vanished
+  // folder's record can't stay live beside the new one and later remove it
+  const r = runLedger(c, "reconcile");
+  if (r.code !== 0) throw new Fail(`ledger reconcile: ${r.err.trim()}`);
+  // a record the lead kept on purpose is still the run's
+  const recs = readLedger(c).filter(x => x.state !== "released" && x.state !== "gone");
+  const branchThere = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).code === 0;
+  const ours = branchThere && recs.some(r => r.kind === "branch" && r.name === branch);
+  if (branchThere && !ours) throw new Fail(`branch ${branch} already exists, and isn't the run's`);
+  if (!existsSync(path)) return { branch: ours, worktree: false };
+  const real = realpathSync(path);
+  const on = git(c.repo, "worktree", "list", "--porcelain").out.split("\n\n").some(b => {
+    const p = /^worktree (.+)$/m.exec(b)?.[1];
+    return p !== undefined && b.split("\n").includes(`branch refs/heads/${branch}`) && existsSync(p) && realpathSync(p) === real;
+  });
+  if (!ours || !on || !recs.some(r => r.kind === "worktree" && r.path === path)) throw new Fail(`${path} already exists, and isn't ${branch}'s worktree`);
+  return { branch: true, worktree: true };
+}
+
+const OPEN = (r: Record<string, string>) => r.state === "live" || r.state === "planned" || (r.state === "kept" && r.kept_by === "cleanup");
 
 // A run's branch or folder that already exists is someone else's: planning it would let cleanup
 // delete it.
@@ -817,6 +871,26 @@ function stop(c: Ctx, pos: string[]): number {
   out(r.out);
   out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
   return 0;
+}
+
+// Another worker for a task whose last one stopped: it starts on the same branch and worktree,
+// with the earlier commits and whatever was left uncommitted, so correct work isn't paid twice.
+function retry(c: Ctx, pos: string[]): number {
+  const t = task(needBoard(c), pos[0]);
+  if (t.state !== "blocked" && t.state !== "failed") throw new Fail(`${t.id} is ${t.state}; only a blocked or failed task is retried`);
+  if (t.backend !== "local") throw new Fail(`${t.id} is a ${t.backend} task; retry is for local workers: add a new task for it instead`);
+  out(boardOp(c.dir, "move", { id: t.id, to: "todo" }));
+  return out(`${t.id}: start it again for a fresh worker on bfw/${c.run}/${t.id}\n`);
+}
+
+// A todo task that won't run (its dependency was dropped or replaced): it fails with the reason,
+// so the board and SUMMARY.md say why instead of leaving it waiting.
+function drop(c: Ctx, pos: string[]): number {
+  const t = task(needBoard(c), pos[0]);
+  if (t.state !== "todo") throw new Fail(`${t.id} is ${t.state}; only a todo task is dropped`);
+  const why = (c.flags.reason ?? "").trim();
+  if (why === "") throw new Fail("drop needs --reason <why it won't run>");
+  return out(boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `dropped: ${why}` }));
 }
 
 // The lead's own work on the integration branch (acceptance tests, fixes after the gate),

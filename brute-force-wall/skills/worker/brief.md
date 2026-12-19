@@ -33,7 +33,9 @@ The task is done when this command passes, run from the worktree's root:
   your work.
 - Commit everything, then run the done check and, if the repo has one, `scripts/check.sh`, on
   that commit. Your report's `verified_sha` is that commit (`git rev-parse HEAD`); the lead
-  merges only that exact commit, so commit nothing after you check.
+  merges only that exact commit, so commit nothing after you check. `scripts/check.sh` may
+  fail on other tasks' acceptance tests, which pass once those tasks merge: leave those, and
+  say so in your report.
 - Stop every process you started (servers, watchers) before you report, and list any you
   couldn't stop.
 - If the task is too big for one worker, stop and report `split` with sub-tasks, each with

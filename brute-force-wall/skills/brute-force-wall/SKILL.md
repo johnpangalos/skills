@@ -23,7 +23,8 @@ does without a shell, and `/bfw status` shows the board.
   `cd`, no `&&`, no pipe or redirect. So give `D init`, `D add` and `D fix` their input with
   `--in <file>`, not on stdin, and commit your own work in the integration worktree with
   `D commit --message "<what>"` (a sandboxed git can't write there). Where setup's exclusion
-  is missing, run them outside the sandbox.
+  is missing, run them outside the sandbox. Write an `--in` file in a call of its own, then
+  call the driver: a heredoc in the same call makes it sandboxed, and it refuses to run.
 - **If the driver can't run, stop.** Whatever stops it (the sandbox refuses it, a permission
   is denied, it fails in a way you can't fix inside the spec), report what blocks it and what
   would unblock it, release what the run made, and end there. Never do its work another way:
@@ -57,8 +58,10 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
    "budget_usd"}]}`.
    - **Files** of tasks that may run together must not overlap; the board refuses to start
      two whose globs could touch the same file.
-   - **done_check** is a command that passes only when the task is done: usually the
-     acceptance tests the task makes pass, plus its own unit tests.
+   - **done_check** is a command that passes only when the task is done, on its branch alone:
+     the acceptance test files for this task (named, not the whole suite: other tasks' tests
+     fail until those tasks merge), its own unit tests, and cheap checks such as lint. A
+     worker's Stop hook runs it every turn, and `merge` runs it again on the merged result.
    - **backend:** `local` for code that needs this machine (secrets in `.env`, a simulator, a
      local database, a browser: `BRUTE_FORCE_WALL.md`'s Routing says which); `cloud` for code
      that needs only the repo and runs long enough to be worth about 2 minutes of start-up,
@@ -114,12 +117,21 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
     merged) and its session, which it asks to archive itself. A blocked or failed task's
     branch is kept if unmerged; say so in the report. A `split` task's sub-tasks are on the
     board as `todo`; check them before they start.
+    - **Worth another worker** (it crashed, or stopped on something now fixed): `D retry <id>`,
+      then `D start <id>`. The new worker starts on the same branch and worktree, with the
+      earlier commits, anything left uncommitted, and why the last one stopped in its brief.
+      Retry rather than add a copy of the task, which pays for the same work again. Before or
+      after `D finish`, either works. Local tasks only.
+    - **A todo task that won't run** (its dependency was dropped): `D drop <id> --reason
+      "<why>"`, so the board and the summary say why instead of leaving it waiting.
 11. **Gate.** When every task is merged: `D gate` (scripts/check.sh), the acceptance tests and
     one end-to-end `verify` in the integration worktree. A failure becomes a new task.
 12. **Finish the run.** Cleanup is part of the run, not an afterthought: the run isn't done
     until `D finish-run` ends with "audit: nothing left behind". It releases everything the run
-    made (worktrees, branches, merged branches on origin, cloud sessions), writes
-    `.bfw/<run>/SUMMARY.md` and runs the audit. It also checks the user's own local branches
+    made (worktrees, branches, merged branches on origin, cloud sessions), stops what still
+    runs in a worktree it removes (a process with a terminal keeps the worktree instead), writes
+    `.bfw/<run>/SUMMARY.md` and runs the audit, which also names any process still running in
+    `.bfw/<run>/`. It also checks the user's own local branches
     against what `D init` recorded: one deleted during the run goes back where it was, and one
     that moved anywhere but forward is named ("moved during the run"). Put those in the
     report. The conclusions survive in that summary and in each merge commit, which carries the
@@ -140,9 +152,10 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
     unmerged task branch), keep it with `L kept <id> --reason "<why>"`, or, with the user's
     yes, delete an unmerged branch with `L discard <id> --sha <its tip> --reason "<why>"`.
     A cloud session is only `asked` to archive itself, and the audit holds until you've seen it
-    go: read its last events with `list_events` (or open the link the audit gives). Once its
-    `archive_session` call went through, `L released <id>`. One waiting at a permission prompt
-    is the user's to approve or archive in the app; name it with its link in the report.
+    go: read its last events with `list_events` (or open the link the audit gives), then
+    `L released <id>...`. The driver starts cloud workers in auto mode, where a session
+    archives itself with no prompt. One started by hand (`start_session`, claude.ai/code)
+    waits at a permission prompt: that's the user's to approve or archive; give them its link.
 13. **Report.** What merged, what didn't and why, the run's cost against its budget (`B
     status`), what finish-run kept, restored or found moved, and the one step left to the
     user: taking `bfw/<run>/main` into their branch. Never merge into `main` and never push
@@ -160,8 +173,11 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
   never on your own model, and no more than the run's concurrency at once.
 - **Read reports, not transcripts.** A worker's stream is in `.bfw/<run>/workers/`; open it
   only to debug a failure, and then only its tail.
-- **Blocked means the user decides** unless the fix is obvious and inside the spec: a new task
-  with a clearer brief, a split, or dropping it.
+- **Blocked means the user decides** unless the fix is obvious and inside the spec: a retry, a
+  new task with a clearer brief, a split, or dropping it.
+- **Run what you try inside the run.** A server you start to try the work runs in the
+  integration worktree, never in a copy of the repo elsewhere: finish-run stops what still runs
+  in the worktrees it removes, and nothing finds a copy outside them.
 - **Budget:** the board stops new starts at 80% of `budget_usd`. Ask the user before raising it
   (`B budget`).
 - **Stop cleanly.** To abort, `D stop` each running task, `D finish` each, then step 12. `D stop`
