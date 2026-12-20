@@ -26,8 +26,8 @@ Out of scope for the whole run:
 
 {{TITLE}}
 
-Change only these files: {{FILES}}. If the task needs others, report `blocked` rather than
-editing them.
+Change only these files: {{FILES}}. If the task needs others, report `blocked` (`needs:`) rather
+than editing them.
 
 The task is done when this command passes, run from the repo's root:
 
@@ -45,11 +45,15 @@ The task is done when this command passes, run from the repo's root:
   may fail on other tasks' acceptance tests, which pass once those tasks merge: leave those,
   and say so in your report.
 - Stop every process you started before you report.
-- If the task is too big to finish and check in one go, or needs files outside your list,
-  stop early and report `blocked` with a summary that starts `too big:`, says why, and says
-  how you would split it. Don't push on or split it yourself: the lead decides whether to do
-  it itself or give it to a stronger worker. Say what, if anything, is committed on your
-  branch.
+- If the task is too big to finish and check in one go, stop early and report `blocked` with
+  a summary that starts `too big:`, says why, and says how you would split it. Don't push on
+  or split it yourself: the lead decides whether to do it itself or give it to a stronger
+  worker. Say what, if anything, is committed on your branch.
+- If it needs a change to a file outside your list (a shared config, another task's file),
+  report `blocked` with a summary that starts `needs:`, naming the file and the change.
+- If a check can't run here for a reason outside the code (the sandbox refuses to start
+  something), don't report working code as `failed`: report `done`, with that check in
+  `checks` as "not run here: <why>". The lead's merge runs the done check again outside.
 
 ## Report
 
@@ -62,7 +66,7 @@ Your report is an empty commit on top of your work, then a push. Nothing may com
     ```'
     git push origin {{BRANCH}}
 
-`status` is `done`, `failed` (you tried and it doesn't work; say why) or `blocked` (the task
-is too big, or something outside your files stops you; say what). For anything but `done`, still make
+`status` is `done`, `failed` (you tried and it doesn't work; say why) or `blocked` (`too big:`, or `needs:` for
+something outside your files; say what). For anything but `done`, still make
 the report commit and push it, even with no work under it. End your last message with the same
 block.

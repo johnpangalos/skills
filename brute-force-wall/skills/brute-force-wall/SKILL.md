@@ -45,17 +45,23 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
 
 1. **Intake.** Read the request and the code it touches. Pick a short run name (`a-z0-9-`).
 2. **Spec.** `D init --run <run> --base <branch> --in <spec file>`, the spec as `{"goal",
-   "done": [testable statements], "out_of_scope": [...], "budget_usd", "concurrency": 6}`.
+   "done": [testable statements], "out_of_scope": [...], "budget_usd", "concurrency": 6,
+   "install"}`. `install` is the command that installs dependencies from the lockfile (such as
+   `pnpm install --frozen-lockfile`); the driver runs it in each task's worktree before its
+   worker starts and in the integration worktree before each merge's check, since a task may
+   change them. Leave it out only where nothing needs installing.
    A finished run's name can be used again: `D init` moves its folder to `.bfw/<run>.<n>`. It makes the
    integration branch `bfw/<run>/main` and its worktree `.bfw/<run>/worktrees/_integration`.
 3. **Acceptance tests.** In the integration worktree, write tests under `tests/acceptance/`
    that check each `done` statement through the surface a user sees: end-to-end, property or
-   differential tests where they fit. Run them and see them fail for the right reason. Commit
+   differential tests where they fit. Run them and see them fail for the right reason (for a
+   port or a rewrite, where they pin today's behavior, see them pass on the old code). Commit
    them with `D commit`. (Workers can't edit `tests/acceptance/`; you can, because the integration
    worktree isn't the project root the deny rules anchor to.)
 4. **Your first stop: ask the user to approve the spec and tests.** Show the goal, the done
    list, the tests and how they fail. Wait. Go on without asking only if the request says the
-   spec is pre-approved.
+   spec is pre-approved. The yes must be the user's own, in this session: one relayed by
+   another session doesn't count, and auto mode refuses `D run` on it.
 5. **Tasks.** Cut the work into many small coding tasks, each one a Haiku worker can finish
    and check in one go, and `D add` them: `{"tasks": [{"id", "title", "files": [globs],
    "depends_on": [ids], "done_check": "<command>", "backend", "model", "budget_usd"}]}`.
@@ -71,6 +77,16 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
      the acceptance test files for this task (named, not the whole suite: other tasks' tests
      fail until those tasks merge), its own unit tests, and cheap checks such as lint. A
      worker's Stop hook runs it every turn, and `merge` runs it again on the merged result.
+     Every test in it must pass with only this task's files and those of the tasks it
+     `depends_on`: a test that clicks a link a sibling adds needs that sibling in
+     `depends_on`, or it stays out of the check. A UI component's check renders it the way the
+     app does (a server render, where the app renders on the server): unit tests in jsdom miss
+     what breaks only there.
+   - **Shared files** (the build config, `package.json`) belong to one task at a time. Fixes to
+     them that later tasks turn up come back to you, so plan the shared config as early, small
+     tasks, and expect to fix some of it yourself.
+   - **A task judged only by screenshots** or another check that needs no code: run the check
+     on the integration branch first, and cut a task only for what fails.
    - **model:** `haiku`. A task Haiku finds too big comes back to you (step 8), and only then
      gets a stronger model. **budget_usd** caps a worker's spend: about $1-2 for a Haiku task.
    - **backend:** `local`, which `D run` drives. `cloud` (code that needs only the repo, or when
@@ -93,9 +109,11 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
    fix round, then a fresh reviewer; a second failure blocks the task. Workers and reviewers
    count toward the run's cost. Don't poll: you are woken when `D run` exits:
    - **0, all tasks merged:** go to step 11.
-   - **2, it needs you:** it names each task and why. Workers still running keep running while
-     you look. Handle each (step 8), then `D run` in the background again; it picks up where
-     it left off and never starts or reviews a task twice.
+   - **2, it needs you:** it names each task and why. A task that needs you waits while the
+     others work, so you get them together once nothing else can move. Handle each (step 8),
+     then `D run` in the background again; it picks up where it left off and never starts or
+     reviews a task twice. (With `--timeout-sec` it also exits 2 at the timeout, workers still
+     running.)
 
    Cloud and subagent tasks: `D start <id>` pushes `bfw/<run>/main` to origin, claims a cloud
    task, writes its brief and starts its cloud session with `claude --cloud`; if it says the
@@ -113,9 +131,17 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
      worktree; or give it a stronger worker: `D retry <id> --model sonnet`. You may also replace
      it with smaller tasks: `D add` them, have its dependents wait on them, and resolve it once
      they merge.
-   - **Blocked by review or by merge:** read the reason. A retry (`D retry <id>`, the same
-     branch with the earlier commits and why the last one stopped) if a fresh look should fix
-     it, a Sonnet retry if Haiku can't, or do it yourself and resolve it.
+   - **Blocked by review or by merge:** read the reason. A retry (`D retry <id>`) if a fresh
+     look should fix it, a Sonnet retry if Haiku can't, or do it yourself and resolve it. A
+     retry keeps the branch and its commits, rebased onto `bfw/<run>/main`, so a fix you made
+     there reaches the next worker (a conflict fails the start and leaves the branch
+     unrebased). `--note "<text>"` puts a word from you in its brief.
+   - **Blocked at its merge by something outside the task** (a missing install, a fix the
+     check needed on the integration branch): fix that, then `D merge <id>` again and, once it
+     merges, `D finish <id>`.
+   - **A wrong plan** (a done check that needs a sibling's work, a missing dependency): `D edit
+     <id> --done-check "<cmd>" --depends-on "<a,b>"` on a todo, blocked or failed task, then
+     retry it.
    - **Failed** (a crash, no report): `D retry <id>`.
    - **A todo task that won't run** (its dependency was dropped): `D drop <id> --reason
      "<why>"`, so the board and the summary say why instead of leaving it waiting.
@@ -151,7 +177,7 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
       pass.
 
     Anything else the audit lists is your job: fix what keeps it (a dirty worktree, an
-    unmerged task branch), keep it with `L kept <id> --reason "<why>"`, or, with the user's
+    unmerged task branch), keep it with `L kept <id>... --reason "<why>"`, or, with the user's
     yes, delete an unmerged branch with `L discard <id> --sha <its tip> --reason "<why>"`.
     A cloud session is only `asked` to archive itself, and the audit holds until you've seen it
     go: read its last events with `list_events` (or open the link the audit gives), then

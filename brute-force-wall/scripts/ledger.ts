@@ -7,7 +7,7 @@
 //   node ledger.ts live <id> [--<field> <value>...] --dir …            (process: records start time
 //                                                                       and command; dir: writes a
 //                                                                       .bfw-owned marker)
-//   node ledger.ts kept <id> --reason <why> --dir …
+//   node ledger.ts kept <id>… --reason <why> --dir …
 //   node ledger.ts released <id>... --dir …     (cloud sessions: once the lead has seen them archived)
 //   node ledger.ts list [--json] --dir …
 //   node ledger.ts reconcile [--repo <path>] [--json] --dir …        compare with what exists
@@ -57,7 +57,7 @@ const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
                                      finish-run; dir: the folder must not exist yet)
                                      kinds: ${Object.entries(KINDS).map(([k, f]) => `${k} (${f.join(", ")})`).join("; ")}
   live <id> [--<field> <value>...]   it exists now
-  kept <id> --reason <why>           left in place on purpose
+  kept <id>… --reason <why>          left in place on purpose
   released <id>...                   cleaned up (cloud sessions cleanup asked to be archived:
                                      once you have seen them archived)
   discard <id> --sha <sha> --reason <why>
@@ -228,12 +228,16 @@ function live(l: Ledger, a: Args): number {
   return 0;
 }
 
+// Several ids keep them all for the one reason, or none if any id is wrong.
 function kept(l: Ledger, a: Args): number {
-  const r = movable(l, a);
+  if (a.pos.length === 0) throw new Fail("kept needs a record id");
+  const rs = a.pos.map(id => movable(l, { ...a, pos: [id] }));
   if (!a.opts.reason?.trim()) throw new Fail("kept needs --reason");
-  // the lead's own reason: cleanup leaves it alone and the audit accepts it
-  if (r.kept_by !== "lead") l.update(r, { kept_by: "lead" });
-  l.setState(r, "kept", a.opts.reason);
+  for (const r of rs) {
+    // the lead's own reason: cleanup leaves it alone and the audit accepts it
+    if (r.kept_by !== "lead") l.update(r, { kept_by: "lead" });
+    l.setState(r, "kept", a.opts.reason);
+  }
   return 0;
 }
 
@@ -275,6 +279,8 @@ function released(l: Ledger, a: Args): number {
 }
 
 function movable(l: Ledger, a: Args): Rec {
+  // an id past the first would be ignored without a word
+  if (a.pos.length > 1) throw new Fail(`one record id at a time here, not ${a.pos.join(" ")}`);
   const r = l.get(a.pos[0] ?? "");
   if (DONE.has(r.state)) throw new Fail(`${r.id} is ${r.state}; it can't change state again`);
   return r;

@@ -68,13 +68,13 @@ echo "memory=$CLAUDE_CODE_DISABLE_AUTO_MEMORY claudecode=$CLAUDECODE" >> "$BFW_F
 [ "$1" = purge ] && exit 0
 if [ -n "$BFW_REVIEW" ]; then
   # a reviewer: $BFW_FAKE_DIR/<task>.review holds one verdict per review, comma-separated
-  # (pass, fix, garbled, noreport, sleep); past the list, pass
+  # (pass, fix, fixobj, garbled, noreport, sleep); past the list, pass
   n=$(cat "$BFW_FAKE_DIR/$BFW_REVIEW.review-n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$BFW_FAKE_DIR/$BFW_REVIEW.review-n"
   rmode=$(awk -F, -v n=$n '{print $n}' "$BFW_FAKE_DIR/$BFW_REVIEW.review" 2>/dev/null); [ -n "$rmode" ] || rmode=pass
   echo '{"type":"system","subtype":"init","session_id":"review"}'
   [ "$rmode" = sleep ] && sleep 30 && rmode=pass
   [ "$rmode" = noreport ] && exit 1
-  "$BFW_NODE" -e 'const [m, task] = process.argv.slice(1); const fence = String.fromCharCode(96).repeat(3); const v = m === "fix" ? {verdict: "fix", findings: [task + " misses the edge case"]} : {verdict: "pass", findings: []}; const text = m === "garbled" ? "Looks fine to me." : "Reviewed.\\n\\n" + fence + "bfw-review\\n" + JSON.stringify(v) + "\\n" + fence; console.log(JSON.stringify({type: "result", subtype: "success", total_cost_usd: 0.01, result: text}))' "$rmode" "$BFW_REVIEW"
+  "$BFW_NODE" -e 'const [m, task] = process.argv.slice(1); const fence = String.fromCharCode(96).repeat(3); const v = m === "fix" ? {verdict: "fix", findings: [task + " misses the edge case"]} : m === "fixobj" ? {verdict: "fix", findings: [{where: task + "/done.txt:1", why: "says ok, should say done"}]} : {verdict: "pass", findings: []}; const text = m === "garbled" ? "Looks fine to me." : "Reviewed.\\n\\n" + fence + "bfw-review\\n" + JSON.stringify(v) + "\\n" + fence; console.log(JSON.stringify({type: "result", subtype: "success", total_cost_usd: 0.01, result: text}))' "$rmode" "$BFW_REVIEW"
   exit 0
 fi
 mode=$(cat "$BFW_FAKE_DIR/$BFW_TASK" 2>/dev/null || echo done)
@@ -123,7 +123,8 @@ function setUp({ ignored = true } = {}) {
   const { SANDBOX_RUNTIME: _sandboxed, ...outer } = process.env
   const env: NodeJS.ProcessEnv = { ...outer, BFW_NODE: process.execPath, BFW_CLAUDE: claude, BFW_FAKE_DIR: fakes, BFW_GRACE_MS: "300", BFW_CLAUDE_TMP: join(root, "ctmp") };
   const run = (args: string[], input = "", extra: NodeJS.ProcessEnv = {}): Run => {
-    const r = spawnSync(process.execPath, [DRIVER, ...args, "--dir", dir], { cwd: repo, input, encoding: "utf8", env: { ...env, ...extra } });
+    // a hang fails the test instead of the whole suite
+    const r = spawnSync(process.execPath, [DRIVER, ...args, "--dir", dir], { cwd: repo, input, encoding: "utf8", env: { ...env, ...extra }, timeout: 180_000, killSignal: "SIGKILL" });
     return { code: r.status, out: r.stdout, err: r.stderr };
   };
   const ok = (args: string[], input = "") => {
@@ -1592,7 +1593,7 @@ function runReady(extra: Record<string, unknown> = {}) {
   return s;
 }
 const drive = (s: ReturnType<typeof setUp>, ...more: string[]) => s.run(["run", ...more], "", { BFW_RUN_POLL_MS: "100" });
-const reviews = (s: { fakes: string }) => callsLog(s).split("\n").filter(l => / --tools Read,Grep,Glob /.test(l));
+const reviews = (s: { fakes: string }) => callsLog(s).split("\n").filter(l => / --tools Read,Grep,Glob,Bash /.test(l));
 const workerStarts = (s: { fakes: string }, id: string) => callsLog(s).split("\n").filter(l => / --tools Bash,/.test(l) && !/--resume/.test(l) && l.includes(`-- # Your task: ${id} (${id})`)).length;
 // Reruns while the run stops for the lead before slower tasks are done, up to 5 times.
 function driveUntil(s: ReturnType<typeof setUp>, done: () => boolean): Run {
@@ -1619,8 +1620,9 @@ test("R1 run keeps picking up tasks, reviews each with a fresh read-only Haiku r
   for (const l of rev) {
     const args = l.split(" -- ")[0]!;
     assert.match(args, /--model haiku/);
-    assert.match(args, /--allowedTools Read,Grep,Glob/);
-    assert.doesNotMatch(args, /acceptEdits|Bash|Edit|Write/);
+    // it reads, and its shell runs only git show and git log: files as they were, history
+    assert.match(args, /--tools Read,Grep,Glob,Bash --allowedTools Read,Grep,Glob,Bash\(git show:\*\),Bash\(git log:\*\) --disallowedTools Bash\(git \*--output\*\)$/);
+    assert.doesNotMatch(args, /acceptEdits|bypass|Edit|Write/);
   }
   // the prompt spans lines: the reviewer gets the brief, REVIEW.md from the integration branch,
   // and the task's diff
@@ -1667,28 +1669,22 @@ test("R2 a reviewer that gives no verdict, or exits without a result, blocks the
   assert.match(s.task("b").reason, /review/);
 });
 
-test("R3 a worker that stops (too big) sends the run back to the lead, leaving other workers running; retry --model gives it a Sonnet worker and the next run carries on", async () => {
+test("R3 a worker that stops (too big) waits for the lead while the rest finish; retry --model gives it a Sonnet worker and the next run carries on", () => {
   const s = runReady({ concurrency: 3 });
   s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
   s.mode("a", "blocked");
-  s.mode("b", "sleep");
+  s.mode("b", "slow");
   const r = drive(s);
   assert.equal(r.code, 2, r.err + r.out);
   assert.match(r.out, /needs the lead[\s\S]*a: blocked/);
-  assert.equal(s.task("b").state, "running", "b's worker isn't stopped");
-  assert.ok(alive(Number(s.task("b").worker)));
+  assert.equal(s.task("b").state, "merged", "the run finished b before waking the lead");
   for (const bad of [["retry", "a", "--model", " "]]) assert.equal(s.run(bad).code, 1, bad.join(" "));
   s.ok(["retry", "a", "--model", "sonnet"]);
   assert.equal(s.task("a").model, "sonnet");
   s.mode("a", "done");
-  reap(Number(s.task("b").worker));
-  s.mode("b", "done");
-  await new Promise(res => setTimeout(res, 300));
-  // b's worker was killed, so it fails and the run stops for the lead; the next run merges a,
-  // which got its Sonnet worker
-  const again = driveUntil(s, () => s.task("a").state === "merged");
-  assert.equal(s.task("a").state, "merged", again.err + again.out);
-  assert.equal(s.task("b").state, "failed");
+  const again = drive(s);
+  assert.equal(again.code, 0, again.err + again.out);
+  assert.equal(s.task("a").state, "merged");
   assert.ok(callsLog(s).split("\n").some(l => l.includes("--model sonnet") && l.includes("-- # Your task: a (a)")), "a's next worker runs on Sonnet");
   assert.equal(workerStarts(s, "b"), 1, "the second run didn't start b again");
 });
@@ -1822,4 +1818,214 @@ test("R13 a poll interval that isn't a positive number falls back to the default
   assert.equal(r.code, 2, r.err + r.out);
   assert.ok(Date.now() - t0 < 15_000);
   for (const p of s.ledger().filter(x => x.kind === "process" && x.task === "a" && x.state === "live")) reap(Number(p.pid));
+});
+
+// ---------- W: fixes from the blog port run ----------
+
+const isAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test("W1 the spec's install runs in each task's worktree before its worker, and in the integration worktree before each merge's check", () => {
+  const s = runReady({ install: `pwd >> "$BFW_FAKE_DIR/install.log"` });
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+  const log = readFileSync(join(s.fakes, "install.log"), "utf8").split("\n").filter(Boolean);
+  assert.deepEqual(log, [join(s.dir, "worktrees", "a"), s.integration]);
+});
+
+test("W1 an install that fails stops the task: before its worker it fails, before a merge it blocks, and the integration worktree stays clean", () => {
+  const bad = setUp();
+  assert.equal(bad.run(["init", "--run", "r1", "--base", "main"], runSpec({ install: " " })).code, 1, "an empty install is refused");
+  const s = runReady({ install: `case "$PWD" in *_integration) echo no lockfile; exit 7;; esac; [ -f "$BFW_FAKE_DIR/noinstall" ] && exit 9; exit 0` });
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  const r = driveUntil(s, () => s.task("a").state === "blocked" && s.task("b").state === "blocked");
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.match(s.task("a").reason, /install failed[\s\S]*no lockfile/);
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  assert.ok(!existsSync(join(s.integration, "a")), "nothing merged");
+  const t = runReady({ install: "exit 9" });
+  t.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  const r2 = drive(t);
+  assert.equal(r2.code, 2, r2.err + r2.out);
+  assert.equal(t.task("a").state, "failed");
+  assert.match(t.task("a").reason, /couldn't start: .*install/);
+  assert.equal(workerStarts(t, "a"), 0, "no worker started");
+});
+
+test("W2 run waits for the tasks still working before it wakes the lead, and names every task that needs it", () => {
+  const s = runReady({ concurrency: 3 });
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b"), runTask("c"), runTask("d", ["a"])] }));
+  s.mode("a", "blocked");
+  s.mode("b", "slow");
+  s.mode("c", "blocked");
+  const r = drive(s);
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("b").state, "merged");
+  assert.match(r.out, /needs the lead:\n(?:.*\n)*  a: blocked/);
+  assert.match(r.out, /needs the lead:\n(?:.*\n)*  c: blocked/);
+  assert.equal(s.task("d").state, "todo");
+});
+
+test("W3 a retried task's branch is brought up to date with the integration branch, the last worker's uncommitted work in a commit", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  s.mode("a", "blocked");
+  drive(s);
+  assert.equal(s.task("a").state, "blocked");
+  writeFileSync(join(s.dir, "worktrees", "a", "README"), "half done\n");
+  writeFileSync(join(s.integration, "lead.txt"), "a fix on main\n");
+  s.ok(["commit", "--message", "the lead's fix"]);
+  const fixCommit = sh(s.integration, "git", "rev-parse", "HEAD");
+  s.ok(["retry", "a", "--note", "the build is fixed on main now"]);
+  s.mode("a", "done");
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.equal(s.task("a").state, "merged");
+  assert.equal(sh(s.integration, "git", "merge-base", "--is-ancestor", fixCommit, "HEAD^2"), "", "the worker's branch held the lead's fix");
+  assert.match(sh(s.integration, "git", "log", "--format=%s", "HEAD^2"), /what the last worker left uncommitted/);
+  assert.equal(readFileSync(join(s.integration, "README"), "utf8"), "half done\n");
+  const brief = readFileSync(join(s.dir, "briefs", "a.md"), "utf8");
+  assert.match(brief, /the build is fixed on main now/);
+  assert.match(brief, /brought up to date with bfw\/r1\/main/);
+});
+
+test("W3 a retried branch that conflicts with the integration branch fails to start, the rebase undone", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  s.mode("a", "blocked");
+  drive(s);
+  const wt = join(s.dir, "worktrees", "a");
+  const tip = sh(wt, "git", "rev-parse", "HEAD");
+  mkdirSync(join(s.integration, "a"));
+  writeFileSync(join(s.integration, "a", "done.txt"), "the lead's version\n");
+  s.ok(["commit", "--message", "a, differently"]);
+  s.ok(["retry", "a"]);
+  const r = drive(s);
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("a").state, "failed");
+  assert.match(s.task("a").reason, /up to date[\s\S]*a\/done\.txt/);
+  assert.equal(sh(wt, "git", "rev-parse", "HEAD"), tip, "the branch is where it was");
+  assert.equal(sh(wt, "git", "status", "--porcelain"), "");
+  assert.ok(!existsSync(join(sh(wt, "git", "rev-parse", "--git-dir"), "rebase-merge")), "no rebase left in progress");
+  assert.equal(workerStarts(s, "a"), 1);
+});
+
+test("W4 a reviewer's findings written as objects get the fix round, not a block", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  writeFileSync(join(s.fakes, "a.review"), "fixobj,pass");
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.equal(s.task("a").rounds, 1);
+  assert.match(callsLog(s), /--resume[^\n]*\n[\s\S]*?- a\/done\.txt:1: says ok, should say done/);
+});
+
+test("W5 retry --note reaches the next worker's brief; a blank note is refused", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  s.mode("a", "blocked");
+  drive(s);
+  assert.equal(s.run(["retry", "a", "--note", "  "]).code, 1);
+  assert.equal(s.task("a").state, "blocked");
+  s.ok(["retry", "a", "--note", "use the helper in lib/"]);
+  s.mode("a", "done");
+  drive(s);
+  assert.match(readFileSync(join(s.dir, "briefs", "a.md"), "utf8"), /The lead's note: use the helper in lib\//);
+});
+
+test("W5 edit changes a waiting task's done check and dependencies, with the board's rules", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b", ["a"]), runTask("c")] }));
+  for (const bad of [
+    ["edit", "b"],
+    ["edit", "b", "--depends-on", "zz"],
+    ["edit", "b", "--depends-on", "b"],
+    ["edit", "a", "--depends-on", "b"],
+    ["edit", "b", "--done-check", " "],
+    ["edit", "zz", "--done-check", "true"],
+  ])
+    assert.equal(s.run(bad).code, 1, bad.join(" "));
+  s.ok(["edit", "b", "--depends-on", "", "--done-check", "test -f b/done.txt && test -f README"]);
+  assert.deepEqual(s.task("b").depends_on, []);
+  assert.equal(s.task("b").done_check, "test -f b/done.txt && test -f README");
+  s.ok(["edit", "c", "--depends-on", "a, b, a"]);
+  assert.deepEqual(s.task("c").depends_on, ["a", "b"], "a repeated id once");
+  assert.equal(s.run(["edit", "c", "--depends-on", " , "]).code, 1, "a list of blanks isn't \"none\"");
+  assert.deepEqual(s.task("c").depends_on, ["a", "b"]);
+  s.mode("a", "blocked");
+  const r = drive(s);
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("b").state, "merged", "b no longer waits for a");
+  assert.equal(s.run(["edit", "b", "--done-check", "true"]).code, 1, "a merged task isn't edited");
+  s.ok(["edit", "a", "--done-check", "test -f a/done.txt"]);
+});
+
+test("W6 merge takes a task blocked at its merge again, once the lead fixed what failed; not one its worker blocked", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), done_check: `test -f "$BFW_FAKE_DIR/env-ok" && test -f a/done.txt` }, runTask("b")] }));
+  s.mode("b", "blocked");
+  const r = driveUntil(s, () => s.task("a").state === "blocked" && s.task("b").state === "blocked");
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.match(s.task("a").reason, /done_check failed after merging/);
+  const no = s.run(["merge", "b"]);
+  assert.equal(no.code, 1);
+  assert.match(no.err, /retry it/);
+  writeFileSync(join(s.fakes, "env-ok"), "");
+  s.ok(["merge", "a"]);
+  assert.equal(s.task("a").state, "merged");
+  s.ok(["finish", "a"]);
+  assert.deepEqual(openFor(s, "a"), []);
+});
+
+test("W7 what a done check leaves running is stopped when the merge's check ends", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), done_check: `sleep 60 & echo $! > "$BFW_FAKE_DIR/left.pid"; (sleep 61 &); test -f a/done.txt` }] }));
+  const t0 = Date.now();
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.ok(Date.now() - t0 < 30_000, "the merge didn't wait for the check's leftovers");
+  const pid = Number(readFileSync(join(s.fakes, "left.pid"), "utf8"));
+  assert.ok(!isAlive(pid), `the check's child ${pid} still runs`);
+});
+
+test("W8 the reviewer is told the run's base, to read files as they were with git show", () => {
+  const s = runReady();
+  const base = sh(s.repo, "git", "rev-parse", "main");
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  drive(s);
+  assert.match(callsLog(s), new RegExp(`You review task a\\b[\\s\\S]*?git show ${base}:`));
+});
+
+test("W6 merge refuses a task its reviewer blocked, or whose fix round ended blocked: only a block at the merge is tried again", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  writeFileSync(join(s.fakes, "a.review"), "fix,fix");
+  writeFileSync(join(s.fakes, "b.review"), "fix");
+  const r = driveUntil(s, () => s.task("a").state === "blocked" && s.task("b").state === "merged");
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.match(s.task("a").reason, /review after the fix round/);
+  const no = s.run(["merge", "a"]);
+  assert.equal(no.code, 1, no.out);
+  assert.equal(s.task("a").state, "blocked");
+  assert.ok(!existsSync(join(s.integration, "a")), "nothing the reviewer rejected merged");
+});
+
+test("W7 a check that ignores SIGTERM is killed when its time runs out", () => {
+  const src = readFileSync(DRIVER, "utf8");
+  const wrapper = eval(/const GROUP_SH = (`[\s\S]*?`);/.exec(src)![1]!) as string;
+  const dir = mkdtempSync(join(tmpdir(), "bfw-group-"));
+  roots.push(dir);
+  const pidFile = join(dir, "pid");
+  const r = spawnSync("sh", ["-c", wrapper, "sh", `trap '' TERM; sleep 30 & echo $! > '${pidFile}'; wait`], { encoding: "utf8", timeout: 1500 });
+  assert.ok(r.error, "it timed out");
+  spawnSync("sleep", ["2"]);
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(!isAlive(pid), `the check's ${pid} outlived the timeout`);
 });

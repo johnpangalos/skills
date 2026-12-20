@@ -4,7 +4,7 @@
 //
 //   node board.ts <op> --dir .bfw/<run>      the op's input is JSON on stdin
 //
-// Ops: init, add, move, report, cost, pause, resume, budget, next, show, status. Each change takes
+// Ops: init, add, edit, move, report, cost, pause, resume, budget, next, show, status. Each change takes
 // a lock, writes the board to a temp file and renames it over the old one, then appends one line
 // to log.jsonl. A refused op changes nothing and exits 1 with the reason on stderr.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -32,6 +32,8 @@ export type Task = {
   verified_sha?: string;
   summary?: string;
   reason?: string;
+  note?: string; // the lead's note for the next worker, set by the driver's retry
+  blocked_at?: "merge"; // blocked by merge's own checks, after review passed: merge may try again
   checks?: string[];
   left_running?: string[];
 };
@@ -39,6 +41,8 @@ export type Board = {
   run: string;
   spec: { goal: string; done: string[]; out_of_scope: string[] };
   budget_usd?: number;
+  install?: string; // run in each new worktree before its worker, and before each merge's check
+  base?: string; // the commit the run started from
   concurrency: number;
   paused: boolean;
   cost_usd: number;
@@ -58,7 +62,8 @@ const MOVES: Record<State, State[]> = {
   running: ["review", "failed", "split", "blocked"],
   review: ["running", "merged", "failed", "blocked"],
   // merged from blocked or failed: the lead did the work itself (driver resolve)
-  blocked: ["todo", "merged"],
+  // blocked again: a blocked task's merge, tried again by the lead, failed again
+  blocked: ["todo", "merged", "blocked"],
   merged: [],
   failed: ["todo", "merged"],
   split: [],
@@ -69,9 +74,10 @@ const REPORT = /```bfw-report[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
 const PAUSE_AT = 0.8; // dispatch stops once this share of the run's budget is spent
 
 const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdin)
-  init    {goal, done[], out_of_scope[], budget_usd?, concurrency?}
+  init    {goal, done[], out_of_scope[], budget_usd?, concurrency?, install?, base?}
   add     {tasks: [{id, title, files[], depends_on[], done_check, backend: local|cloud|subagent, model, budget_usd?}]}
-  move    {id, to, worker?, branch?, verified_sha?, reason?}   todo → running → review → merged;
+  edit    {id, done_check?, depends_on?}   a todo, blocked or failed task's check or dependencies
+  move    {id, to, worker?, branch?, verified_sha?, reason?, note?}   todo → running → review → merged;
           running → failed | split | blocked; review → running (one fix round) | failed | blocked;
           blocked | failed → todo (another worker, on the same branch; not a cloud task, and
           model may change) | merged (the lead did the work itself); todo → failed (dropped,
@@ -103,6 +109,11 @@ const OPS: Record<string, Op> = {
       tasks: [],
     };
     if (input.budget_usd !== undefined) board.budget_usd = money(input.budget_usd, "budget_usd");
+    if (input.install !== undefined) board.install = str(input.install, "install");
+    if (input.base !== undefined) {
+      if (typeof input.base !== "string" || !SHA.test(input.base)) throw new Fail("base must be a commit sha");
+      board.base = input.base;
+    }
     return { board, out: `run ${board.run} started\n` };
   },
 
@@ -121,6 +132,23 @@ const OPS: Record<string, Op> = {
     const to = str(input.to, "to") as State;
     move(board, t, to, input);
     return { board, out: `${t.id}: ${t.state}\n` };
+  },
+
+  edit(b, input) {
+    const board = need(b);
+    const t = find(board, input.id);
+    if (!["todo", "blocked", "failed"].includes(t.state)) throw new Fail(`${t.id} is ${t.state}; only a todo, blocked or failed task is edited`);
+    if (input.done_check === undefined && input.depends_on === undefined) throw new Fail("edit needs done_check or depends_on");
+    const check = input.done_check === undefined ? t.done_check : str(input.done_check, "done_check");
+    const deps = input.depends_on === undefined ? t.depends_on : [...new Set(strs(input.depends_on, "depends_on"))];
+    for (const d of deps) {
+      if (d === t.id) throw new Fail(`${t.id} can't depend on itself`);
+      if (!board.tasks.some(x => x.id === d)) throw new Fail(`${t.id} depends on ${d}, which isn't on the board`);
+    }
+    noCycles(board.tasks.map(x => (x.id === t.id ? { ...x, depends_on: deps } : x)), [t.id]);
+    t.done_check = check;
+    t.depends_on = deps;
+    return { board, out: `${t.id}: done check ${JSON.stringify(t.done_check)}, depends on ${t.depends_on.join(", ") || "nothing"}\n` };
   },
 
   worker(b, input) {
@@ -233,17 +261,21 @@ function move(board: Board, t: Task, to: State, input: Record<string, unknown>):
     // stopped stays for its brief
     t.attempts = (t.attempts ?? 0) + 1;
     t.rounds = 0;
-    for (const k of ["worker", "verified_sha", "summary", "checks", "left_running"] as const) delete t[k];
+    for (const k of ["worker", "verified_sha", "summary", "checks", "left_running", "note"] as const) delete t[k];
   }
   if (to === "review") {
     if (typeof input.verified_sha !== "string" || !SHA.test(input.verified_sha)) throw new Fail(`${t.id}: review needs the verified_sha the worker checked`);
   }
   // model: a retried task's next worker may run on another (the lead's call, after a Haiku
   // worker found the task too big); summary: what the lead did, for a task it resolved
-  for (const k of ["worker", "branch", "verified_sha", "reason", "model", "summary"] as const) {
+  // note: the lead's word to a retried task's next worker
+  for (const k of ["worker", "branch", "verified_sha", "reason", "model", "summary", "note"] as const) {
     if (input[k] !== undefined) t[k] = str(input[k], k);
   }
   if (to === "running" || to === "review" || to === "merged") delete t.reason;
+  // only merge's own block says so; any other move forgets it
+  delete t.blocked_at;
+  if (to === "blocked" && input.blocked_at === "merge") t.blocked_at = "merge";
   if (to === "running") {
     t.started_at = new Date().toISOString();
     if (input.worker === undefined) delete t.worker; // a fix round's worker is a new one
@@ -311,7 +343,11 @@ function addTasks(board: Board, added: Task[]): void {
     ids.add(t.id);
   }
   for (const t of added) for (const d of t.depends_on) if (!ids.has(d)) throw new Fail(`${t.id} depends on ${d}, which isn't on the board`);
-  const all = [...board.tasks, ...added];
+  noCycles([...board.tasks, ...added], added.map(t => t.id));
+  board.tasks.push(...added);
+}
+
+function noCycles(all: Task[], from: string[]): void {
   const seen = new Map<string, "open" | "done">();
   const visit = (id: string, path: string[]): void => {
     if (seen.get(id) === "done") return;
@@ -320,8 +356,7 @@ function addTasks(board: Board, added: Task[]): void {
     for (const d of all.find(t => t.id === id)?.depends_on ?? []) visit(d, [...path, id]);
     seen.set(id, "done");
   };
-  for (const t of added) visit(t.id, []);
-  board.tasks.push(...added);
+  for (const id of from) visit(id, []);
 }
 
 export function parseReport(text: string, needSha = true): Record<string, unknown> {

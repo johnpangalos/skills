@@ -18,8 +18,8 @@ Out of scope for the whole run:
 
 {{TITLE}}
 
-Change only these files: {{FILES}}. If the task needs others, report `blocked` rather than
-editing them.
+Change only these files: {{FILES}}. If the task needs others, report `blocked` (`needs:`) rather
+than editing them.
 
 The task is done when this command passes, run from the worktree's root:
 
@@ -38,11 +38,15 @@ The task is done when this command passes, run from the worktree's root:
   say so in your report.
 - Stop every process you started (servers, watchers) before you report, and list any you
   couldn't stop.
-- If the task is too big to finish and check in one go, or needs files outside your list,
-  stop early and report `blocked` with a summary that starts `too big:`, says why, and says
-  how you would split it. Don't push on or split it yourself: the lead decides whether to do
-  it itself or give it to a stronger worker. Say what, if anything, is committed on your
-  branch.
+- If the task is too big to finish and check in one go, stop early and report `blocked` with
+  a summary that starts `too big:`, says why, and says how you would split it. Don't push on
+  or split it yourself: the lead decides whether to do it itself or give it to a stronger
+  worker. Say what, if anything, is committed on your branch.
+- If it needs a change to a file outside your list (a shared config, another task's file),
+  report `blocked` with a summary that starts `needs:`, naming the file and the change.
+- If a check can't run here for a reason outside the code (the sandbox refuses to start
+  something), don't report working code as `failed`: report `done`, with that check in
+  `checks` as "not run here: <why>". The lead's merge runs the done check again outside.
 
 ## Report
 
@@ -55,5 +59,5 @@ End your last message with exactly one block like this, and nothing after it:
  "left_running": []}
 ```
 
-`status` is `done`, `failed` (you tried and it doesn't work; say why) or `blocked` (the task
-is too big, or something outside your files stops you; say what).
+`status` is `done`, `failed` (you tried and it doesn't work; say why) or `blocked` (`too big:`, or `needs:` for
+something outside your files; say what).

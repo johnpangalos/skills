@@ -990,3 +990,18 @@ test("C22 cleanup asks each session to archive itself, and released takes severa
   assert.equal(s.run("released", ...ids).code, 0);
   assert.equal(s.run("audit").code, 0);
 });
+
+test("C23 kept takes several ids, all or none; live and discard refuse more than one", () => {
+  const s = setUp();
+  const [a, b] = ["one", "two"].map(n => idOf(s.run("plan", "branch", "--repo", s.repo, "--name", `bfw/r1/${n}`)));
+  for (const id of [a!, b!]) s.run("live", id);
+  assert.equal(s.run("kept", a!, "nope", "--reason", "superseded").code, 1);
+  assert.equal(list(s.run).find(x => x.id === a)!.state, "live", "a bad id keeps nothing");
+  assert.equal(s.run("kept", a!, b!, "--reason", "superseded").code, 0);
+  for (const id of [a!, b!]) assert.equal(list(s.run).find(x => x.id === id)!.state, "kept", id);
+  const [c, d] = ["three", "four"].map(n => idOf(s.run("plan", "branch", "--repo", s.repo, "--name", `bfw/r1/${n}`)));
+  const two = s.run("live", c!, d!);
+  assert.equal(two.code, 1);
+  assert.match(two.err, /one record/);
+  assert.equal(list(s.run).find(x => x.id === c)!.state, "planned");
+});

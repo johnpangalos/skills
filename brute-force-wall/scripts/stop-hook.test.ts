@@ -2,7 +2,7 @@
 // `node --test "brute-force-wall/scripts/*.test.ts"`, from the repo root.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -161,4 +161,43 @@ test("H8 the lead on the integration branch, and anyone on another branch, still
   assert.equal(t.run(input("s3")).code, 2);
   t.branch("feature/bfw/r1/a");
   assert.equal(t.run(input("s4")).code, 2);
+});
+
+test("H9 what the check leaves running is stopped when it ends, pass or fail", () => {
+  for (const tail of ["exit 0", "exit 1"]) {
+    const t = repo(undefined);
+    const pidFile = join(t.tmp, "left.pid");
+    const r = t.run(input("s1"), { BFW_TASK: "a", BFW_DONE_CHECK: `sleep 60 & echo $! > '${pidFile}'; (sleep 61 &); ${tail}` });
+    assert.equal(r.code, tail === "exit 0" ? 0 : 2, r.err);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    assert.ok(!alive, `the check's child ${pid} is still running after: ${tail}`);
+  }
+});
+
+test("H10 the template gives the hook room for a build and a browser check", () => {
+  const settings = JSON.parse(readFileSync(new URL("../skills/setup/templates/settings.json", import.meta.url), "utf8"));
+  assert.ok(settings.hooks.Stop[0].hooks[0].timeout >= 600);
+});
+
+test("H11 a check that ignores SIGTERM is killed when Claude stops the hook", () => {
+  const t = repo(undefined);
+  const pidFile = join(t.tmp, "stubborn.pid");
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_PROJECT_DIR: t.project, TMPDIR: t.tmp, BFW_TASK: "a", BFW_DONE_CHECK: `trap '' TERM; sleep 30 & echo $! > '${pidFile}'; wait` };
+  const r = spawnSync("sh", [HOOK], { cwd: t.project, input: input("s9"), encoding: "utf8", env, timeout: 1500 });
+  assert.ok(r.error, "the hook was stopped");
+  spawnSync("sleep", ["2"]);
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  let alive = true;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    alive = false;
+  }
+  assert.ok(!alive, `the check's ${pid} outlived the hook`);
 });

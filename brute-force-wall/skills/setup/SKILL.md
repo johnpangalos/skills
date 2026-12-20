@@ -21,12 +21,13 @@ and list it in the report.
 |---|---|---|
 | `check.sh` | `scripts/check.sh` | The repo's cheap checks: lint, typecheck, fast tests. Under about 2 minutes, since it runs every turn. Slow suites stay in CI. |
 | `stop-hook.sh` | `.claude/hooks/bfw-stop.sh` | Runs `scripts/check.sh` when Claude tries to end a turn; in a run's worker, the task's done check instead (the driver passes it in), since `check.sh` would run every task's acceptance tests. A failure exits 2 with the check's last 40 lines on stderr, so Claude keeps working. After 3 failures in one session it lets the turn end with a note; CI catches what gets through. It keeps its counter in `$TMPDIR`, never in the repo. With no `check.sh` it lets Claude stop. |
-| `settings.json` | merged into `.claude/settings.json` | Denies Claude's Edit and Write tools on `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings.json`. Denies `git reset --hard`, `git clean`, `git branch -D`, `git update-ref`, `git worktree remove --force`, force pushes and `gh pr merge`. Allows `mcp__claude-code-remote__archive_session` (a cloud session asks before that tool anyway, unless it runs in auto mode, which is how the driver starts cloud workers). Registers the Stop hook with a 180 s timeout. |
+| `settings.json` | merged into `.claude/settings.json` | Denies Claude's Edit and Write tools on `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh`, `.claude/hooks/` and `.claude/settings.json`. Denies `git reset --hard`, `git clean`, `git branch -D`, `git update-ref`, `git worktree remove --force`, force pushes and `gh pr merge`. Allows `mcp__claude-code-remote__archive_session` (a cloud session asks before that tool anyway, unless it runs in auto mode, which is how the driver starts cloud workers). Registers the Stop hook with a 600 s timeout, room for a build and a browser check; the hook stops whatever its check left running. |
 | `settings.local.json` | merged into `.claude/settings.local.json` | Runs the driver and the ledger outside the sandbox (`sandbox.excludedCommands`), so a lead can create worktrees with the sandbox on, unattended too. `{{SCRIPTS}}` is the absolute path of this plugin's `scripts/` folder, two levels above this skill's base directory. The path, not a wildcard: a worker could write a script a wildcard matches. A session in a worker's worktree picks the file up too, so both scripts refuse to run for a worker (it carries `BFW_TASK` and works under `.bfw/`). The path holds the plugin's version, so run setup again after updating the plugin. |
 | `verify/SKILL.md` | `.claude/skills/verify/SKILL.md` | How to install, start and seed the app from a fresh clone with no screen, exercise a change, try one input that should fail, and keep the output. |
 | `REVIEW.md` | `REVIEW.md` | What the reviewer counts as a failure, the evidence it needs, the patterns that recur here, what CI already checks, and a cap of 5 nits. |
 | `BRUTE_FORCE_WALL.md` | `BRUTE_FORCE_WALL.md` | What holds for every run here: the checks, what must run on this machine and what can run in the cloud, the protected paths, the standing criteria. |
 | `cloud-setup.sh` | `scripts/cloud-setup.sh` | The cloud environment's setup script: installs dependencies, holds no secrets. |
+| `sandbox-browser.ts` | merged into the base `test` the repo's Playwright tests import | Only where checks drive Chromium with Playwright. Inside Claude Code's macOS sandbox Chromium dies at launch; this gives each test its own single-process browser there, so a worker runs its own browser checks. Outside the sandbox nothing changes, and it is the same Chromium, so screenshots still match. |
 
 **Merge, never overwrite.** Into an existing `.claude/settings.json`, add the allow and deny
 rules and the Stop hook beside what is there; into `.claude/settings.local.json`, the two
@@ -39,10 +40,12 @@ excluded commands. Keep every existing rule, hook and entry, and drop exact dupl
   `merge` refuses a branch that changed one, and the Stop hook, CI and branch protection back
   them up.
 - **Writes to `.claude/` ask first.** They usually ask for your approval; that is expected.
-  In auto mode a write to `.claude/settings.json` is refused outright: it changes Claude's own
-  rules. Don't work around it (no copying it in another way, no edit to a formatter's ignore
-  file). Give the user the one command that creates it, a `cp` of the template, or for an
-  existing file the merged content, and wait for them to say it is done. The template is
+  In auto mode a write to `.claude/settings.json` or `.claude/settings.local.json` is refused
+  outright: the first changes Claude's own rules, the second takes commands out of the sandbox.
+  Don't work around it (no copying it in another way, no edit to a formatter's ignore file).
+  Give the user the one command that creates each, a `cp` of the filled template, or for an
+  existing file the merged content, and wait for them to say it is done. Without
+  `settings.local.json` every driver call needs the user's approval outside the sandbox. The template is
   written as prettier writes JSON; if the repo's formatter still wants a change, put its
   command (such as `pnpm exec prettier --write .claude/settings.json`) in the same step.
 
@@ -51,10 +54,18 @@ excluded commands. Keep every existing rule, hook and entry, and drop exact dupl
 1. Read the CI workflow, package scripts or Makefile, and `git log --stat -10`. Settle the
    cheap checks and the full checks.
 2. Write `scripts/check.sh`. Run it. It must pass on the current tree and take under about
-   2 minutes. If the tree fails it, stop and report: the hook would trap every session.
+   2 minutes. If the tree fails it, stop and report: the hook would trap every session. If one
+   of the repo's own checks already fails on the base, leave it out of `check.sh` and name it
+   in the report, rather than stopping.
+   Run it inside the sandbox too, as a worker will. Two known fixes: a tool that writes its
+   config under `~/Library/Preferences` (wrangler) gets `XDG_CONFIG_HOME="$TMPDIR/xdg"` in the
+   command; Playwright's Chromium needs `sandbox-browser.ts`.
 3. Install the hook and merge both settings files. Add `.bfw/` to `.gitignore`: a run keeps
    its board, ledger, worker streams and worktrees there, and the driver refuses a repo that
-   would track them. Check `git check-ignore -q .claude/settings.local.json`, and add it too
+   would track them. Add `.bfw/` as well to the ignores of every tool that walks the tree
+   without reading `.gitignore`: the linter (eslint's `ignores`), the test runner (vitest's or
+   jest's `exclude`), the typechecker's `exclude`. The run's worktrees are nested checkouts
+   under `.bfw/`; without this the lead's own `check.sh` picks up their files and fails. Check `git check-ignore -q .claude/settings.local.json`, and add it too
    if it isn't ignored: it holds this machine's paths.
 4. Write the verify skill. Run its steps once from a clean checkout (`git worktree add` into
    `$TMPDIR`). Note what was slow or flaky, then remove the worktree.

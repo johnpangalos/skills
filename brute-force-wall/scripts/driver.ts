@@ -16,10 +16,13 @@
 //                                             stdin or --in: its one fix round (a local worker is
 //                                             resumed, a cloud session gets them as a message)
 //   node driver.ts merge <task> --dir …       merge into bfw/<run>/main if its done_check passes
+//                                             (a task blocked at its merge can be tried again)
 //   node driver.ts finish <task> --dir …      release the task's worktree, branch, data, process
 //   node driver.ts stop <task> --dir …        stop a running worker; the task is blocked
-//   node driver.ts retry <task> [--model m] … a blocked or failed task back to todo: its next
-//                                             worker starts on the same branch and worktree
+//   node driver.ts retry <task> [--model m] [--note text] …   a blocked or failed task back to
+//                                             todo: its next worker starts on the same branch,
+//                                             brought up to date with bfw/<run>/main
+//   node driver.ts edit <task> [--done-check c] [--depends-on a,b] …   change a waiting task
 //   node driver.ts resolve <task> --reason <what you did> …   a blocked or failed task whose
 //                                             work the lead did itself, committed on the
 //                                             integration branch: merged, and released
@@ -53,10 +56,12 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
   run [--timeout-sec <n>]         start ready local tasks up to the board's concurrency, review each
                                   finished one with a fresh Haiku reviewer, merge and finish what
                                   passes (a failing review gets one fix round), and keep going;
-                                  exit 0 when every task is merged, 2 when the lead is needed (a
-                                  task blocked, failed or split, nothing left to start, the timeout)
+                                  exit 0 when every task is merged, 2 when nothing more happens
+                                  without the lead (a task that needs it waits for the rest to
+                                  finish first) or at the timeout
   fix <task>                      (findings as text on stdin) resume the worker for its fix round
-  merge <task>                    merge a reviewed task into bfw/<run>/main if its check passes
+  merge <task>                    merge a reviewed task into bfw/<run>/main if its check passes; a
+                                  task blocked at its merge (it has a verified sha) is tried again
   finish <task>                   release the task's worktree, branch, Claude data and process;
                                   for a cloud task also its merged branch on origin and its session
   finish-run [--into <ref>] [--discard "<why>"]
@@ -64,9 +69,14 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
                                   bfw/<run>/main while its work isn't in <ref> (default origin's
                                   main branch), unless --discard, the lead's call with the user's yes
   stop <task>                     stop a running worker (a cloud task: block it; you stop the session)
-  retry <task> [--model <m>]      a blocked or failed local task back to todo; start then gives it a
-                                  fresh worker on its own branch and worktree, earlier work kept,
-                                  on model m if given (a Sonnet worker for what Haiku found too big)
+  retry <task> [--model <m>] [--note <text>]
+                                  a blocked or failed local task back to todo; start then gives it a
+                                  fresh worker on its own branch and worktree, earlier work kept and
+                                  brought up to date with bfw/<run>/main, on model m if given (a
+                                  Sonnet worker for what Haiku found too big), the note in its brief
+  edit <task> [--done-check <cmd>] [--depends-on <a,b>]
+                                  change a todo, blocked or failed task's done check or dependencies
+                                  (--depends-on "" for none)
   resolve <task> --reason <what>  a blocked or failed task whose work you did yourself and
                                   committed in the integration worktree: merged, then released
   drop <task> --reason <why>      retire a todo task (one whose dependency won't merge): it fails
@@ -77,7 +87,7 @@ outside the sandbox through a sandbox.excludedCommands entry`;
 
 type Ctx = { dir: string; run: string; repo: string; flags: Record<string, string> };
 
-function main(argv: string[]): number {
+function main(argv: string[]): number | Promise<number> {
   const pos: string[] = [];
   const flags: Record<string, string> = {};
   for (let i = 0; i < argv.length; i++) {
@@ -111,7 +121,7 @@ function main(argv: string[]): number {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, commit, start, attach, poll, wait, run, fix, merge, finish, "finish-run": finishRun, stop, retry, resolve: resolveTask, drop, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number | Promise<number>> = { init, add, commit, start, attach, poll, wait, run, fix, merge, finish, "finish-run": finishRun, stop, retry, edit, resolve: resolveTask, drop, gate };
 
 // ---------- commands ----------
 
@@ -130,7 +140,8 @@ function init(c: Ctx): number {
   }
   if (readBoard(c.dir) !== undefined) setAside(c);
   notThere(c, `bfw/${c.run}/main`, join(c.dir, "worktrees", INTEGRATION));
-  out(boardOp(c.dir, "init", inputJson(c)));
+  // the base commit goes on the board: a reviewer reads files as they were with git show <base>:<path>
+  out(boardOp(c.dir, "init", { ...inputJson(c), base: mustGit(c.repo, "rev-parse", `${base}^{commit}`) }));
   c.dir = realpathSync(c.dir);
   writeFileSync(join(c.dir, "branches.json"), `${JSON.stringify(localBranches(c), null, 2)}\n`);
   const branch = `bfw/${c.run}/main`;
@@ -201,6 +212,11 @@ function launchTask(c: Ctx, board: Board, t: Task, branch: string, path: string,
       chmodSync(join(path, f), statSync(join(c.repo, f)).mode & 0o777);
     }
   }
+  const updated = earlier?.branch ? upToDate(c, path, branch) : false;
+  if (board.install !== undefined) {
+    const r = grouped(board.install, path, 900_000);
+    if (r.status !== 0) throw new Fail(`install failed (${board.install}): ${tailOf(r)}`);
+  }
   // one record purges the folder's Claude data, however many workers used it
   const held = readLedger(c).some(r => r.kind === "claude-data" && r.path === path && OPEN(r));
   const data = held ? undefined : ledger(c, "plan", "claude-data", "--path", path);
@@ -210,13 +226,31 @@ function launchTask(c: Ctx, board: Board, t: Task, branch: string, path: string,
     brief +=
       `\n## Earlier work on this task\n\nAn earlier worker on this task stopped.${t.reason ? ` The reason recorded: ${t.reason}` : ""}\n\nIts commits are on this branch ` +
       `(\`git log --oneline bfw/${board.run}/main..HEAD\`), and anything it left uncommitted is still in this worktree. ` +
-      `Read them first: keep what is right, fix what isn't, and finish the task. The done check decides.\n`;
+      `Read them first: keep what is right, fix what isn't, and finish the task. The done check decides.\n` +
+      (updated ? `\nThe branch was brought up to date with bfw/${board.run}/main, which moved on since it was cut: rebased onto it, with whatever the last worker left uncommitted in a commit of its own ("bfw: what the last worker left uncommitted").\n` : "");
+  if (t.note) brief += `\n## A note from the lead\n\nThe lead's note: ${t.note}\n`;
   mkdirSync(join(c.dir, "briefs"), { recursive: true });
   writeFileSync(join(c.dir, "briefs", `${t.id}.md`), brief);
   const pid = launch(c, t, path, [], brief, 0);
   if (data !== undefined) ledger(c, "live", data);
   boardOp(c.dir, "worker", { id: t.id, worker: pid });
   return out(`${t.id}: worker ${pid} on ${branch}\n`);
+}
+
+// A retried task's branch, rebased onto the integration branch when that moved on since the
+// branch was cut: a fix the lead landed there reaches the next worker. What the last worker left
+// uncommitted goes into a commit first, so nothing rides in the shared stash. A conflict aborts the
+// rebase (that commit stays) and fails the start. Returns whether it rebased.
+function upToDate(c: Ctx, path: string, branch: string): boolean {
+  const main = `bfw/${c.run}/main`;
+  if (git(path, "merge-base", "--is-ancestor", main, "HEAD").code === 0) return false;
+  mustGit(path, "add", "-A");
+  if (git(path, "diff", "--cached", "--quiet").code !== 0) mustGit(path, "commit", "-q", "--no-verify", "-m", "bfw: what the last worker left uncommitted");
+  const r = git(path, "rebase", "-q", main);
+  if (r.code === 0) return true;
+  const files = git(path, "diff", "--name-only", "--diff-filter=U").out.trim().split("\n").filter(Boolean);
+  git(path, "rebase", "--abort");
+  throw new Fail(`couldn't bring ${branch} up to date with ${main}: a conflict in ${files.join(", ") || "the rebase"}. Do it yourself and resolve the task, or drop it and add a new one`);
 }
 
 function fix(c: Ctx, pos: string[]): number {
@@ -395,10 +429,15 @@ function pollOnce(c: Ctx, cloud = true): string[] {
 // can start, or the timeout. Workers keep running while the lead looks; the next run reads them.
 
 const REVIEW_MODEL = "haiku";
-const REVIEW_TOOLS = "Read,Grep,Glob";
+// it reads; its shell is held to git show and git log (files as they were, and history), and
+// sandboxed like any session in the repo
+const REVIEW_TOOLS = "Read,Grep,Glob,Bash";
+const REVIEW_ALLOWED = "Read,Grep,Glob,Bash(git show:*),Bash(git log:*)";
+// git show and git log write files with --output
+const REVIEW_DENIED = "Bash(git *--output*)";
 const LEAD = new Set(["blocked", "failed", "split"]);
 
-function run(c: Ctx): number {
+async function run(c: Ctx): Promise<number> {
   const limit = c.flags["timeout-sec"] === undefined ? Infinity : Number(c.flags["timeout-sec"]);
   if (!(limit > 0)) throw new Fail("--timeout-sec must be a number of seconds");
   // a wait of NaN would never end
@@ -406,7 +445,7 @@ function run(c: Ctx): number {
   needBoard(c);
   const lock = claimRun(c);
   try {
-    return loop(c, Date.now() + limit * 1000, every);
+    return await loop(c, Date.now() + limit * 1000, every);
   } finally {
     if (existsSync(lock) && readFileSync(lock, "utf8").trim() === String(process.pid)) rmSync(lock);
   }
@@ -425,7 +464,7 @@ function claimRun(c: Ctx): string {
   return lock;
 }
 
-function loop(c: Ctx, until: number, every: number): number {
+async function loop(c: Ctx, until: number, every: number): Promise<number> {
   const first = needBoard(c);
   if (first.tasks.length === 0) return out("nothing to do: the board has no tasks\n");
   // what the lead already knows about doesn't wake it again
@@ -442,13 +481,16 @@ function loop(c: Ctx, until: number, every: number): number {
       }
     }
     const b = needBoard(c);
+    // A task that needs the lead waits while others still work: each wake costs a lead turn, so
+    // the lead gets them together, once nothing else can move.
     const lead = b.tasks.filter(t => LEAD.has(t.state) && !known.has(t.id));
-    if (lead.length > 0) return stopFor(b, "needs the lead", lead);
     if (b.tasks.every(t => t.state === "merged")) return out(`all ${b.tasks.length} tasks merged\n`);
     const active = b.tasks.filter(t => (t.state === "running" || t.state === "review") && t.backend === "local");
-    if (active.length === 0) return stopFor(b, "nothing more can start without the lead", b.tasks.filter(t => t.state !== "merged"));
-    if (Date.now() > until) return stopFor(b, "still working at the timeout", active);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, every);
+    if (active.length === 0) return lead.length > 0 ? stopFor(b, "needs the lead", lead) : stopFor(b, "nothing more can start without the lead", b.tasks.filter(t => t.state !== "merged"));
+    if (Date.now() > until) return stopFor(b, "still working at the timeout", [...lead, ...active]);
+    // a real wait, not a blocking one: Node reaps the workers and reviewers this process started
+    // only while its event loop runs, and an unreaped one that exited still looks alive
+    await new Promise(r => setTimeout(r, every));
   }
 }
 
@@ -498,7 +540,8 @@ function verdictOf(text: string): { pass: boolean; findings: string[] } | undefi
   if (last === undefined) return undefined;
   try {
     const v = JSON.parse(last) as { verdict?: unknown; findings?: unknown };
-    const findings = Array.isArray(v.findings) ? v.findings.filter((f): f is string => typeof f === "string" && f.trim() !== "") : [];
+    // a finding is text, or an object such as {where, why}
+    const findings = (Array.isArray(v.findings) ? v.findings : []).map(findingText).filter(f => f !== "");
     if (v.verdict === "pass") return { pass: true, findings };
     if (v.verdict === "fix" && findings.length > 0) return { pass: false, findings };
   } catch {
@@ -507,9 +550,18 @@ function verdictOf(text: string): { pass: boolean; findings: string[] } | undefi
   return undefined;
 }
 
+function findingText(f: unknown): string {
+  if (typeof f === "string") return f.trim();
+  if (typeof f !== "object" || f === null) return "";
+  const o = f as Record<string, unknown>;
+  if (typeof o.where === "string" && typeof o.why === "string") return `${o.where}: ${o.why}`.trim();
+  return JSON.stringify(f);
+}
+
 // A fresh Haiku reviewer in the task's worktree that can only read: it gets the brief, REVIEW.md
 // from the integration branch (a worker can't have changed it) and the task's diff.
 function launchReviewer(c: Ctx, t: Task, stream: string, pidFile: string): void {
+  const board = needBoard(c);
   const into = join(c.dir, "worktrees", INTEGRATION);
   const brief = join(c.dir, "briefs", `${t.id}.md`);
   const checklist = join(into, "REVIEW.md");
@@ -519,6 +571,7 @@ function launchReviewer(c: Ctx, t: Task, stream: string, pidFile: string): void 
   if (diff.length > 150_000) diff = `${diff.slice(0, 150_000)}\n… (cut: read the rest of the change in the files)`;
   const prompt = [
     `You review task ${t.id} of a brute-force-wall run before it merges. You can't change anything: read the diff below, and read the files in this worktree where the diff isn't enough.`,
+    ...(board.base ? ["", `The run started from ${board.base}. To see a file as it was before the run (the code a port replaces, say), run \`git show ${board.base}:<path>\`; \`git log\` shows the history. Your shell runs only those two.`] : []),
     "",
     `Fail it only for a real problem you can point to: the task isn't done as its brief says, a bug, a check or test made to pass without doing the work, a change outside the task's files (${t.files.join(", ")}), or anything the checklist names. Style alone is not a failure.`,
     "",
@@ -547,7 +600,7 @@ function launchReviewer(c: Ctx, t: Task, stream: string, pidFile: string): void 
   mkdirSync(join(c.dir, "workers"), { recursive: true });
   const stdout = openSync(stream, "a");
   const stderr = openSync(join(c.dir, "workers", `${t.id}.err`), "a");
-  const args = ["-p", "--model", REVIEW_MODEL, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", REVIEW_TOOLS, "--allowedTools", REVIEW_TOOLS, "--", prompt];
+  const args = ["-p", "--model", REVIEW_MODEL, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", REVIEW_TOOLS, "--allowedTools", REVIEW_ALLOWED, "--disallowedTools", REVIEW_DENIED, "--", prompt];
   const env: Record<string, string | undefined> = { ...process.env, BFW_RUN: c.run, BFW_REVIEW: t.id, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
   for (const k of [...PARENT_ENV, "BFW_TASK", "BFW_DONE_CHECK"]) delete env[k];
   const child = spawn(process.env.BFW_CLAUDE || "claude", args, { cwd: join(c.dir, "worktrees", t.id), detached: true, stdio: ["ignore", stdout, stderr], env });
@@ -562,14 +615,19 @@ function launchReviewer(c: Ctx, t: Task, stream: string, pidFile: string): void 
 }
 
 function merge(c: Ctx, pos: string[]): number {
-  const t = task(needBoard(c), pos[0]);
-  if (t.state !== "review") throw new Fail(`${t.id} is ${t.state}; only a task in review merges`);
+  const board = needBoard(c);
+  const t = task(board, pos[0]);
+  // a task blocked at its merge (its check failed there, say), after its review passed, is tried
+  // again once the lead fixed what failed; one its worker or reviewer blocked goes through retry
+  const again = t.state === "blocked" && t.backend === "local" && t.blocked_at === "merge" && t.verified_sha !== undefined;
+  if (t.state === "blocked" && !again) throw new Fail(`${t.id} was blocked before its merge (by its worker or its review), not at it: retry it instead`);
+  if (t.state !== "review" && !again) throw new Fail(`${t.id} is ${t.state}; only a task in review merges`);
   const wt = join(c.dir, "worktrees", t.id);
   const into = join(c.dir, "worktrees", INTEGRATION);
   const branch = t.branch ?? `bfw/${c.run}/${t.id}`;
   if (mustGit(into, "status", "--porcelain") !== "") throw new Fail(`the integration worktree ${into} has uncommitted changes; clean it first`);
   const block = (reason: string) => {
-    boardOp(c.dir, "move", { id: t.id, to: "blocked", reason });
+    boardOp(c.dir, "move", { id: t.id, to: "blocked", reason, blocked_at: "merge" });
     process.stderr.write(`${t.id}: blocked: ${reason}\n`);
     return 1;
   };
@@ -610,13 +668,20 @@ function merge(c: Ctx, pos: string[]): number {
       return block(`merge conflict in ${files.join(", ") || "the merge"}: ${(m.out + m.err).trim().split("\n").pop()}`);
     }
     const merging = git(into, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").code === 0;
+    // the task may have changed the dependencies: install them as merged before the check
+    if (board.install !== undefined) {
+      const inst = grouped(board.install, into, 900_000);
+      if (inst.status !== 0) {
+        restore();
+        return block(`install failed after merging (${board.install}): ${tailOf(inst)}`);
+      }
+    }
     // Run even when there is nothing new to merge: a worker that committed nothing still has to
     // pass its check.
-    const check = spawnSync("sh", ["-c", t.done_check], { cwd: into, encoding: "utf8", timeout: 600_000 });
+    const check = grouped(t.done_check, into, 600_000);
     if (check.status !== 0) {
       restore();
-      const tail = `${check.stdout ?? ""}${check.stderr ?? ""}`.trim().split("\n").slice(-5).join(" / ");
-      return block(`done_check failed after merging (${check.error ? "timed out" : `exit ${check.status}`}): ${tail}`);
+      return block(`done_check failed after merging (${check.error ? "timed out" : `exit ${check.status}`}): ${tailOf(check)}`);
     }
     const changed = [...mustGit(into, "diff", "--name-only").split("\n"), ...mustGit(into, "ls-files", "--others", "--exclude-standard").split("\n")].filter(Boolean);
     if (changed.length > 0) {
@@ -1092,8 +1157,25 @@ function retry(c: Ctx, pos: string[]): number {
   if (t.backend !== "local") throw new Fail(`${t.id} is a ${t.backend} task; retry is for local workers: add a new task for it instead`);
   const model = c.flags.model;
   if (model !== undefined && model.trim() === "") throw new Fail("--model needs a model name, such as sonnet");
-  out(boardOp(c.dir, "move", { id: t.id, to: "todo", ...(model === undefined ? {} : { model: model.trim() }) }));
+  const note = c.flags.note;
+  if (note !== undefined && note.trim() === "") throw new Fail("--note needs the text for the next worker");
+  out(boardOp(c.dir, "move", { id: t.id, to: "todo", ...(model === undefined ? {} : { model: model.trim() }), ...(note === undefined ? {} : { note: note.trim() }) }));
   return out(`${t.id}: start it again for a fresh worker on bfw/${c.run}/${t.id}\n`);
+}
+
+// A waiting task's done check or dependencies, when the plan was wrong: a check that needs a
+// sibling's page, a dependency the check really has.
+function edit(c: Ctx, pos: string[]): number {
+  const t = task(needBoard(c), pos[0]);
+  const change: Record<string, unknown> = { id: t.id };
+  if (c.flags["done-check"] !== undefined) change.done_check = c.flags["done-check"];
+  const deps = c.flags["depends-on"];
+  if (deps !== undefined) {
+    // "" is none; a list with a blank in it is a mistake, not none
+    change.depends_on = deps.trim() === "" ? [] : deps.split(",").map(d => d.trim());
+    if ((change.depends_on as string[]).includes("")) throw new Fail(`--depends-on ${JSON.stringify(deps)} has a blank id: give ids separated by commas, or "" for none`);
+  }
+  return out(boardOp(c.dir, "edit", change));
 }
 
 // A blocked or failed task the lead finished itself, in the integration worktree: once that work
@@ -1137,13 +1219,36 @@ function commit(c: Ctx): number {
 function gate(c: Ctx): number {
   const into = join(c.dir, "worktrees", INTEGRATION);
   if (!existsSync(join(into, "scripts", "check.sh"))) throw new Fail(`no scripts/check.sh in ${into}`);
-  const r = spawnSync("sh", ["scripts/check.sh"], { cwd: into, encoding: "utf8", timeout: 1_800_000 });
+  const r = grouped("sh scripts/check.sh", into, 1_800_000);
   const tail = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n").slice(-20).join("\n");
   out(`gate: ${r.status === 0 ? "pass" : "fail"}\n${tail}\n`);
   return r.status === 0 ? 0 : 1;
 }
 
 // ---------- helpers ----------
+
+// Runs a shell command in its own process group, and stops the group when the command ends or
+// times out: servers a check starts (wrangler, a browser) don't outlive it, and the call doesn't
+// wait for them to let go of its output.
+// The shell's own stderr goes to /dev/null, so its job notices ("[1]+ Done") don't end up in a
+// block's reason; the command's stderr is kept.
+const GROUP_SH = `exec 3>&2 2>/dev/null
+set -m
+trap 'kill -TERM -$p 2>/dev/null; sleep 1; kill -KILL -$p 2>/dev/null; exit 143' TERM INT
+sh -c "$1" 2>&3 &
+p=$!
+wait $p
+s=$?
+if kill -0 -$p 2>/dev/null; then kill -TERM -$p 2>/dev/null; sleep 1; kill -KILL -$p 2>/dev/null; fi
+exit $s`;
+
+function grouped(cmd: string, cwd: string, timeout: number) {
+  return spawnSync("sh", ["-c", GROUP_SH, "sh", cmd], { cwd, encoding: "utf8", timeout, maxBuffer: 64 * 1024 * 1024 });
+}
+
+function tailOf(r: { stdout?: string | null; stderr?: string | null }): string {
+  return `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n").slice(-5).join(" / ");
+}
 
 function briefFor(board: Board, t: Task, branch: string, template = BRIEF): string {
   const list = (xs: string[]) => (xs.length ? xs.map(x => `- ${x}`).join("\n") : "- (none)");
@@ -1265,10 +1370,15 @@ function out(text: string): number {
 }
 
 if (import.meta.main) {
-  try {
-    process.exitCode = main(process.argv.slice(2));
-  } catch (err) {
+  const failed = (err: unknown) => {
     process.stderr.write(`${err instanceof Fail ? err.message : `driver: ${(err as Error)?.message ?? err}`}\n`);
     process.exitCode = 1;
+  };
+  try {
+    Promise.resolve(main(process.argv.slice(2))).then(code => {
+      process.exitCode = code;
+    }, failed);
+  } catch (err) {
+    failed(err);
   }
 }

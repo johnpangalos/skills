@@ -51,7 +51,18 @@ run_check() {
   else sh "$check"
   fi
 }
-if (run_check) > "$log" 2>&1; then
+# The check runs in its own process group, stopped when it ends (or when Claude stops this hook):
+# servers it started, such as a browser test's web server, don't outlive it.
+set -m
+# (its output first goes nowhere: the pipes may be closed, and a job notice would kill it by SIGPIPE)
+trap 'exec >/dev/null 2>&1; kill -TERM -$pid; sleep 1; kill -KILL -$pid; exit 0' TERM INT
+(run_check) > "$log" 2>&1 &
+pid=$!
+wait $pid
+result=$?
+if kill -0 -$pid 2>/dev/null; then kill -TERM -$pid 2>/dev/null; sleep 1; kill -KILL -$pid 2>/dev/null; fi
+set +m
+if [ "$result" -eq 0 ]; then
   rm -f "$counter" "$log"
   echo ok
   exit 0

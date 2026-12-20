@@ -38,11 +38,18 @@ files, prove it with the done check, and report honestly.
 
 ## When the task is too big
 
-Tasks are cut small on purpose. If yours needs files outside your list, or is more than you can
-finish and check in one go, stop early instead of pushing on: report `blocked` with a summary
-that starts `too big:`, says why, and says how you would split it. Don't split it yourself. The
-lead decides whether to do it itself or give it to a stronger worker. Commit nothing half-done:
-say what, if anything, is on your branch.
+Tasks are cut small on purpose. If yours is more than you can finish and check in one go, stop
+early instead of pushing on: report `blocked` with a summary that starts `too big:`, says why,
+and says how you would split it. Don't split it yourself. The lead decides whether to do it
+itself or give it to a stronger worker. Commit nothing half-done: say what, if anything, is on
+your branch. If it needs a change to a file outside your list (a shared config, another task's
+file), report `blocked` with a summary that starts `needs:`, naming the file and the change.
+
+## When a check can't run here
+
+If a check fails for a reason outside the code (the sandbox refuses to start a browser or a
+server), don't report working code as `failed`. Report `done`, with that check in `checks` as
+"not run here: <why>": the lead's merge runs the done check again, outside the sandbox.
 
 ## The report
 
@@ -56,9 +63,9 @@ Your last message ends with exactly one block and nothing after it:
 
 - `done`: the done check passes on `verified_sha`, and the tree is clean.
 - `failed`: you tried and it doesn't work. Say what you tried and what broke.
-- `blocked`: the task is too big (start the summary with `too big:`), or something outside
-  your files or power stops you (a missing key, another task's file). Say exactly what would
-  unblock it.
+- `blocked`: the task is too big (start the summary with `too big:`), it needs a change to a
+  file outside your list (start with `needs:`), or something outside your power stops you (a
+  missing key). Say exactly what would unblock it.
 
 A report the lead can't parse fails the task, so keep the block valid JSON.
 
