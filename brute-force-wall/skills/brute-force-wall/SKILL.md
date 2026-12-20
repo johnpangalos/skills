@@ -6,8 +6,8 @@ description: Use for a long, multi-part change that one session can't hold: seve
 # brute-force-wall: the lead
 
 You lead a run. Workers write the code; you make the judgment calls: the spec, the acceptance
-tests, the task split, whether a finding is real, what merges. You never edit task code
-yourself. Everything about the run lives on disk in `.bfw/<run>/`, so a compaction or a
+tests, the task split, and what happens to a task that comes back to you. You edit task code
+only for a task a worker found too big and you chose to do yourself (step 8). Everything about the run lives on disk in `.bfw/<run>/`, so a compaction or a
 restart loses nothing: read the board, don't remember it.
 
 ## Tools
@@ -36,14 +36,17 @@ does without a shell, and `/bfw status` shows the board.
 ## Before you start
 
 The repo needs `brute-force-wall:setup` done: `BRUTE_FORCE_WALL.md`, `scripts/check.sh`, the
-Stop hook and the deny rules, and `.bfw/` in `.gitignore`. If any is missing, run setup first.
+Stop hook and the deny rules, and `.bfw/` in `.gitignore`, all committed on the branch the run
+starts from: workers start from that commit, and `D init` refuses while setup's files have
+uncommitted changes. If any is missing, run setup first.
 Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for every task.
 
 ## Steps
 
 1. **Intake.** Read the request and the code it touches. Pick a short run name (`a-z0-9-`).
 2. **Spec.** `D init --run <run> --base <branch> --in <spec file>`, the spec as `{"goal",
-   "done": [testable statements], "out_of_scope": [...], "budget_usd"}`. It makes the
+   "done": [testable statements], "out_of_scope": [...], "budget_usd", "concurrency": 6}`.
+   A finished run's name can be used again: `D init` moves its folder to `.bfw/<run>.<n>`. It makes the
    integration branch `bfw/<run>/main` and its worktree `.bfw/<run>/worktrees/_integration`.
 3. **Acceptance tests.** In the integration worktree, write tests under `tests/acceptance/`
    that check each `done` statement through the surface a user sees: end-to-end, property or
@@ -53,77 +56,76 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
 4. **Your first stop: ask the user to approve the spec and tests.** Show the goal, the done
    list, the tests and how they fail. Wait. Go on without asking only if the request says the
    spec is pre-approved.
-5. **Tasks.** Split the work into tasks and `D add` them: `{"tasks": [{"id", "title",
-   "files": [globs], "depends_on": [ids], "done_check": "<command>", "backend", "model",
-   "budget_usd"}]}`.
+5. **Tasks.** Cut the work into many small coding tasks, each one a Haiku worker can finish
+   and check in one go, and `D add` them: `{"tasks": [{"id", "title", "files": [globs],
+   "depends_on": [ids], "done_check": "<command>", "backend", "model", "budget_usd"}]}`.
+   - **Size:** one slice of behavior, a few files, one slice of the acceptance tests. If you
+     can't say in two sentences what a task changes, cut it again. Workers pick tasks up as
+     slots free, so many small tasks keep every slot busy; a big one ties up a slot and fails
+     whole.
+   - **Order:** whatever the rest stands on (a scaffold, a shared type, a config) is its own
+     first task, and the tasks that need it `depends_on` it. Everything else runs in parallel.
    - **Files** of tasks that may run together must not overlap; the board refuses to start
      two whose globs could touch the same file.
    - **done_check** is a command that passes only when the task is done, on its branch alone:
      the acceptance test files for this task (named, not the whole suite: other tasks' tests
      fail until those tasks merge), its own unit tests, and cheap checks such as lint. A
      worker's Stop hook runs it every turn, and `merge` runs it again on the merged result.
-   - **backend:** `local` for code that needs this machine (secrets in `.env`, a simulator, a
-     local database, a browser: `BRUTE_FORCE_WALL.md`'s Routing says which); `cloud` for code
-     that needs only the repo and runs long enough to be worth about 2 minutes of start-up,
-     or when this machine may sleep; `subagent` for read-only work such as mapping code or
-     probing, which you run yourself with the Agent tool. Cloud needs an `origin` on GitHub.
-   - **model:** `sonnet` for most code, `haiku` for mechanical changes. **budget_usd** caps a
-     worker's spend.
-   - Fewer, larger tasks cost less than many small ones: each worker pays its own start-up.
+   - **model:** `haiku`. A task Haiku finds too big comes back to you (step 8), and only then
+     gets a stronger model. **budget_usd** caps a worker's spend: about $1-2 for a Haiku task.
+   - **backend:** `local`, which `D run` drives. `cloud` (code that needs only the repo, or when
+     this machine may sleep; needs an `origin` on GitHub) and `subagent` (read-only work such as
+     mapping code, which you run with the Agent tool) you start yourself, as in step 7.
+   - **Concurrency:** put `"concurrency": 6` in the spec at `D init` unless the user said
+     otherwise: six local workers at once, with their builds and browsers.
 6. **Your second stop: ask the user to approve the task plan.** Show `B status` and the
    dependency order. If any task is `cloud`, say so plainly: the run pushes `bfw/<run>/main`
    and the workers push `bfw/<run>/<task>` to origin, and each cloud task is a cloud session
    on their account. Their yes to the plan is their ask for those cloud sessions.
-7. **Dispatch.** `B next` lists what can start now (at most 3 at once). For each local task,
-   `D start <id>`. For each cloud task, `D start <id>` pushes `bfw/<run>/main` to origin,
-   claims the task, writes its brief and starts its cloud session with `claude --cloud` (under a
-   pseudo-terminal, so outside the sandbox), then records the session. If it says the session
-   didn't start, it tells you why; start one yourself:
-   1. `start_session` (`target: "cloud"`, `initiation: "user_asked"`), the brief file's text as
-      the prompt and its title as the title. The session starts from your own pushed branch
-      (or the default branch); the brief moves it onto `bfw/<run>/main` itself. If the app
-      refuses (it can't start cloud sessions while the user drives this one over Remote
-      Control), send the user the brief file to start the session themselves, or ask whether
-      to run the task locally instead: block the cloud task (`B move`) and `D add` a local
-      task with the same files and done check (tasks that depend on the cloud one must then
-      depend on the new one).
-   2. `D attach <id> --session <the session's id>`. Its 90-minute limit counts from `D start`.
+7. **Run.** `D run` in the background (`run_in_background`). It is the pull loop: whenever a
+   slot is free it starts the next task the board allows, on a fresh worker in its own worktree.
+   Each finished task gets a fresh Haiku reviewer that can only read (its brief, `REVIEW.md` from
+   the integration branch, its diff). A passing review goes to `merge`, which merges into
+   `bfw/<run>/main` only if the worktree is clean, its head is the sha the worker verified, the
+   branch changes none of the files that judge the work, and the done_check passes on the
+   merged result; then the task is finished at once (worktree, branch, Claude data, processes
+   released), so a done worker leaves nothing behind. A failing review gets the same worker one
+   fix round, then a fresh reviewer; a second failure blocks the task. Workers and reviewers
+   count toward the run's cost. Don't poll: you are woken when `D run` exits:
+   - **0, all tasks merged:** go to step 11.
+   - **2, it needs you:** it names each task and why. Workers still running keep running while
+     you look. Handle each (step 8), then `D run` in the background again; it picks up where
+     it left off and never starts or reviews a task twice.
 
-   A cloud session sends you no note when it ends; `D wait` reads its pushed report. For each
-   subagent task, `B move` it to `running`, spawn an Agent described `bfw <id>` with the task
-   in its prompt (the mod runs it on the task's model, and refuses it unless the task is
-   running), and `B report` its answer, which must end with a `bfw-report` block.
-8. **Wait.** Run `D wait` in the background (`run_in_background`); you are woken when it exits,
-   having moved finished tasks to `review`, `failed`, `blocked` or `split`. Don't poll in a
-   loop: each wake-up re-reads your whole context. After each wake-up, start whatever
-   `B next` now allows.
-9. **Review each task in `review`.** Spawn one fresh Haiku reviewer per task (never reuse
-   one). Give it the task, `git diff bfw/<run>/main...bfw/<run>/<id>`, `REVIEW.md` read from the
-   integration worktree (not the task's branch), and the brief in `.bfw/<run>/briefs/<id>.md`.
-   Ask for failures with evidence, at most 5 nits. Check each claimed failure yourself, or
-   with a second Haiku pass, before you count it.
-   - **Nothing blocking:** `D merge <id>`. It merges into `bfw/<run>/main` only if the
-     worktree is clean, its head is the sha the worker verified, the branch changes none of
-     the files that judge the work (however it wrote them), and the done_check passes on the
-     merged result. Otherwise it blocks the task and leaves the integration branch as it
-     was.
-   - **Blocking findings:** `D fix <id> --in <findings file>` gives the same worker its
-     one fix round, then `D wait` again. A local worker is resumed; a cloud task's findings go
-     into its own session, and `D wait` waits for a new report on its branch (one that
-     rewrites the branch fails the task). After the fix round, review once more with a fresh
-     reviewer: merge, or block.
-10. **After each task ends** (merged, failed, blocked, split): `D finish <id>` releases its
-    worktree, branch and data at once; for a cloud task also its branch on origin (only once
-    merged) and its session, which it asks to archive itself. A blocked or failed task's
-    branch is kept if unmerged; say so in the report. A `split` task's sub-tasks are on the
-    board as `todo`; check them before they start.
-    - **Worth another worker** (it crashed, or stopped on something now fixed): `D retry <id>`,
-      then `D start <id>`. The new worker starts on the same branch and worktree, with the
-      earlier commits, anything left uncommitted, and why the last one stopped in its brief.
-      Retry rather than add a copy of the task, which pays for the same work again. Before or
-      after `D finish`, either works. Local tasks only.
-    - **A todo task that won't run** (its dependency was dropped): `D drop <id> --reason
-      "<why>"`, so the board and the summary say why instead of leaving it waiting.
+   Cloud and subagent tasks: `D start <id>` pushes `bfw/<run>/main` to origin, claims a cloud
+   task, writes its brief and starts its cloud session with `claude --cloud`; if it says the
+   session didn't start, start one with `start_session` (`target: "cloud"`), the brief file as
+   the prompt, then `D attach <id> --session <its id>` (if the app refuses, ask whether to run
+   the task locally instead). `D wait` reads a cloud task's pushed report; review it yourself
+   with a fresh Haiku subagent and `D merge` or `D fix --in <findings file>`. For a subagent
+   task, `B move` it to `running`, spawn an Agent described `bfw <id>` with the task in its
+   prompt, and `B report` its answer, which must end with a `bfw-report` block. `D run` leaves
+   these to you and names them when nothing else can start.
+8. **When a task comes back to you.**
+   - **Too big** (its reason starts `too big:`, with the worker's proposed split): do it
+     yourself in the integration worktree, `D commit` it, then `D resolve <id> --reason
+     "<what you did>"`, which marks it merged so its dependents can start, and releases its
+     worktree; or give it a stronger worker: `D retry <id> --model sonnet`. You may also replace
+     it with smaller tasks: `D add` them, have its dependents wait on them, and resolve it once
+     they merge.
+   - **Blocked by review or by merge:** read the reason. A retry (`D retry <id>`, the same
+     branch with the earlier commits and why the last one stopped) if a fresh look should fix
+     it, a Sonnet retry if Haiku can't, or do it yourself and resolve it.
+   - **Failed** (a crash, no report): `D retry <id>`.
+   - **A todo task that won't run** (its dependency was dropped): `D drop <id> --reason
+     "<why>"`, so the board and the summary say why instead of leaving it waiting.
+   - **Blocked on something only the user has** (a secret, a decision): ask them.
+9. **Budget.** The board stops new starts at 80% of `budget_usd`, and `D run` then stops and says
+   so. Ask the user before raising it (`B budget`).
+10. **Before you finish** a task `D run` didn't merge (blocked for good, failed, dropped): `D
+    finish <id>` releases its worktree and data; its branch is kept while unmerged, so say so in
+    the report. For a cloud task it also releases its branch on origin (only once merged) and
+    asks its session to archive itself.
 11. **Gate.** When every task is merged: `D gate` (scripts/check.sh), the acceptance tests and
     one end-to-end `verify` in the integration worktree. A failure becomes a new task.
 12. **Finish the run.** Cleanup is part of the run, not an afterthought: the run isn't done
@@ -173,13 +175,15 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
   never on your own model, and no more than the run's concurrency at once.
 - **Read reports, not transcripts.** A worker's stream is in `.bfw/<run>/workers/`; open it
   only to debug a failure, and then only its tail.
-- **Blocked means the user decides** unless the fix is obvious and inside the spec: a retry, a
-  new task with a clearer brief, a split, or dropping it.
+- **A task that comes back is yours to decide** (step 8) when the fix is inside the spec: do it
+  yourself, a stronger worker, smaller tasks, or dropping it. What needs the user (a secret, a
+  change to the spec) goes to the user.
 - **Run what you try inside the run.** A server you start to try the work runs in the
   integration worktree, never in a copy of the repo elsewhere: finish-run stops what still runs
   in the worktrees it removes, and nothing finds a copy outside them.
 - **Budget:** the board stops new starts at 80% of `budget_usd`. Ask the user before raising it
   (`B budget`).
-- **Stop cleanly.** To abort, `D stop` each running task, `D finish` each, then step 12. `D stop`
+- **Stop cleanly.** To abort, stop `D run` (TaskStop), `D stop` each running task, `D finish`
+  each, then step 12. `D stop`
   on a cloud task only blocks it; its `D finish` asks the session to archive itself once its
   current turn ends.

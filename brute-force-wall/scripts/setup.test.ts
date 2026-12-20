@@ -46,3 +46,8 @@ test("S3 settings.local.json takes exactly the run's two scripts out of the sand
   assert.deepEqual(s.sandbox.excludedCommands, ["node {{SCRIPTS}}/driver.ts *", "node {{SCRIPTS}}/ledger.ts *"]);
   assert.deepEqual(Object.keys(s), ["sandbox"]);
 });
+
+test("S2 the settings template is already as prettier writes it, so a repo that lints with prettier passes", () => {
+  const text = readFileSync(join(TEMPLATES, "settings.json"), "utf8");
+  assert.match(text, /^    "allow": \["mcp__claude-code-remote__archive_session"\],$/m);
+});

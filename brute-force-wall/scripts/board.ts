@@ -57,9 +57,10 @@ const MOVES: Record<State, State[]> = {
   todo: ["running", "failed"],
   running: ["review", "failed", "split", "blocked"],
   review: ["running", "merged", "failed", "blocked"],
-  blocked: ["todo"],
+  // merged from blocked or failed: the lead did the work itself (driver resolve)
+  blocked: ["todo", "merged"],
   merged: [],
-  failed: ["todo"],
+  failed: ["todo", "merged"],
   split: [],
 };
 const ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -72,8 +73,9 @@ const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdi
   add     {tasks: [{id, title, files[], depends_on[], done_check, backend: local|cloud|subagent, model, budget_usd?}]}
   move    {id, to, worker?, branch?, verified_sha?, reason?}   todo → running → review → merged;
           running → failed | split | blocked; review → running (one fix round) | failed | blocked;
-          blocked | failed → todo (another worker, on the same branch; not a cloud task); todo →
-          failed (dropped, with the reason)
+          blocked | failed → todo (another worker, on the same branch; not a cloud task, and
+          model may change) | merged (the lead did the work itself); todo → failed (dropped,
+          with the reason)
   worker  {id, worker}     record the pid of a running task's worker (the driver claims the task
                            with move first, then starts the worker)
   report  {id, text}       read a worker's \`\`\`bfw-report block and move the task by it
@@ -236,7 +238,9 @@ function move(board: Board, t: Task, to: State, input: Record<string, unknown>):
   if (to === "review") {
     if (typeof input.verified_sha !== "string" || !SHA.test(input.verified_sha)) throw new Fail(`${t.id}: review needs the verified_sha the worker checked`);
   }
-  for (const k of ["worker", "branch", "verified_sha", "reason"] as const) {
+  // model: a retried task's next worker may run on another (the lead's call, after a Haiku
+  // worker found the task too big); summary: what the lead did, for a task it resolved
+  for (const k of ["worker", "branch", "verified_sha", "reason", "model", "summary"] as const) {
     if (input[k] !== undefined) t[k] = str(input[k], k);
   }
   if (to === "running" || to === "review" || to === "merged") delete t.reason;

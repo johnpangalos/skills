@@ -43,6 +43,7 @@ type Run = { code: number | null; out: string; err: string };
 //   moved     as done, then commits again and moves its head back to the reported commit
 //   child     starts a 60 s child, records its pid in $BFW_FAKE_DIR/child.pid, sleeps 30 s
 //   bgdone    starts a 60 s child as child does, then as done: the child outlives the worker
+//   nosession as done, but its stream has no session id, so it can't be resumed
 // It records the done check it was passed in $BFW_FAKE_DIR/<task>.done-check.
 const FAKE = `#!/bin/sh
 printf '%s\\n' "$*" >> "$BFW_FAKE_DIR/calls.log"
@@ -65,9 +66,20 @@ if [ "$1" = --cloud ]; then
 fi
 echo "memory=$CLAUDE_CODE_DISABLE_AUTO_MEMORY claudecode=$CLAUDECODE" >> "$BFW_FAKE_DIR/env.log"
 [ "$1" = purge ] && exit 0
+if [ -n "$BFW_REVIEW" ]; then
+  # a reviewer: $BFW_FAKE_DIR/<task>.review holds one verdict per review, comma-separated
+  # (pass, fix, garbled, noreport, sleep); past the list, pass
+  n=$(cat "$BFW_FAKE_DIR/$BFW_REVIEW.review-n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$BFW_FAKE_DIR/$BFW_REVIEW.review-n"
+  rmode=$(awk -F, -v n=$n '{print $n}' "$BFW_FAKE_DIR/$BFW_REVIEW.review" 2>/dev/null); [ -n "$rmode" ] || rmode=pass
+  echo '{"type":"system","subtype":"init","session_id":"review"}'
+  [ "$rmode" = sleep ] && sleep 30 && rmode=pass
+  [ "$rmode" = noreport ] && exit 1
+  "$BFW_NODE" -e 'const [m, task] = process.argv.slice(1); const fence = String.fromCharCode(96).repeat(3); const v = m === "fix" ? {verdict: "fix", findings: [task + " misses the edge case"]} : {verdict: "pass", findings: []}; const text = m === "garbled" ? "Looks fine to me." : "Reviewed.\\n\\n" + fence + "bfw-review\\n" + JSON.stringify(v) + "\\n" + fence; console.log(JSON.stringify({type: "result", subtype: "success", total_cost_usd: 0.01, result: text}))' "$rmode" "$BFW_REVIEW"
+  exit 0
+fi
 mode=$(cat "$BFW_FAKE_DIR/$BFW_TASK" 2>/dev/null || echo done)
 printf '%s\\n' "$BFW_DONE_CHECK" >> "$BFW_FAKE_DIR/$BFW_TASK.done-check"
-echo "{\\"type\\":\\"system\\",\\"subtype\\":\\"init\\",\\"session_id\\":\\"sess-$BFW_TASK-$$\\"}"
+[ "$mode" = nosession ] && mode=done || echo "{\\"type\\":\\"system\\",\\"subtype\\":\\"init\\",\\"session_id\\":\\"sess-$BFW_TASK-$$\\"}"
 [ "$mode" = slow ] && sleep 1 && mode=done
 [ "$mode" = sleep ] && sleep 30 && mode=done
 [ "$mode" = noreport ] && exit 1
@@ -1563,4 +1575,251 @@ test("D18 the driver refuses to run inside the sandbox, before it changes anythi
   assert.match(r.err, /inside Claude Code's sandbox/);
   assert.match(r.err, /bare command/);
   assert.ok(!existsSync(join(s.dir, "board.json")));
+});
+
+// ---------- R: pull-mode runs ----------
+// `run` keeps the board's concurrency of workers busy, reviews each finished task with a fresh
+// Haiku reviewer, merges what passes, releases it, and stops when it needs the lead.
+
+const runSpec = (extra: Record<string, unknown> = {}) => JSON.stringify({ goal: "many features", done: ["all there"], out_of_scope: [], budget_usd: 50, ...extra });
+const runTask = (id: string, deps: string[] = [], model = "haiku") => ({ id, title: id, files: [`${id}/**`], depends_on: deps, done_check: `test -f ${id}/done.txt`, backend: "local", model });
+
+function runReady(extra: Record<string, unknown> = {}) {
+  const s = setUp();
+  s.ok(["init", "--run", "r1", "--base", "main"], runSpec(extra));
+  writeFileSync(join(s.integration, "REVIEW.md"), "Check the edge cases.\n");
+  s.ok(["commit", "--message", "review checklist"]);
+  return s;
+}
+const drive = (s: ReturnType<typeof setUp>, ...more: string[]) => s.run(["run", ...more], "", { BFW_RUN_POLL_MS: "100" });
+const reviews = (s: { fakes: string }) => callsLog(s).split("\n").filter(l => / --tools Read,Grep,Glob /.test(l));
+const workerStarts = (s: { fakes: string }, id: string) => callsLog(s).split("\n").filter(l => / --tools Bash,/.test(l) && !/--resume/.test(l) && l.includes(`-- # Your task: ${id} (${id})`)).length;
+// Reruns while the run stops for the lead before slower tasks are done, up to 5 times.
+function driveUntil(s: ReturnType<typeof setUp>, done: () => boolean): Run {
+  let r = drive(s);
+  for (let i = 0; i < 5 && !done(); i++) r = drive(s);
+  return r;
+}
+const openFor = (s: ReturnType<typeof setUp>, id: string) => s.ledger().filter(r => !["released", "gone"].includes(String(r.state)) && (r.task === id || String(r.path ?? "").endsWith(`/worktrees/${id}`) || r.name === `bfw/r1/${id}`));
+
+test("R1 run keeps picking up tasks, reviews each with a fresh read-only Haiku reviewer, merges and releases it, and ends when all are merged", () => {
+  const s = runReady({ concurrency: 2 });
+  s.ok(["add"], JSON.stringify({ tasks: ["a", "b", "c", "d"].map(id => runTask(id)) }));
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.match(r.out, /all 4 tasks merged/);
+  for (const id of ["a", "b", "c", "d"]) {
+    assert.equal(s.task(id).state, "merged", id);
+    assert.ok(existsSync(join(s.integration, id, "done.txt")), `${id} merged into the integration branch`);
+    assert.deepEqual(openFor(s, id), [], `${id}'s worktree, branch, data and processes are released`);
+    assert.ok(!existsSync(join(s.dir, "worktrees", id)));
+  }
+  const rev = reviews(s);
+  assert.equal(rev.length, 4, "one reviewer per task");
+  for (const l of rev) {
+    const args = l.split(" -- ")[0]!;
+    assert.match(args, /--model haiku/);
+    assert.match(args, /--allowedTools Read,Grep,Glob/);
+    assert.doesNotMatch(args, /acceptEdits|Bash|Edit|Write/);
+  }
+  // the prompt spans lines: the reviewer gets the brief, REVIEW.md from the integration branch,
+  // and the task's diff
+  assert.match(callsLog(s), /You review task a\b[\s\S]*?test -f a\/done\.txt[\s\S]*?Check the edge cases[\s\S]*?\+\+\+ b\/a\/done\.txt/);
+  assert.equal(s.board().cost_usd, 0.24, "workers' and reviewers' cost both count");
+});
+
+test("R1 run starts a task once the task it depends on has merged, in the same run", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b", ["a"]), runTask("c", ["b"])] }));
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+  for (const id of ["a", "b", "c"]) assert.equal(s.task(id).state, "merged");
+  assert.ok(existsSync(join(s.integration, "c", "done.txt")));
+});
+
+test("R2 a review that finds problems gets the worker its fix round, then a fresh review; a second failing review blocks the task for the lead", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  writeFileSync(join(s.fakes, "a.review"), "fix,pass");
+  writeFileSync(join(s.fakes, "b.review"), "fix,fix");
+  const r = driveUntil(s, () => s.task("a").state === "merged" && s.task("b").state === "blocked");
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("a").state, "merged");
+  assert.equal(s.task("a").rounds, 1);
+  assert.match(callsLog(s), /--resume[^\n]*\n[\s\S]*?- a misses the edge case/, "the findings go to a's worker");
+  assert.equal(s.task("b").state, "blocked");
+  assert.match(s.task("b").reason, /review.*b misses the edge case/);
+  assert.match(r.out + r.err, /b: blocked/);
+  assert.equal(reviews(s).length, 4, "a fresh reviewer for each review");
+  assert.ok(existsSync(join(s.dir, "worktrees", "b")), "a blocked task keeps its worktree for the lead");
+});
+
+test("R2 a reviewer that gives no verdict, or exits without a result, blocks the task", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  writeFileSync(join(s.fakes, "a.review"), "garbled");
+  writeFileSync(join(s.fakes, "b.review"), "noreport");
+  const r = driveUntil(s, () => s.task("a").state === "blocked" && s.task("b").state === "blocked");
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.match(s.task("a").reason, /review/);
+  assert.equal(s.task("a").state, "blocked");
+  assert.equal(s.task("b").state, "blocked");
+  assert.match(s.task("b").reason, /review/);
+});
+
+test("R3 a worker that stops (too big) sends the run back to the lead, leaving other workers running; retry --model gives it a Sonnet worker and the next run carries on", async () => {
+  const s = runReady({ concurrency: 3 });
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  s.mode("a", "blocked");
+  s.mode("b", "sleep");
+  const r = drive(s);
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.match(r.out, /needs the lead[\s\S]*a: blocked/);
+  assert.equal(s.task("b").state, "running", "b's worker isn't stopped");
+  assert.ok(alive(Number(s.task("b").worker)));
+  for (const bad of [["retry", "a", "--model", " "]]) assert.equal(s.run(bad).code, 1, bad.join(" "));
+  s.ok(["retry", "a", "--model", "sonnet"]);
+  assert.equal(s.task("a").model, "sonnet");
+  s.mode("a", "done");
+  reap(Number(s.task("b").worker));
+  s.mode("b", "done");
+  await new Promise(res => setTimeout(res, 300));
+  // b's worker was killed, so it fails and the run stops for the lead; the next run merges a,
+  // which got its Sonnet worker
+  const again = driveUntil(s, () => s.task("a").state === "merged");
+  assert.equal(s.task("a").state, "merged", again.err + again.out);
+  assert.equal(s.task("b").state, "failed");
+  assert.ok(callsLog(s).split("\n").some(l => l.includes("--model sonnet") && l.includes("-- # Your task: a (a)")), "a's next worker runs on Sonnet");
+  assert.equal(workerStarts(s, "b"), 1, "the second run didn't start b again");
+});
+
+test("R4 resolve: work the lead did itself on the integration branch merges the task, and its dependents start", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b", ["a"]), runTask("c")] }));
+  s.mode("a", "blocked");
+  const r = driveUntil(s, () => s.task("c").state === "merged");
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("a").state, "blocked");
+  for (const bad of [["resolve", "a"], ["resolve", "a", "--reason", " "], ["resolve", "b", "--reason", "x"], ["resolve", "c", "--reason", "x"], ["resolve", "zz", "--reason", "x"]]) assert.equal(s.run(bad).code, 1, bad.join(" "));
+  mkdirSync(join(s.integration, "a"));
+  writeFileSync(join(s.integration, "a", "done.txt"), "by the lead\n");
+  const dirty = s.run(["resolve", "a", "--reason", "did it myself"]);
+  assert.equal(dirty.code, 1, "uncommitted work isn't resolved");
+  assert.match(dirty.err, /uncommitted/);
+  s.ok(["commit", "--message", "a, by the lead"]);
+  s.ok(["resolve", "a", "--reason", "did it myself"]);
+  assert.equal(s.task("a").state, "merged");
+  assert.match(s.task("a").summary, /done by the lead: did it myself/);
+  const again = drive(s);
+  assert.equal(again.code, 0, again.err + again.out);
+  assert.equal(s.task("b").state, "merged");
+  assert.ok(!existsSync(join(s.dir, "worktrees", "a")), "the resolved task's worktree is released");
+  assert.deepEqual(openFor(s, "a").map(r => `${r.kind} ${r.state} ${r.reason}`), ["branch kept unmerged"], "its unmerged branch is kept, as cleanup keeps any");
+});
+
+test("R5 one run at a time: a second is refused while the first holds the run, and a dead one's claim is taken over", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  writeFileSync(join(s.dir, "run.pid"), `${process.pid}\n`);
+  const r = drive(s);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /already running/);
+  assert.equal(s.task("a").state, "todo", "it started nothing");
+  writeFileSync(join(s.dir, "run.pid"), "999999\n");
+  const ok = drive(s);
+  assert.equal(ok.code, 0, ok.err + ok.out);
+  assert.ok(!existsSync(join(s.dir, "run.pid")), "the claim goes when the run ends");
+});
+
+test("R6 run with nothing to do says so; with only a budget left it stops starting and says why", () => {
+  const s = runReady({ budget_usd: 0.05 });
+  const empty = drive(s);
+  assert.equal(empty.code, 0);
+  assert.match(empty.out, /nothing to do/);
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b", ["a"])] }));
+  const r = drive(s);
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("a").state, "merged");
+  assert.equal(s.task("b").state, "todo");
+  assert.match(r.out, /budget/);
+});
+
+test("R7 a rerun never reviews a task twice: a reviewer still working is waited on, not replaced", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  writeFileSync(join(s.fakes, "a.review"), "sleep");
+  const first = drive(s, "--timeout-sec", "2");
+  assert.equal(first.code, 2, first.err + first.out);
+  assert.match(first.out, /still working/);
+  const second = drive(s, "--timeout-sec", "1");
+  assert.equal(second.code, 2);
+  assert.equal(reviews(s).length, 1, "one reviewer");
+  const proc = s.ledger().find(r => r.kind === "process" && r.task === "a" && r.state === "live");
+  if (proc) reap(Number(proc.pid));
+});
+
+test("R8 run leaves cloud and subagent tasks to the lead, and says so", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("m"), backend: "subagent" }, runTask("a")] }));
+  const r = drive(s);
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("a").state, "merged");
+  assert.equal(s.task("m").state, "todo");
+  assert.match(r.out, /m: a subagent task/);
+});
+
+test("R9 init refuses while the setup's judged files aren't committed, since workers start from the commit", () => {
+  const s = setUp();
+  writeFileSync(join(s.repo, "scripts", "check.sh"), "#!/bin/sh\nexit 0\n");
+  const r = s.run(["init", "--run", "r1", "--base", "main"], spec);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /commit[\s\S]*scripts\/check\.sh/);
+  sh(s.repo, "git", "checkout", "-q", "--", "scripts/check.sh");
+  mkdirSync(join(s.repo, ".claude"));
+  writeFileSync(join(s.repo, ".claude", "settings.json"), "{}\n");
+  const u = s.run(["init", "--run", "r1", "--base", "main"], spec);
+  assert.equal(u.code, 1, "an untracked settings file counts too");
+  assert.match(u.err, /\.claude\/settings\.json/);
+  assert.ok(!existsSync(join(s.dir, "board.json")));
+});
+
+test("R10 init reuses the name of a finished run, moving its folder aside; an unfinished one still refuses", () => {
+  const s = setUp();
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  const live = s.run(["init", "--run", "r1", "--base", "main"], spec);
+  assert.equal(live.code, 1, "a live run keeps its name");
+  s.ok(["finish-run", "--discard", "test"]);
+  const r = s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  assert.match(r.out, /r1\.1/);
+  assert.ok(existsSync(join(s.repo, ".bfw", "r1.1", "SUMMARY.md")), "the old run's conclusions are kept");
+  assert.equal(s.board().tasks.length, 0);
+});
+
+test("R11 the worker brief sends a task that's too big back to the lead instead of splitting it", () => {
+  const brief = readFileSync(new URL("../skills/worker/brief.md", import.meta.url), "utf8");
+  assert.match(brief, /too big[\s\S]*`blocked`/);
+  assert.doesNotMatch(brief, /report `split`/);
+});
+
+test("R12 a fix round that can't start (no session to resume) blocks the task, and a rerun doesn't count the review twice", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  s.mode("a", "nosession");
+  writeFileSync(join(s.fakes, "a.review"), "fix");
+  const r = drive(s);
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("a").state, "blocked");
+  assert.match(s.task("a").reason, /fix round/);
+  assert.equal(s.board().cost_usd, 0.06);
+});
+
+test("R13 a poll interval that isn't a positive number falls back to the default instead of waiting forever", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  writeFileSync(join(s.fakes, "a.review"), "sleep");
+  const t0 = Date.now();
+  const r = s.run(["run", "--timeout-sec", "1"], "", { BFW_RUN_POLL_MS: "soon" });
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.ok(Date.now() - t0 < 15_000);
+  for (const p of s.ledger().filter(x => x.kind === "process" && x.task === "a" && x.state === "live")) reap(Number(p.pid));
 });

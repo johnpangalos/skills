@@ -18,8 +18,8 @@ Out of scope for the whole run:
 
 {{TITLE}}
 
-Change only these files: {{FILES}}. If the task needs others, report `split` or `blocked`
-rather than editing them.
+Change only these files: {{FILES}}. If the task needs others, report `blocked` rather than
+editing them.
 
 The task is done when this command passes, run from the worktree's root:
 
@@ -27,8 +27,8 @@ The task is done when this command passes, run from the worktree's root:
 
 ## Rules
 
-- Commit as you go, on this branch only. Never push, merge, rebase or switch branches; the
-  lead merges your work.
+- Commit as you go, on this branch only. Never push, merge, rebase or switch branches; a
+  reviewer reads your work, and it merges if the review and the done check pass.
 - Don't edit `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh` or `.claude/`. They judge
   your work.
 - Commit everything, then run the done check and, if the repo has one, `scripts/check.sh`, on
@@ -38,8 +38,11 @@ The task is done when this command passes, run from the worktree's root:
   say so in your report.
 - Stop every process you started (servers, watchers) before you report, and list any you
   couldn't stop.
-- If the task is too big for one worker, stop and report `split` with sub-tasks, each with
-  its own files and done check.
+- If the task is too big to finish and check in one go, or needs files outside your list,
+  stop early and report `blocked` with a summary that starts `too big:`, says why, and says
+  how you would split it. Don't push on or split it yourself: the lead decides whether to do
+  it itself or give it to a stronger worker. Say what, if anything, is committed on your
+  branch.
 
 ## Report
 
@@ -52,6 +55,5 @@ End your last message with exactly one block like this, and nothing after it:
  "left_running": []}
 ```
 
-`status` is `done`, `failed` (you tried and it doesn't work; say why), `blocked` (something
-outside your files stops you; say what) or `split` (add `"split": [{"id", "title", "files",
-"done_check", "depends_on"}]`, ids short and lower-case).
+`status` is `done`, `failed` (you tried and it doesn't work; say why) or `blocked` (the task
+is too big, or something outside your files stops you; say what).

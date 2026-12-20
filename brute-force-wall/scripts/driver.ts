@@ -8,14 +8,21 @@
 //   node driver.ts start <task> --dir …       a worktree on bfw/<run>/<task>, then the worker
 //   node driver.ts poll --dir …               read finished workers' results into the board
 //   node driver.ts wait [--timeout-sec n] …   poll until a running task finishes (default 600 s)
+//   node driver.ts run [--timeout-sec n] …    the pull loop: keep the board's concurrency of local
+//                                             workers busy, review each finished task with a fresh
+//                                             Haiku reviewer, merge and release what passes, and
+//                                             return when the lead is needed or all is merged
 //   node driver.ts fix <task> --dir …         give a reviewed task's worker the findings on
 //                                             stdin or --in: its one fix round (a local worker is
 //                                             resumed, a cloud session gets them as a message)
 //   node driver.ts merge <task> --dir …       merge into bfw/<run>/main if its done_check passes
 //   node driver.ts finish <task> --dir …      release the task's worktree, branch, data, process
 //   node driver.ts stop <task> --dir …        stop a running worker; the task is blocked
-//   node driver.ts retry <task> --dir …       a blocked or failed task back to todo: its next
+//   node driver.ts retry <task> [--model m] … a blocked or failed task back to todo: its next
 //                                             worker starts on the same branch and worktree
+//   node driver.ts resolve <task> --reason <what you did> …   a blocked or failed task whose
+//                                             work the lead did itself, committed on the
+//                                             integration branch: merged, and released
 //   node driver.ts drop <task> --reason <why> --dir …   retire a todo task: it fails, with why
 //   node driver.ts gate --dir …               scripts/check.sh on the integration worktree
 //
@@ -23,7 +30,7 @@
 // can't hold a branch bfw/<run> beside branches under it). The driver never pushes, opens PRs,
 // or deletes anything itself: removal is the ledger's job, with its safety checks.
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { type Board, boardOp, Fail, JUDGED, readBoard, type Task, whyNot } from "./board.ts";
 
@@ -43,6 +50,11 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
   start <task>                    start a local worker on the task
   poll                            read finished workers into the board
   wait [--timeout-sec <n>]        poll until a running task finishes, or n seconds (600) pass
+  run [--timeout-sec <n>]         start ready local tasks up to the board's concurrency, review each
+                                  finished one with a fresh Haiku reviewer, merge and finish what
+                                  passes (a failing review gets one fix round), and keep going;
+                                  exit 0 when every task is merged, 2 when the lead is needed (a
+                                  task blocked, failed or split, nothing left to start, the timeout)
   fix <task>                      (findings as text on stdin) resume the worker for its fix round
   merge <task>                    merge a reviewed task into bfw/<run>/main if its check passes
   finish <task>                   release the task's worktree, branch, Claude data and process;
@@ -52,8 +64,11 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
                                   bfw/<run>/main while its work isn't in <ref> (default origin's
                                   main branch), unless --discard, the lead's call with the user's yes
   stop <task>                     stop a running worker (a cloud task: block it; you stop the session)
-  retry <task>                    a blocked or failed local task back to todo; start then gives it a
-                                  fresh worker on its own branch and worktree, earlier work kept
+  retry <task> [--model <m>]      a blocked or failed local task back to todo; start then gives it a
+                                  fresh worker on its own branch and worktree, earlier work kept,
+                                  on model m if given (a Sonnet worker for what Haiku found too big)
+  resolve <task> --reason <what>  a blocked or failed task whose work you did yourself and
+                                  committed in the integration worktree: merged, then released
   drop <task> --reason <why>      retire a todo task (one whose dependency won't merge): it fails
   attach <task> --session <id>    record the cloud session started for a cloud task
   gate                            run scripts/check.sh on the integration worktree
@@ -96,7 +111,7 @@ function main(argv: string[]): number {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, commit, start, attach, poll, wait, fix, merge, finish, "finish-run": finishRun, stop, retry, drop, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number> = { init, add, commit, start, attach, poll, wait, run, fix, merge, finish, "finish-run": finishRun, stop, retry, resolve: resolveTask, drop, gate };
 
 // ---------- commands ----------
 
@@ -104,9 +119,16 @@ function init(c: Ctx): number {
   if (c.flags.run !== c.run) throw new Fail(`--run ${c.flags.run} doesn't match the folder name ${c.run}`);
   if (!RUN_ID.test(c.run)) throw new Fail(`run name ${JSON.stringify(c.run)}: use a-z, 0-9 and -`);
   if (git(c.repo, "check-ignore", "-q", ".bfw/").code !== 0) throw new Fail(".bfw/ isn't ignored by git here: add it to .gitignore first");
-  if (readBoard(c.dir) !== undefined) throw new Fail(`${c.dir} already has a board`);
   const base = c.flags.base ?? "HEAD";
   if (git(c.repo, "rev-parse", "--verify", "--quiet", `${base}^{commit}`).code !== 0) throw new Fail(`no commit ${base}`);
+  // Workers start from the base commit, so setup's files must be in it: uncommitted, the guard
+  // rules and the Stop hook never reach a worker. (settings.local.json is the machine's own.)
+  if (mustGit(c.repo, "rev-parse", `${base}^{commit}`) === git(c.repo, "rev-parse", "HEAD").out.trim()) {
+    // not mustGit: its trim would eat the first entry's leading status space
+    const loose = git(c.repo, "status", "--porcelain", "-z", "--untracked-files=all").out.split("\0").map(l => l.slice(3)).filter(f => JUDGED.test(f) && !/settings\.local\.json$/i.test(f));
+    if (loose.length > 0) throw new Fail(`commit the setup first: workers start from ${base}, and ${loose.join(", ")} ${loose.length > 1 ? "aren't" : "isn't"} committed`);
+  }
+  if (readBoard(c.dir) !== undefined) setAside(c);
   notThere(c, `bfw/${c.run}/main`, join(c.dir, "worktrees", INTEGRATION));
   out(boardOp(c.dir, "init", inputJson(c)));
   c.dir = realpathSync(c.dir);
@@ -121,6 +143,17 @@ function init(c: Ctx): number {
   ledger(c, "live", w);
   writeFileSync(join(c.repo, ".bfw", "current"), `${c.run}\n`);
   return out(`integration branch ${branch} at ${path}\n`);
+}
+
+// A finished run's folder holds its conclusions (SUMMARY.md, the ledger): a new run of the same
+// name moves it to <run>.<n> instead of refusing. A run that isn't finished keeps its name.
+function setAside(c: Ctx): void {
+  const held = readLedger(c).filter(r => r.state !== "released" && r.state !== "gone");
+  if (!existsSync(join(c.dir, "SUMMARY.md")) || held.length > 0) throw new Fail(`${c.dir} already has a board, and its run isn't finished${held.length > 0 ? ` (the ledger still holds ${held.map(r => r.id).join(", ")})` : ""}: finish-run it, or pick another name`);
+  let n = 1;
+  while (existsSync(`${c.dir}.${n}`)) n++;
+  renameSync(c.dir, `${c.dir}.${n}`);
+  out(`moved the finished run's folder to ${c.dir}.${n}\n`);
 }
 
 function add(c: Ctx): number {
@@ -193,6 +226,10 @@ function fix(c: Ctx, pos: string[]): number {
   const findings = input(c).trim();
   if (findings === "") throw new Fail("put the findings to fix on stdin or in --in <file>");
   if (t.backend === "cloud") return fixCloud(c, t, findings);
+  return fixLocal(c, t, findings);
+}
+
+function fixLocal(c: Ctx, t: Task, findings: string): number {
   const session = sessionOf(streamFile(c, t, 0));
   if (session === undefined) throw new Fail(`no session id in ${t.id}'s worker stream, so it can't be resumed`);
   const prompt = `The lead's review of your work found the problems below. Fix them in this worktree, run the done check and scripts/check.sh again, commit, and end with a new bfw-report block.\n\n${findings}`;
@@ -348,6 +385,180 @@ function pollOnce(c: Ctx, cloud = true): string[] {
     }
   }
   return moved;
+}
+
+// ---------- the pull loop ----------
+// Workers pull work: whenever a slot is free, the next task the board allows starts. A finished
+// task gets a fresh Haiku reviewer that can only read; what passes merges (merge's own checks
+// still decide) and is released at once, so nothing a done task used lingers. The lead is woken
+// (the command exits) only when it is needed: a task blocked, failed or split, nothing left that
+// can start, or the timeout. Workers keep running while the lead looks; the next run reads them.
+
+const REVIEW_MODEL = "haiku";
+const REVIEW_TOOLS = "Read,Grep,Glob";
+const LEAD = new Set(["blocked", "failed", "split"]);
+
+function run(c: Ctx): number {
+  const limit = c.flags["timeout-sec"] === undefined ? Infinity : Number(c.flags["timeout-sec"]);
+  if (!(limit > 0)) throw new Fail("--timeout-sec must be a number of seconds");
+  // a wait of NaN would never end
+  const every = Number(process.env.BFW_RUN_POLL_MS) > 0 ? Number(process.env.BFW_RUN_POLL_MS) : 2000;
+  needBoard(c);
+  const lock = claimRun(c);
+  try {
+    return loop(c, Date.now() + limit * 1000, every);
+  } finally {
+    if (existsSync(lock) && readFileSync(lock, "utf8").trim() === String(process.pid)) rmSync(lock);
+  }
+}
+
+// One run at a time: two would start the same task. A claim whose process is gone is taken over.
+function claimRun(c: Ctx): string {
+  const lock = join(c.dir, "run.pid");
+  try {
+    writeFileSync(lock, `${process.pid}\n`, { flag: "wx" });
+  } catch {
+    const pid = Number(readFileSync(lock, "utf8").trim());
+    if (pid > 0 && alive(pid)) throw new Fail(`run is already running for ${c.run} (pid ${pid})`);
+    writeFileSync(lock, `${process.pid}\n`);
+  }
+  return lock;
+}
+
+function loop(c: Ctx, until: number, every: number): number {
+  const first = needBoard(c);
+  if (first.tasks.length === 0) return out("nothing to do: the board has no tasks\n");
+  // what the lead already knows about doesn't wake it again
+  const known = new Set(first.tasks.filter(t => LEAD.has(t.state)).map(t => t.id));
+  for (;;) {
+    for (const line of pollOnce(c, false)) out(line);
+    for (const t of needBoard(c).tasks) if (t.state === "review" && t.backend === "local") review(c, t);
+    for (const t of needBoard(c).tasks) {
+      if (t.state !== "todo" || t.backend !== "local" || whyNot(needBoard(c), t) !== undefined) continue;
+      try {
+        start(c, [t.id]);
+      } catch (err) {
+        out(`${t.id}: couldn't start: ${(err as Error).message}\n`);
+      }
+    }
+    const b = needBoard(c);
+    const lead = b.tasks.filter(t => LEAD.has(t.state) && !known.has(t.id));
+    if (lead.length > 0) return stopFor(b, "needs the lead", lead);
+    if (b.tasks.every(t => t.state === "merged")) return out(`all ${b.tasks.length} tasks merged\n`);
+    const active = b.tasks.filter(t => (t.state === "running" || t.state === "review") && t.backend === "local");
+    if (active.length === 0) return stopFor(b, "nothing more can start without the lead", b.tasks.filter(t => t.state !== "merged"));
+    if (Date.now() > until) return stopFor(b, "still working at the timeout", active);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, every);
+  }
+}
+
+function stopFor(b: Board, why: string, tasks: Task[]): number {
+  const line = (t: Task) => {
+    if (t.state === "todo") return `${t.id}: ${t.backend === "local" ? `todo, ${whyNot(b, t) ?? "ready"}` : `a ${t.backend} task: start it yourself`}`;
+    return `${t.id}: ${t.state}${t.reason ? `: ${t.reason}` : ""}`;
+  };
+  out(`${why}:\n${tasks.map(t => `  ${line(t)}\n`).join("")}`);
+  return 2;
+}
+
+// One step for a task in review: start its reviewer, wait on it, or act on its verdict.
+function review(c: Ctx, t: Task): void {
+  const name = (t.attempts ?? 0) > 0 ? `${t.id}.a${t.attempts}` : t.id;
+  const stream = join(c.dir, "workers", `${name}.review${t.rounds}.jsonl`);
+  const pidFile = join(c.dir, "workers", `${name}.review${t.rounds}.pid`);
+  const block = (reason: string) => out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason }));
+  let result = resultOf(stream);
+  if (result === undefined) {
+    if (!existsSync(pidFile)) return launchReviewer(c, t, stream, pidFile);
+    if (alive(Number(readFileSync(pidFile, "utf8")))) return;
+    // it may have written its result as it exited
+    result = resultOf(stream);
+    if (result === undefined) return void block(`review: the reviewer exited without a verdict (see workers/${t.id}.err)`);
+  }
+  if (typeof result.total_cost_usd === "number") boardOp(c.dir, "cost", { id: t.id, usd: result.total_cost_usd });
+  const verdict = verdictOf(typeof result.result === "string" ? result.result : "");
+  if (verdict === undefined) return void block("review: no bfw-review verdict in the reviewer's answer");
+  if (verdict.pass) {
+    if (merge(c, [t.id]) === 0) finish(c, [t.id]);
+    return;
+  }
+  const findings = verdict.findings.map(f => `- ${f}`).join("\n");
+  if (t.rounds >= 1) return void block(`review after the fix round: ${verdict.findings.join("; ")}`);
+  try {
+    fixLocal(c, t, findings);
+  } catch (err) {
+    // left in review, the next pass would read this verdict, and count its cost, again
+    block(`review found problems, and the fix round couldn't start (${(err as Error).message}): ${verdict.findings.join("; ")}`);
+  }
+}
+
+function verdictOf(text: string): { pass: boolean; findings: string[] } | undefined {
+  const blocks = [...text.matchAll(/```bfw-review[ \t]*\r?\n([\s\S]*?)\r?\n```/g)];
+  const last = blocks.at(-1)?.[1];
+  if (last === undefined) return undefined;
+  try {
+    const v = JSON.parse(last) as { verdict?: unknown; findings?: unknown };
+    const findings = Array.isArray(v.findings) ? v.findings.filter((f): f is string => typeof f === "string" && f.trim() !== "") : [];
+    if (v.verdict === "pass") return { pass: true, findings };
+    if (v.verdict === "fix" && findings.length > 0) return { pass: false, findings };
+  } catch {
+    // not JSON
+  }
+  return undefined;
+}
+
+// A fresh Haiku reviewer in the task's worktree that can only read: it gets the brief, REVIEW.md
+// from the integration branch (a worker can't have changed it) and the task's diff.
+function launchReviewer(c: Ctx, t: Task, stream: string, pidFile: string): void {
+  const into = join(c.dir, "worktrees", INTEGRATION);
+  const brief = join(c.dir, "briefs", `${t.id}.md`);
+  const checklist = join(into, "REVIEW.md");
+  const head = t.verified_sha ?? "HEAD";
+  const base = git(c.repo, "merge-base", `bfw/${c.run}/main`, head).out.trim();
+  let diff = base === "" ? "(no common history with the integration branch)" : git(c.repo, "diff", base, head).out;
+  if (diff.length > 150_000) diff = `${diff.slice(0, 150_000)}\n… (cut: read the rest of the change in the files)`;
+  const prompt = [
+    `You review task ${t.id} of a brute-force-wall run before it merges. You can't change anything: read the diff below, and read the files in this worktree where the diff isn't enough.`,
+    "",
+    `Fail it only for a real problem you can point to: the task isn't done as its brief says, a bug, a check or test made to pass without doing the work, a change outside the task's files (${t.files.join(", ")}), or anything the checklist names. Style alone is not a failure.`,
+    "",
+    "## The task's brief",
+    "",
+    existsSync(brief) ? readFileSync(brief, "utf8") : `${t.title}\n\nDone check: ${t.done_check}`,
+    "",
+    "## The review checklist (REVIEW.md)",
+    "",
+    existsSync(checklist) ? readFileSync(checklist, "utf8") : "(none)",
+    "",
+    "## The change",
+    "",
+    "```diff",
+    diff,
+    "```",
+    "",
+    "End with exactly one block like this, and nothing after it:",
+    "",
+    "```bfw-review",
+    '{"verdict": "pass", "findings": []}',
+    "```",
+    "",
+    'or `"verdict": "fix"` with findings, each one problem: where it is (file:line) and why it is wrong.',
+  ].join("\n");
+  mkdirSync(join(c.dir, "workers"), { recursive: true });
+  const stdout = openSync(stream, "a");
+  const stderr = openSync(join(c.dir, "workers", `${t.id}.err`), "a");
+  const args = ["-p", "--model", REVIEW_MODEL, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", REVIEW_TOOLS, "--allowedTools", REVIEW_TOOLS, "--", prompt];
+  const env: Record<string, string | undefined> = { ...process.env, BFW_RUN: c.run, BFW_REVIEW: t.id, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
+  for (const k of [...PARENT_ENV, "BFW_TASK", "BFW_DONE_CHECK"]) delete env[k];
+  const child = spawn(process.env.BFW_CLAUDE || "claude", args, { cwd: join(c.dir, "worktrees", t.id), detached: true, stdio: ["ignore", stdout, stderr], env });
+  closeSync(stdout);
+  closeSync(stderr);
+  if (child.pid === undefined) throw new Fail(`couldn't start ${t.id}'s reviewer`);
+  child.unref();
+  writeFileSync(pidFile, `${child.pid}\n`);
+  const p = ledger(c, "plan", "process", "--pid", String(child.pid), "--task", t.id, "--group", "1");
+  if (runLedger(c, "live", p).code !== 0) ledger(c, "released", p);
+  out(`${t.id}: reviewer ${child.pid}\n`);
 }
 
 function merge(c: Ctx, pos: string[]): number {
@@ -879,8 +1090,24 @@ function retry(c: Ctx, pos: string[]): number {
   const t = task(needBoard(c), pos[0]);
   if (t.state !== "blocked" && t.state !== "failed") throw new Fail(`${t.id} is ${t.state}; only a blocked or failed task is retried`);
   if (t.backend !== "local") throw new Fail(`${t.id} is a ${t.backend} task; retry is for local workers: add a new task for it instead`);
-  out(boardOp(c.dir, "move", { id: t.id, to: "todo" }));
+  const model = c.flags.model;
+  if (model !== undefined && model.trim() === "") throw new Fail("--model needs a model name, such as sonnet");
+  out(boardOp(c.dir, "move", { id: t.id, to: "todo", ...(model === undefined ? {} : { model: model.trim() }) }));
   return out(`${t.id}: start it again for a fresh worker on bfw/${c.run}/${t.id}\n`);
+}
+
+// A blocked or failed task the lead finished itself, in the integration worktree: once that work
+// is committed there, the task counts as merged (its dependents can start) and its worktree goes.
+// An unmerged branch it left is kept by cleanup, as for any unmerged branch.
+function resolveTask(c: Ctx, pos: string[]): number {
+  const t = task(needBoard(c), pos[0]);
+  if (t.state !== "blocked" && t.state !== "failed") throw new Fail(`${t.id} is ${t.state}; only a blocked or failed task is resolved`);
+  const why = (c.flags.reason ?? "").trim();
+  if (why === "") throw new Fail("resolve needs --reason <what you did>");
+  const into = join(c.dir, "worktrees", INTEGRATION);
+  if (mustGit(into, "status", "--porcelain") !== "") throw new Fail(`the integration worktree has uncommitted changes: commit your work there (driver commit) first`);
+  out(boardOp(c.dir, "move", { id: t.id, to: "merged", summary: `done by the lead: ${why}` }));
+  return finish(c, [t.id]);
 }
 
 // A todo task that won't run (its dependency was dropped or replaced): it fails with the reason,

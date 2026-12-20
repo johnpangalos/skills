@@ -26,8 +26,8 @@ Out of scope for the whole run:
 
 {{TITLE}}
 
-Change only these files: {{FILES}}. If the task needs others, report `split` or `blocked`
-rather than editing them.
+Change only these files: {{FILES}}. If the task needs others, report `blocked` rather than
+editing them.
 
 The task is done when this command passes, run from the repo's root:
 
@@ -45,8 +45,11 @@ The task is done when this command passes, run from the repo's root:
   may fail on other tasks' acceptance tests, which pass once those tasks merge: leave those,
   and say so in your report.
 - Stop every process you started before you report.
-- If the task is too big for one worker, report `split` with sub-tasks, each with its own files
-  and done check.
+- If the task is too big to finish and check in one go, or needs files outside your list,
+  stop early and report `blocked` with a summary that starts `too big:`, says why, and says
+  how you would split it. Don't push on or split it yourself: the lead decides whether to do
+  it itself or give it to a stronger worker. Say what, if anything, is committed on your
+  branch.
 
 ## Report
 
@@ -59,8 +62,7 @@ Your report is an empty commit on top of your work, then a push. Nothing may com
     ```'
     git push origin {{BRANCH}}
 
-`status` is `done`, `failed` (you tried and it doesn't work; say why), `blocked` (something
-outside your files stops you; say what) or `split` (add `"split": [{"id", "title", "files",
-"done_check", "depends_on"}]`, ids short and lower-case). For anything but `done`, still make
+`status` is `done`, `failed` (you tried and it doesn't work; say why) or `blocked` (the task
+is too big, or something outside your files stops you; say what). For anything but `done`, still make
 the report commit and push it, even with no work under it. End your last message with the same
 block.

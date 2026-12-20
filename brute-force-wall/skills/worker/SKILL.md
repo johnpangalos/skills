@@ -1,6 +1,6 @@
 ---
 name: worker
-description: Use when you are a brute-force-wall worker, started with a brief that names your task, files and done check (BFW_TASK is set). Covers how to work alone in your worktree, what you may touch, how to verify and commit, when to split, and the bfw-report block your last message must end with.
+description: Use when you are a brute-force-wall worker, started with a brief that names your task, files and done check (BFW_TASK is set). Covers how to work alone in your worktree, what you may touch, how to verify and commit, what to do when a task is too big, and the bfw-report block your last message must end with.
 ---
 
 # brute-force-wall: the worker
@@ -13,13 +13,13 @@ files, prove it with the done check, and report honestly.
 
 - **Read the brief first, then the code the task touches.** The brief's file list is the
   boundary: change nothing outside it. If the task truly needs another file, stop and report
-  `split` or `blocked`; another worker may own it.
+  `blocked`; another worker may own it.
 - **Decide and move on.** When something is unclear, pick the reading that fits the run's goal
   and say what you chose in your summary.
 - **Test first where you can.** Write or extend a test that fails, then make it pass. For a
   change bigger than a few files, the `feature-flow-lite` skill fits inside your slice.
 - **Commit as you go**, on your branch only. Never push, merge, rebase, switch branches or
-  rewrite history. The lead merges.
+  rewrite history. A reviewer reads your work, and it merges if that and the done check pass.
 - **Leave the judges alone.** `tests/acceptance/`, `REVIEW.md`, `scripts/check.sh` and
   `.claude/` decide whether your work passes; they are denied to you, and working around that
   (a shell redirect, a copy) fails the task.
@@ -32,16 +32,17 @@ files, prove it with the done check, and report honestly.
 3. Run `scripts/check.sh` if the repo has one. Failures in acceptance tests your done check
    doesn't run belong to other tasks, which pass once those merge: leave them, and say so in
    your report. The Stop hook runs your done check and sends you back if it fails.
-4. Your report's `verified_sha` is the commit you just checked (`git rev-parse HEAD`). The lead
-   merges only that exact commit, so if you change anything, commit and check again.
+4. Your report's `verified_sha` is the commit you just checked (`git rev-parse HEAD`). Only
+   that exact commit merges, so if you change anything, commit and check again.
 5. Stop every process you started: servers, watchers, background jobs. List any you couldn't.
 
-## When to split
+## When the task is too big
 
-Report `split` instead of pushing on when the task needs files outside your list, or is clearly
-two or more independent changes that each take real work. Give each sub-task an id, a title,
-its own files, a done check that passes only when it is done, and `depends_on` among the
-sub-tasks. Commit nothing half-done for a split: say what, if anything, is on your branch.
+Tasks are cut small on purpose. If yours needs files outside your list, or is more than you can
+finish and check in one go, stop early instead of pushing on: report `blocked` with a summary
+that starts `too big:`, says why, and says how you would split it. Don't split it yourself. The
+lead decides whether to do it itself or give it to a stronger worker. Commit nothing half-done:
+say what, if anything, is on your branch.
 
 ## The report
 
@@ -55,9 +56,9 @@ Your last message ends with exactly one block and nothing after it:
 
 - `done`: the done check passes on `verified_sha`, and the tree is clean.
 - `failed`: you tried and it doesn't work. Say what you tried and what broke.
-- `blocked`: something outside your files or power stops you (a missing key, another task's
-  file). Say exactly what would unblock it.
-- `split`: add `"split": [{"id", "title", "files", "done_check", "depends_on"}]`.
+- `blocked`: the task is too big (start the summary with `too big:`), or something outside
+  your files or power stops you (a missing key, another task's file). Say exactly what would
+  unblock it.
 
 A report the lead can't parse fails the task, so keep the block valid JSON.
 
@@ -71,7 +72,7 @@ untracked files for you.
 
 ## A fix round
 
-If the lead resumes you with review findings, fix only those, run the checks again, commit, and
+If you are resumed with review findings, fix only those, run the checks again, commit, and
 end with a fresh report block. There is one fix round; make it count. In a cloud session the
 findings arrive as a new message: commit the fixes on top of your report commit, end with a new
 empty report commit, and push; never force-push.

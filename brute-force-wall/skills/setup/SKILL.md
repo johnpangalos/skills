@@ -39,6 +39,12 @@ excluded commands. Keep every existing rule, hook and entry, and drop exact dupl
   `merge` refuses a branch that changed one, and the Stop hook, CI and branch protection back
   them up.
 - **Writes to `.claude/` ask first.** They usually ask for your approval; that is expected.
+  In auto mode a write to `.claude/settings.json` is refused outright: it changes Claude's own
+  rules. Don't work around it (no copying it in another way, no edit to a formatter's ignore
+  file). Give the user the one command that creates it, a `cp` of the template, or for an
+  existing file the merged content, and wait for them to say it is done. The template is
+  written as prettier writes JSON; if the repo's formatter still wants a change, put its
+  command (such as `pnpm exec prettier --write .claude/settings.json`) in the same step.
 
 ## Steps
 
@@ -85,7 +91,10 @@ You do these, since they live on GitHub. Suggest them in the report with the exa
 
 What was installed where, the checks `scripts/check.sh` runs and how long it took, the proof
 (exit 2 on the broken test, exit 0 after), every `{{…}}` you had to guess, and the two GitHub
-settings above. Leave committing to the user, and say that cloud sessions read
+settings above. Commit the setup on the branch a run will start from, unless the user asked to
+commit it themselves: workers start from that commit, so the driver's `init` refuses while
+`scripts/check.sh`, `REVIEW.md`, `.claude/hooks/` or `.claude/settings.json` has uncommitted
+changes. Say too that cloud sessions read
 `.claude/settings.json` from the branch they start on (the pushed default branch, or the lead's
 branch if it is pushed): until the archive rule is committed and pushed there, `D start`
 refuses cloud tasks.
