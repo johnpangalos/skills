@@ -25,6 +25,8 @@ does without a shell, and `/bfw status` shows the board.
   `D commit --message "<what>"` (a sandboxed git can't write there). Where setup's exclusion
   is missing, run them outside the sandbox. Write an `--in` file in a call of its own, then
   call the driver: a heredoc in the same call makes it sandboxed, and it refuses to run.
+  Never pipe their output either (`D gate | tail` is sandboxed too): it's short already, as
+  `D gate` prints only the check's last 20 lines and `B status` one line a task.
 - **If the driver can't run, stop.** Whatever stops it (the sandbox refuses it, a permission
   is denied, it fails in a way you can't fix inside the spec), report what blocks it and what
   would unblock it, release what the run made, and end there. Never do its work another way:
@@ -39,7 +41,9 @@ The repo needs `brute-force-wall:setup` done: `BRUTE_FORCE_WALL.md`, `scripts/ch
 Stop hook and the deny rules, and `.bfw/` in `.gitignore`, all committed on the branch the run
 starts from: workers start from that commit, and `D init` refuses while setup's files have
 uncommitted changes. If any is missing, run setup first.
-Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for every task.
+Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for every task, and
+its Working here section says how things run in this repo, earlier runs' lessons included.
+Plan with it; the driver puts that section into every worker's brief.
 
 ## Steps
 
@@ -47,7 +51,7 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
 2. **Spec.** `D init --run <run> --base <branch> --in <spec file>`, the spec as `{"goal",
    "done": [testable statements], "out_of_scope": [...], "budget_usd", "concurrency": 6,
    "install"}`. `install` is the command that installs dependencies from the lockfile (such as
-   `pnpm install --frozen-lockfile`); the driver runs it in each task's worktree before its
+   `npm ci` or `uv sync --locked`); the driver runs it in each task's worktree before its
    worker starts and in the integration worktree before each merge's check, since a task may
    change them. Leave it out only where nothing needs installing.
    A finished run's name can be used again: `D init` moves its folder to `.bfw/<run>.<n>`. It makes the
@@ -79,21 +83,22 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
      worker's Stop hook runs it every turn, and `merge` runs it again on the merged result.
      Every test in it must pass with only this task's files and those of the tasks it
      `depends_on`: a test that clicks a link a sibling adds needs that sibling in
-     `depends_on`, or it stays out of the check. A UI component's check renders it the way the
-     app does (a server render, where the app renders on the server): unit tests in jsdom miss
-     what breaks only there.
-   - **Shared files** (the build config, `package.json`) belong to one task at a time. Fixes to
+     `depends_on`, or it stays out of the check. A check runs the code the way the product
+     does (the same runtime, renderer or environment): a test in a different one misses what
+     breaks only in the real one.
+   - **Shared files** (the build config, the dependency manifest) belong to one task at a time. Fixes to
      them that later tasks turn up come back to you, so plan the shared config as early, small
      tasks, and expect to fix some of it yourself.
-   - **A task judged only by screenshots** or another check that needs no code: run the check
-     on the integration branch first, and cut a task only for what fails.
+   - **A task whose check may already pass** (a check of output that an earlier task may
+     already produce): run the check on the integration branch first, and cut a task only for
+     what fails.
    - **model:** `haiku`. A task Haiku finds too big comes back to you (step 8), and only then
      gets a stronger model. **budget_usd** caps a worker's spend: about $1-2 for a Haiku task.
    - **backend:** `local`, which `D run` drives. `cloud` (code that needs only the repo, or when
      this machine may sleep; needs an `origin` on GitHub) and `subagent` (read-only work such as
      mapping code, which you run with the Agent tool) you start yourself, as in step 7.
    - **Concurrency:** put `"concurrency": 6` in the spec at `D init` unless the user said
-     otherwise: six local workers at once, with their builds and browsers.
+     otherwise: six local workers at once, each with its own builds and checks.
 6. **Your second stop: ask the user to approve the task plan.** Show `B status` and the
    dependency order. If any task is `cloud`, say so plainly: the run pushes `bfw/<run>/main`
    and the workers push `bfw/<run>/<task>` to origin, and each cloud task is a cloud session
@@ -104,10 +109,15 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
    the integration branch, its diff). A passing review goes to `merge`, which merges into
    `bfw/<run>/main` only if the worktree is clean, its head is the sha the worker verified, the
    branch changes none of the files that judge the work, and the done_check passes on the
-   merged result; then the task is finished at once (worktree, branch, Claude data, processes
+   merged result, as does the done_check of any merged task whose files it changes; then the task is finished at once (worktree, branch, Claude data, processes
    released), so a done worker leaves nothing behind. A failing review gets the same worker one
-   fix round, then a fresh reviewer; a second failure blocks the task. Workers and reviewers
-   count toward the run's cost. Don't poll: you are woken when `D run` exits:
+   fix round, then a fresh reviewer; a second failure blocks the task. A reviewer fails
+   content, data or fixtures changed to make a check pass. Its diff names changed lockfiles
+   without showing them, and its prompt is kept in `workers/` beside its log. Workers and reviewers count toward the run's
+   cost, and `B status` shows each part. Before a merge's check, files an earlier build left
+   in the integration worktree, which the task's `.gitignore` no longer hides, are moved to
+   `.bfw/<run>/leftovers/<task>/` and named in the output. Don't poll: you are woken when `D
+   run` exits:
    - **0, all tasks merged:** go to step 11.
    - **2, it needs you:** it names each task and why. A task that needs you waits while the
      others work, so you get them together once nothing else can move. Handle each (step 8),
@@ -154,11 +164,18 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
     asks its session to archive itself.
 11. **Gate.** When every task is merged: `D gate` (scripts/check.sh), the acceptance tests and
     one end-to-end `verify` in the integration worktree. A failure becomes a new task.
-12. **Finish the run.** Cleanup is part of the run, not an afterthought: the run isn't done
+12. **Learn.** Add a line under Working here in the integration worktree's
+    `BRUTE_FORCE_WALL.md` for each thing this run taught about working in this repo that a
+    worker or a later lead would need (a setting, a tool's quirk, a check that has to run a
+    certain way), and commit it with `D commit` before finishing, so it reaches the user's
+    branch with the result. A lesson for the reviewer goes in your report as a line for the
+    user to add to `REVIEW.md`, which you can't edit.
+13. **Finish the run.** Cleanup is part of the run, not an afterthought: the run isn't done
     until `D finish-run` ends with "audit: nothing left behind". It releases everything the run
     made (worktrees, branches, merged branches on origin, cloud sessions), stops what still
     runs in a worktree it removes (a process with a terminal keeps the worktree instead), writes
-    `.bfw/<run>/SUMMARY.md` and runs the audit, which also names any process still running in
+    `.bfw/<run>/SUMMARY.md`, deletes the rebuildable build output merges set aside in
+    `.bfw/<run>/leftovers/` (naming what it keeps there) and runs the audit, which also names any process still running in
     `.bfw/<run>/`. It also checks the user's own local branches
     against what `D init` recorded: one deleted during the run goes back where it was, and one
     that moved anywhere but forward is named ("moved during the run"). Put those in the
@@ -184,8 +201,9 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
     `L released <id>...`. The driver starts cloud workers in auto mode, where a session
     archives itself with no prompt. One started by hand (`start_session`, claude.ai/code)
     waits at a permission prompt: that's the user's to approve or archive; give them its link.
-13. **Report.** What merged, what didn't and why, the run's cost against its budget (`B
-    status`), what finish-run kept, restored or found moved, and the one step left to the
+14. **Report.** What merged, what didn't and why, the run's cost against its budget (`B
+    status`), the lines you added under Working here and any you suggest for `REVIEW.md`, what
+    finish-run kept, restored or found moved, and the one step left to the
     user: taking `bfw/<run>/main` into their branch. Never merge into `main` and never push
     yourself.
 
@@ -210,6 +228,6 @@ Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for e
 - **Budget:** the board stops new starts at 80% of `budget_usd`. Ask the user before raising it
   (`B budget`).
 - **Stop cleanly.** To abort, stop `D run` (TaskStop), `D stop` each running task, `D finish`
-  each, then step 12. `D stop`
+  each, then step 13. `D stop`
   on a cloud task only blocks it; its `D finish` asks the session to archive itself once its
   current turn ends.

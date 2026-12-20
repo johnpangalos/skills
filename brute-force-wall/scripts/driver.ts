@@ -33,9 +33,10 @@
 // can't hold a branch bfw/<run> beside branches under it). The driver never pushes, opens PRs,
 // or deletes anything itself: removal is the ledger's job, with its safety checks.
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, join, matchesGlob, relative, resolve } from "node:path";
 import { type Board, boardOp, Fail, JUDGED, readBoard, type Task, whyNot } from "./board.ts";
+import { REBUILDABLE, repoRebuildable } from "./rebuildable.ts";
 
 const LEDGER = new URL("./ledger.ts", import.meta.url).pathname;
 const BRIEF = new URL("../skills/worker/brief.md", import.meta.url).pathname;
@@ -221,7 +222,7 @@ function launchTask(c: Ctx, board: Board, t: Task, branch: string, path: string,
   const held = readLedger(c).some(r => r.kind === "claude-data" && r.path === path && OPEN(r));
   const data = held ? undefined : ledger(c, "plan", "claude-data", "--path", path);
 
-  let brief = briefFor(board, t, branch);
+  let brief = briefFor(board, t, branch, BRIEF, workingHere(c));
   if (earlier?.branch)
     brief +=
       `\n## Earlier work on this task\n\nAn earlier worker on this task stopped.${t.reason ? ` The reason recorded: ${t.reason}` : ""}\n\nIts commits are on this branch ` +
@@ -517,7 +518,7 @@ function review(c: Ctx, t: Task): void {
     result = resultOf(stream);
     if (result === undefined) return void block(`review: the reviewer exited without a verdict (see workers/${t.id}.err)`);
   }
-  if (typeof result.total_cost_usd === "number") boardOp(c.dir, "cost", { id: t.id, usd: result.total_cost_usd });
+  if (typeof result.total_cost_usd === "number") boardOp(c.dir, "cost", { id: t.id, usd: result.total_cost_usd, kind: "review" });
   const verdict = verdictOf(typeof result.result === "string" ? result.result : "");
   if (verdict === undefined) return void block("review: no bfw-review verdict in the reviewer's answer");
   if (verdict.pass) {
@@ -567,13 +568,16 @@ function launchReviewer(c: Ctx, t: Task, stream: string, pidFile: string): void 
   const checklist = join(into, "REVIEW.md");
   const head = t.verified_sha ?? "HEAD";
   const base = git(c.repo, "merge-base", `bfw/${c.run}/main`, head).out.trim();
-  let diff = base === "" ? "(no common history with the integration branch)" : git(c.repo, "diff", base, head).out;
+  // lockfiles are long and say little to a reviewer: they're named, not shown
+  const locks = base === "" ? [] : git(c.repo, "diff", "--name-only", "-z", base, head).out.split("\0").filter(f => LOCKFILE.test(f));
+  let diff = base === "" ? "(no common history with the integration branch)" : git(c.repo, "diff", base, head, "--", ".", ...locks.map(f => `:(exclude,literal)${f}`)).out;
+  if (locks.length > 0) diff = `${diff}\n# Lockfiles left out of this diff: ${locks.join(", ")}. Don't read them.\n`;
   if (diff.length > 150_000) diff = `${diff.slice(0, 150_000)}\n… (cut: read the rest of the change in the files)`;
   const prompt = [
     `You review task ${t.id} of a brute-force-wall run before it merges. You can't change anything: read the diff below, and read the files in this worktree where the diff isn't enough.`,
     ...(board.base ? ["", `The run started from ${board.base}. To see a file as it was before the run (the code a port replaces, say), run \`git show ${board.base}:<path>\`; \`git log\` shows the history. Your shell runs only those two.`] : []),
     "",
-    `Fail it only for a real problem you can point to: the task isn't done as its brief says, a bug, a check or test made to pass without doing the work, a change outside the task's files (${t.files.join(", ")}), or anything the checklist names. Style alone is not a failure.`,
+    `Fail it only for a real problem you can point to: the task isn't done as its brief says, a bug, a check or test made to pass without doing the work, a change outside the task's files (${t.files.join(", ")}), content, data or test fixtures changed to make a check pass instead of the code that should produce them (whatever reason the change gives), or anything the checklist names. Style alone is not a failure.`,
     "",
     "## The task's brief",
     "",
@@ -598,6 +602,8 @@ function launchReviewer(c: Ctx, t: Task, stream: string, pidFile: string): void 
     'or `"verdict": "fix"` with findings, each one problem: where it is (file:line) and why it is wrong.',
   ].join("\n");
   mkdirSync(join(c.dir, "workers"), { recursive: true });
+  // kept beside its log, which doesn't record it, so the review can be checked later
+  writeFileSync(stream.replace(/\.jsonl$/, ".prompt.md"), prompt);
   const stdout = openSync(stream, "a");
   const stderr = openSync(join(c.dir, "workers", `${t.id}.err`), "a");
   const args = ["-p", "--model", REVIEW_MODEL, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", REVIEW_TOOLS, "--allowedTools", REVIEW_ALLOWED, "--disallowedTools", REVIEW_DENIED, "--", prompt];
@@ -668,6 +674,7 @@ function merge(c: Ctx, pos: string[]): number {
       return block(`merge conflict in ${files.join(", ") || "the merge"}: ${(m.out + m.err).trim().split("\n").pop()}`);
     }
     const merging = git(into, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").code === 0;
+    setAsideLeftovers(c, t, into);
     // the task may have changed the dependencies: install them as merged before the check
     if (board.install !== undefined) {
       const inst = grouped(board.install, into, 900_000);
@@ -682,6 +689,19 @@ function merge(c: Ctx, pos: string[]): number {
     if (check.status !== 0) {
       restore();
       return block(`done_check failed after merging (${check.error ? "timed out" : `exit ${check.status}`}): ${tailOf(check)}`);
+    }
+    // A task that changes files an earlier merged task owns could break that task's work
+    // where its own check doesn't look: that task's check runs again on the merged result.
+    const mine = mustGit(into, "diff", "--name-only", "--no-renames", "-z", base.out.trim(), head).split("\0").filter(Boolean);
+    for (const o of board.tasks) {
+      if (o.id === t.id || o.state !== "merged") continue;
+      const theirs = mine.filter(f => o.files.some(g => matchesGlob(f, g.replace(/^\.\//, ""))));
+      if (theirs.length === 0) continue;
+      const again = grouped(o.done_check, into, 600_000);
+      if (again.status !== 0) {
+        restore();
+        return block(`it changes ${theirs.slice(0, 3).join(", ")}, which ${o.id} (merged earlier) owns, and ${o.id}'s done_check now fails on the merged result (${again.error ? "timed out" : `exit ${again.status}`}): ${tailOf(again)}`);
+      }
     }
     const changed = [...mustGit(into, "diff", "--name-only").split("\n"), ...mustGit(into, "ls-files", "--others", "--exclude-standard").split("\n")].filter(Boolean);
     if (changed.length > 0) {
@@ -735,7 +755,7 @@ function startCloud(c: Ctx, board: Board, t: Task, branch: string): number {
     const r = ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", branch, "--into", `bfw/${c.run}/main`, "--task", t.id);
     mkdirSync(join(c.dir, "briefs"), { recursive: true });
     const file = join(c.dir, "briefs", `${t.id}.md`);
-    const brief = briefFor(board, t, branch, CLOUD_BRIEF);
+    const brief = briefFor(board, t, branch, CLOUD_BRIEF, workingHere(c));
     writeFileSync(file, brief);
     const got = launchCloud(c, t, brief);
     if ("session" in got) {
@@ -961,6 +981,15 @@ function toCopy(c: Ctx): string[] {
   return ok;
 }
 
+// The "## Working here" section of the integration branch's BRUTE_FORCE_WALL.md: this repo's
+// language, tools and settings, and what earlier runs learned, which every worker's brief carries.
+// Read from the integration branch, so a line the lead commits there mid-run reaches the next task.
+function workingHere(c: Ctx): string {
+  const file = join(c.dir, "worktrees", INTEGRATION, "BRUTE_FORCE_WALL.md");
+  if (!existsSync(file)) return "";
+  return (/^## Working here[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(readFileSync(file, "utf8"))?.[1] ?? "").trim();
+}
+
 // What a retried task's earlier worker left for the next one: its branch, if the ledger holds it,
 // and its worktree, if the ledger holds that and it is still on the branch. Anything else at
 // those names isn't the run's to reuse, and start refuses as for a new task.
@@ -1053,6 +1082,7 @@ function finishRun(c: Ctx): number {
           `If it isn't worth keeping, finish-run --discard "<why>" with the user's yes.\n`,
       );
   }
+  clearLeftovers(c);
   const current = join(c.repo, ".bfw", "current");
   if (existsSync(current) && readFileSync(current, "utf8").trim() === c.run) rmSync(current);
   out(`summary in ${join(c.dir, "SUMMARY.md")}\n`);
@@ -1120,7 +1150,7 @@ function mainBranch(c: Ctx): string {
 }
 
 function summaryOf(board: Board, main: string, tip: string): string {
-  const lines = [`# Run ${board.run}`, "", `Goal: ${board.spec.goal}`, "", `Result: ${main} at ${tip || "(deleted)"}`, `Cost: $${board.cost_usd ?? 0}`, "", "## Tasks", ""];
+  const lines = [`# Run ${board.run}`, "", `Goal: ${board.spec.goal}`, "", `Result: ${main} at ${tip || "(deleted)"}`, `Cost: $${board.cost_usd ?? 0}${board.review_usd === undefined ? "" : ` (workers $${round2(board.cost_usd - board.review_usd)}, reviewers $${board.review_usd})`}`, "", "## Tasks", ""];
   for (const t of board.tasks) {
     lines.push(`- **${t.id}** (${t.backend}, ${t.state}): ${t.title}`);
     if (t.summary) lines.push(`  ${t.summary}`);
@@ -1227,6 +1257,51 @@ function gate(c: Ctx): number {
 
 // ---------- helpers ----------
 
+// The build output merges set aside in .bfw/<run>/leftovers/: what a build recreates (the
+// rebuildable names the ledger's cleanup goes by, in any folder of a file's path) is deleted;
+// anything else is kept and named, for the lead to look at.
+function clearLeftovers(c: Ctx): void {
+  const dir = join(c.dir, "leftovers");
+  if (!existsSync(dir)) return;
+  const names = new Set([...REBUILDABLE, ...repoRebuildable(c.repo)]);
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter(e => !e.isDirectory()).map(e => relative(dir, join(e.parentPath, e.name)));
+  // the first part of a path is the task the merge set it aside for
+  const rebuildable = (f: string) => f.split("/").slice(1).some(p => names.has(p));
+  const kept = files.filter(f => !rebuildable(f));
+  for (const f of files) if (rebuildable(f)) rmSync(join(dir, f), { force: true });
+  pruneEmpty(dir);
+  const deleted = files.length - kept.length;
+  if (deleted > 0) out(`leftovers: deleted ${deleted} file${deleted === 1 ? "" : "s"} of build output that merges set aside\n`);
+  if (kept.length > 0) out(`leftovers: kept ${kept.length} that ${kept.length === 1 ? "isn't" : "aren't"} rebuildable, for you to look at: ${kept.slice(0, 5).map(f => join(dir, f)).join(", ")}${kept.length > 5 ? ", …" : ""}\n`);
+}
+
+// Removes the empty folders under dir, and dir itself if it ends up empty.
+function pruneEmpty(dir: string): boolean {
+  for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) pruneEmpty(join(dir, e.name));
+  if (readdirSync(dir).length > 0) return false;
+  rmdirSync(dir);
+  return true;
+}
+
+const LOCKFILE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?|deno\.lock|Cargo\.lock|go\.sum|poetry\.lock|uv\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|mix\.lock|flake\.lock)$/;
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+// The integration worktree was clean before the merge, and the merge staged all it brings, so a
+// file untracked and not ignored now is one the old .gitignore hid and the merged one doesn't:
+// output an earlier build left there (dist/, say). It would fail the check (a formatter reads
+// it) or block the merge as the check's own change, so it goes to .bfw/<run>/leftovers/<task>/.
+function setAsideLeftovers(c: Ctx, t: Task, into: string): void {
+  const stray = git(into, "ls-files", "--others", "--exclude-standard", "-z").out.split("\0").filter(Boolean);
+  if (stray.length === 0) return;
+  const aside = join(c.dir, "leftovers", t.id);
+  for (const f of stray) {
+    mkdirSync(dirname(join(aside, f)), { recursive: true });
+    renameSync(join(into, f), join(aside, f));
+  }
+  out(`${t.id}: set aside ${stray.length} file${stray.length === 1 ? "" : "s"} an earlier build left in the integration worktree, which its .gitignore no longer hides, in ${aside}: ${stray.slice(0, 5).join(", ")}${stray.length > 5 ? ", …" : ""}\n`);
+}
+
 // Runs a shell command in its own process group, and stops the group when the command ends or
 // times out: servers a check starts (wrangler, a browser) don't outlive it, and the call doesn't
 // wait for them to let go of its output.
@@ -1250,7 +1325,7 @@ function tailOf(r: { stdout?: string | null; stderr?: string | null }): string {
   return `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n").slice(-5).join(" / ");
 }
 
-function briefFor(board: Board, t: Task, branch: string, template = BRIEF): string {
+function briefFor(board: Board, t: Task, branch: string, template: string, here: string): string {
   const list = (xs: string[]) => (xs.length ? xs.map(x => `- ${x}`).join("\n") : "- (none)");
   const fill: Record<string, string> = {
     ID: t.id,
@@ -1263,6 +1338,7 @@ function briefFor(board: Board, t: Task, branch: string, template = BRIEF): stri
     FILES: t.files.map(f => `\`${f}\``).join(", "),
     DONE_CHECK: t.done_check,
     BASE: `bfw/${board.run}/main`,
+    WORKING_HERE: here === "" ? "" : `## Working in this repo\n\nFrom the repo's BRUTE_FORCE_WALL.md:\n\n${here}\n`,
   };
   return readFileSync(template, "utf8").replace(/\{\{([A-Z_]+)\}\}/g, (m, k: string) => fill[k] ?? m);
 }

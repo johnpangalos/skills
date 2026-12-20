@@ -23,6 +23,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, type Dirent, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { REBUILDABLE, repoRebuildable } from "./rebuildable.ts";
 
 const KINDS: Record<string, string[]> = {
   process: ["pid"],
@@ -40,9 +41,6 @@ const ORDER = Object.keys(KINDS);
 const FLAGS = new Set(["apply", "include-remote", "json", "help"]);
 const DONE = new Set(["released", "gone"]);
 const MARKER = ".bfw-owned";
-// Ignored folders and files that a build or install recreates, matched by name anywhere in a
-// worktree. A repo adds its own under "## Rebuildable" in BRUTE_FORCE_WALL.md.
-const REBUILDABLE = ["node_modules", "dist", "build", "out", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".gradle", "coverage", ".DS_Store", ".cc-writes"];
 
 type Rec = { id: string; kind: string; state: string; reason?: string; error?: string; [field: string]: unknown };
 type Event = { op: "plan" | "state" | "update"; id: string; at: string; kind?: string; state?: string; reason?: string; fields?: Record<string, unknown> };
@@ -804,15 +802,6 @@ function filesUnder(dir: string): string[] {
     .map(e => relative(dir, join(e.parentPath, e.name)));
 }
 
-// The list items under "## Rebuildable" in the main checkout's BRUTE_FORCE_WALL.md (not the
-// worktree's, which the worker could edit): lines that start with "- `name`". A name in prose
-// doesn't count, so "never list `.env`" can't make .env deletable.
-function repoRebuildable(repo: string): string[] {
-  const file = join(repo, "BRUTE_FORCE_WALL.md");
-  if (!existsSync(file)) return [];
-  const section = /^## Rebuildable[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(readFileSync(file, "utf8"))?.[1] ?? "";
-  return [...section.matchAll(/^[ \t]*[-*][ \t]+`([^`/\s][^`\s]*?)\/?`/gm)].map(m => m[1]!).filter(n => !n.includes("/"));
-}
 
 function dirty(path: string): boolean {
   const c = git(path, "status", "--porcelain");

@@ -2029,3 +2029,129 @@ test("W7 a check that ignores SIGTERM is killed when its time runs out", () => {
   const pid = Number(readFileSync(pidFile, "utf8"));
   assert.ok(!isAlive(pid), `the check's ${pid} outlived the timeout`);
 });
+
+test("W9 files an earlier build left in the integration worktree, which a task's .gitignore stops hiding, are set aside instead of failing its merge", () => {
+  const s = runReady();
+  writeFileSync(join(s.integration, ".gitignore"), ".bfw/\ndist/\n");
+  s.ok(["commit", "--message", "ignore dist"]);
+  mkdirSync(join(s.integration, "dist", "sub"), { recursive: true });
+  writeFileSync(join(s.integration, "dist", "sub", "old.js"), "built\n");
+  writeFileSync(join(s.fakes, "a.sh"), `printf '.bfw/\\n' > .gitignore; mkdir -p a; echo ok > a/done.txt\n`);
+  s.mode("a", "script");
+  // the check fails on any untracked file, as prettier --check . fails on a stray build
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), files: ["a/**", ".gitignore"], done_check: `test -f a/done.txt && test -z "$(git ls-files --others --exclude-standard)"` }] }));
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.equal(s.task("a").state, "merged");
+  assert.ok(!existsSync(join(s.integration, "dist", "sub", "old.js")), "the leftover left the integration worktree");
+  const aside = join(s.dir, "leftovers", "a", "dist", "sub", "old.js");
+  assert.equal(readFileSync(aside, "utf8"), "built\n", "set aside, not deleted");
+  assert.match(r.out, /set aside 1 file[\s\S]*dist\/sub\/old\.js/);
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+});
+
+test("W10 the reviewer's diff leaves out lockfiles, and says which changed", () => {
+  const s = runReady();
+  writeFileSync(join(s.fakes, "a.sh"), `mkdir -p a/sub; echo ok > a/done.txt; echo LOCKMARKER > pnpm-lock.yaml; echo LOCKMARKER > a/sub/yarn.lock; echo CODEMARKER > a/code.ts\n`);
+  s.mode("a", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), files: ["a/**", "pnpm-lock.yaml"] }] }));
+  assert.equal(drive(s).code, 0);
+  const prompt = callsLog(s).split("You review task a")[1] ?? "";
+  assert.match(prompt, /CODEMARKER/);
+  assert.doesNotMatch(prompt, /LOCKMARKER/);
+  assert.match(prompt, /Lockfiles left out of this diff: (pnpm-lock\.yaml, a\/sub\/yarn\.lock|a\/sub\/yarn\.lock, pnpm-lock\.yaml)/);
+});
+
+test("W11 status and the run's summary split the cost between workers and reviewers", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  assert.equal(drive(s).code, 0);
+  const b = s.board();
+  assert.equal(b.cost_usd, 0.12);
+  assert.equal(b.review_usd, 0.02);
+  assert.equal(s.task("a").review_usd, 0.01);
+  const st = spawnSync(process.execPath, [BOARD, "status", "--dir", s.dir], { encoding: "utf8" });
+  assert.match(st.stdout, /run r1: \$0\.12 \(workers \$0\.10, reviewers \$0\.02\)/);
+  s.ok(["finish-run"]);
+  assert.match(readFileSync(join(s.dir, "SUMMARY.md"), "utf8"), /Cost: \$0\.12 \(workers \$0\.1, reviewers \$0\.02\)/);
+});
+
+test("W12 the worker's brief carries the Working here section of the integration branch's BRUTE_FORCE_WALL.md, and only that", () => {
+  const s = runReady();
+  writeFileSync(join(s.integration, "BRUTE_FORCE_WALL.md"), "# bfw\n\n## Kind\n\nKINDMARK\n\n## Working here\n\n- One test file: `make t FILE=...`.\n- In the sandbox, the tool needs `TOOL_HOME=$TMPDIR/tool`.\n\n## Routing\n\nROUTEMARK\n");
+  s.ok(["commit", "--message", "notes"]);
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  assert.equal(drive(s).code, 0);
+  const brief = callsLog(s).split("-- # Your task: a (a)")[1]?.split("You review task")[0] ?? "";
+  assert.match(brief, /## Working in this repo[\s\S]*make t FILE=[\s\S]*TOOL_HOME=\$TMPDIR\/tool/);
+  assert.doesNotMatch(brief, /KINDMARK|ROUTEMARK/);
+});
+
+test("W12 with no BRUTE_FORCE_WALL.md, or no Working here section, the brief has no such section", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  assert.equal(drive(s).code, 0);
+  assert.doesNotMatch(callsLog(s), /Working in this repo|\{\{WORKING_HERE\}\}/);
+});
+
+test("W13 a merge that changes files an earlier merged task owns reruns that task's done check too, and blocks if it now fails", () => {
+  const s = runReady();
+  const aCheck = `echo run >> "$BFW_FAKE_DIR/a-checks"; grep -q ok a/done.txt`;
+  writeFileSync(join(s.fakes, "b.sh"), `mkdir -p b; echo ok > b/done.txt; echo note > a/extra.txt\n`);
+  writeFileSync(join(s.fakes, "c.sh"), `mkdir -p c; echo ok > c/done.txt; echo bad > a/done.txt\n`);
+  s.mode("b", "script");
+  s.mode("c", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), done_check: aCheck }, { ...runTask("b", ["a"]), files: ["b/**", "a/extra.txt"] }, { ...runTask("c", ["b"]), files: ["c/**", "a/done.txt"] }] }));
+  const r = driveUntil(s, () => s.task("c").state === "blocked");
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("b").state, "merged", "b changed a's files without breaking a's check");
+  assert.equal(s.task("c").state, "blocked");
+  assert.equal(s.task("c").blocked_at, "merge");
+  assert.match(s.task("c").reason, /a\/done\.txt[\s\S]*\ba\b[\s\S]*done_check/);
+  const runs = readFileSync(join(s.fakes, "a-checks"), "utf8").trim().split("\n").length;
+  assert.equal(runs, 3, "a's check ran at a's merge, b's and c's");
+  assert.equal(readFileSync(join(s.integration, "a", "done.txt"), "utf8"), "ok\n", "c's change didn't merge");
+});
+
+test("W14 the reviewer is told that editing content, data or fixtures to make a check pass is a failure, and its prompt is kept beside its log", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  assert.equal(drive(s).code, 0);
+  assert.match(callsLog(s), /You review task a\b[\s\S]*?content, data or test fixtures changed to make a check pass/);
+  const kept = readFileSync(join(s.dir, "workers", "a.review0.prompt.md"), "utf8");
+  assert.match(kept, /^You review task a\b/);
+  assert.match(kept, /\+\+\+ b\/a\/done\.txt/);
+});
+
+test("W15 finish-run deletes the build output merges set aside, and keeps and names what isn't rebuildable", () => {
+  const s = runReady();
+  writeFileSync(join(s.integration, ".gitignore"), ".bfw/\ndist/\nnotes.txt\n");
+  s.ok(["commit", "--message", "ignore dist"]);
+  mkdirSync(join(s.integration, "dist", "sub"), { recursive: true });
+  writeFileSync(join(s.integration, "dist", "sub", "old.js"), "built\n");
+  writeFileSync(join(s.integration, "notes.txt"), "mine\n");
+  writeFileSync(join(s.fakes, "a.sh"), `printf '.bfw/\\n' > .gitignore; mkdir -p a; echo ok > a/done.txt\n`);
+  s.mode("a", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), files: ["a/**", ".gitignore"] }] }));
+  assert.equal(drive(s).code, 0);
+  const aside = join(s.dir, "leftovers", "a");
+  assert.ok(existsSync(join(aside, "dist", "sub", "old.js")) && existsSync(join(aside, "notes.txt")));
+  const r = s.run(["finish-run"]);
+  assert.ok(!existsSync(join(aside, "dist")), "rebuildable output deleted");
+  assert.equal(readFileSync(join(aside, "notes.txt"), "utf8"), "mine\n", "the rest kept");
+  assert.match(r.out, /deleted 1 file[\s\S]*kept[\s\S]*leftovers\/a\/notes\.txt/);
+});
+
+test("W15 finish-run removes the leftovers folder when all of it is rebuildable", () => {
+  const s = runReady();
+  writeFileSync(join(s.integration, ".gitignore"), ".bfw/\ndist/\n");
+  s.ok(["commit", "--message", "ignore dist"]);
+  mkdirSync(join(s.integration, "dist"), { recursive: true });
+  writeFileSync(join(s.integration, "dist", "old.js"), "built\n");
+  writeFileSync(join(s.fakes, "a.sh"), `printf '.bfw/\\n' > .gitignore; mkdir -p a; echo ok > a/done.txt\n`);
+  s.mode("a", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), files: ["a/**", ".gitignore"] }] }));
+  assert.equal(drive(s).code, 0);
+  s.run(["finish-run"]);
+  assert.ok(!existsSync(join(s.dir, "leftovers")));
+});

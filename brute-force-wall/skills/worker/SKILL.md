@@ -35,6 +35,8 @@ files, prove it with the done check, and report honestly.
 4. Your report's `verified_sha` is the commit you just checked (`git rev-parse HEAD`). Only
    that exact commit merges, so if you change anything, commit and check again.
 5. Stop every process you started: servers, watchers, background jobs. List any you couldn't.
+   Locally, the driver stops what you leave when your task finishes, so don't spend turns on
+   one the sandbox won't let you see or stop.
 
 ## When the task is too big
 

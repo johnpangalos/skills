@@ -25,6 +25,7 @@ The task is done when this command passes, run from the worktree's root:
 
     {{DONE_CHECK}}
 
+{{WORKING_HERE}}
 ## Rules
 
 - Commit as you go, on this branch only. Never push, merge, rebase or switch branches; a
@@ -37,7 +38,8 @@ The task is done when this command passes, run from the worktree's root:
   fail on other tasks' acceptance tests, which pass once those tasks merge: leave those, and
   say so in your report.
 - Stop every process you started (servers, watchers) before you report, and list any you
-  couldn't stop.
+  couldn't stop. Don't spend turns on one the sandbox won't let you see or stop: list it, and
+  the driver stops it when your task finishes.
 - If the task is too big to finish and check in one go, stop early and report `blocked` with
   a summary that starts `too big:`, says why, and says how you would split it. Don't push on
   or split it yourself: the lead decides whether to do it itself or give it to a stronger

@@ -329,3 +329,28 @@ test("B7 unknown op, missing --dir, and help", () => {
   assert.equal(r.status, 1);
   assert.match(spawnSync(process.execPath, [CLI, "--help"], { encoding: "utf8" }).stdout, /move/);
 });
+
+test("B20 cost takes kind review, counted apart for workers and reviewers; another kind is refused", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("a")] });
+  s.ok("cost", { id: "a", usd: 0.3 });
+  s.ok("cost", { id: "a", usd: 0.1, kind: "review" });
+  const b = s.board();
+  assert.equal(b.cost_usd, 0.4);
+  assert.equal(b.review_usd, 0.1);
+  assert.equal(b.tasks[0].cost_usd, 0.4);
+  assert.equal(b.tasks[0].review_usd, 0.1);
+  assert.equal(s.op("cost", { id: "a", usd: 0.1, kind: "lead" }).code, 1);
+  assert.equal(s.board().cost_usd, 0.4);
+  assert.match(s.ok("status").out, /^run r1: \$0\.40 \(workers \$0\.30, reviewers \$0\.10\) of \$10/);
+});
+
+test("B21 status shows each task's review cost on its row", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("a"), task("b")] });
+  s.ok("cost", { id: "a", usd: 0.3 });
+  s.ok("cost", { id: "a", usd: 0.1, kind: "review" });
+  const rows = s.ok("status").out.split("\n");
+  assert.match(rows.find(l => l.startsWith("a "))!, /\$ {2}0\.40 \(review \$0\.10\)/);
+  assert.doesNotMatch(rows.find(l => l.startsWith("b "))!, /review/);
+});

@@ -24,7 +24,8 @@ export type Task = {
   state: State;
   rounds: number;
   attempts?: number; // times it went back to todo for a fresh worker (the driver's retry)
-  cost_usd: number;
+  cost_usd: number; // all of it, its reviews' included
+  review_usd?: number; // what its reviews cost, of cost_usd
   parent?: string;
   worker?: string;
   started_at?: string; // when it last went to running: a start that dies before its worker is found by it
@@ -46,6 +47,7 @@ export type Board = {
   concurrency: number;
   paused: boolean;
   cost_usd: number;
+  review_usd?: number; // what reviews cost, of cost_usd
   tasks: Task[];
 };
 
@@ -86,7 +88,8 @@ const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdi
                            with move first, then starts the worker)
   report  {id, text}       read a worker's \`\`\`bfw-report block and move the task by it
                            (a subagent task's done needs no sha and finishes it: nothing to merge)
-  cost    {id, usd}        add to the task's and the run's cost
+  cost    {id, usd, kind?} add to the task's and the run's cost; kind "review" counts it as a
+                           review's too, so status splits workers from reviewers
   pause | resume | budget {usd}
   next                     the todo tasks that can start now
   show                     the board as JSON
@@ -195,8 +198,13 @@ const OPS: Record<string, Op> = {
     const board = need(b);
     const t = find(board, input.id);
     const usd = money(input.usd, "usd");
+    if (input.kind !== undefined && input.kind !== "review") throw new Fail(`kind must be "review", or left out for a worker's cost`);
     t.cost_usd = round(t.cost_usd + usd);
     board.cost_usd = round(board.cost_usd + usd);
+    if (input.kind === "review") {
+      t.review_usd = round((t.review_usd ?? 0) + usd);
+      board.review_usd = round((board.review_usd ?? 0) + usd);
+    }
     return { board, out: `${t.id}: $${t.cost_usd}; run: $${board.cost_usd}\n` };
   },
 
@@ -236,9 +244,10 @@ const OPS: Record<string, Op> = {
 
   status(b) {
     const board = need(b);
-    const rows = board.tasks.map(t => `${t.id.padEnd(16)} ${t.state.padEnd(8)} ${t.backend.padEnd(9)} r${t.rounds} $${t.cost_usd.toFixed(2).padStart(6)}  ${t.title.slice(0, 60)}${t.reason ? `  (${t.reason.slice(0, 80)})` : ""}`);
+    const rows = board.tasks.map(t => `${t.id.padEnd(16)} ${t.state.padEnd(8)} ${t.backend.padEnd(9)} r${t.rounds} $${t.cost_usd.toFixed(2).padStart(6)}${t.review_usd === undefined ? "" : ` (review $${t.review_usd.toFixed(2)})`}  ${t.title.slice(0, 60)}${t.reason ? `  (${t.reason.slice(0, 80)})` : ""}`);
     const budget = board.budget_usd === undefined ? "no budget" : `of $${board.budget_usd}`;
-    return { out: `run ${board.run}: $${board.cost_usd.toFixed(2)} ${budget}${board.paused ? ", paused" : ""}\n${rows.join("\n")}\n` };
+    const split = board.review_usd === undefined ? "" : ` (workers $${(board.cost_usd - board.review_usd).toFixed(2)}, reviewers $${board.review_usd.toFixed(2)})`;
+    return { out: `run ${board.run}: $${board.cost_usd.toFixed(2)}${split} ${budget}${board.paused ? ", paused" : ""}\n${rows.join("\n")}\n` };
   },
 };
 

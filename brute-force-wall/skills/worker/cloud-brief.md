@@ -33,6 +33,7 @@ The task is done when this command passes, run from the repo's root:
 
     {{DONE_CHECK}}
 
+{{WORKING_HERE}}
 ## Rules
 
 - Commit as you go, on `{{BRANCH}}` only. Push only that branch, never with `--force`. Never

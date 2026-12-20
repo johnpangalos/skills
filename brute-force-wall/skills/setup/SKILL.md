@@ -25,9 +25,9 @@ and list it in the report.
 | `settings.local.json` | merged into `.claude/settings.local.json` | Runs the driver and the ledger outside the sandbox (`sandbox.excludedCommands`), so a lead can create worktrees with the sandbox on, unattended too. `{{SCRIPTS}}` is the absolute path of this plugin's `scripts/` folder, two levels above this skill's base directory. The path, not a wildcard: a worker could write a script a wildcard matches. A session in a worker's worktree picks the file up too, so both scripts refuse to run for a worker (it carries `BFW_TASK` and works under `.bfw/`). The path holds the plugin's version, so run setup again after updating the plugin. |
 | `verify/SKILL.md` | `.claude/skills/verify/SKILL.md` | How to install, start and seed the app from a fresh clone with no screen, exercise a change, try one input that should fail, and keep the output. |
 | `REVIEW.md` | `REVIEW.md` | What the reviewer counts as a failure, the evidence it needs, the patterns that recur here, what CI already checks, and a cap of 5 nits. |
-| `BRUTE_FORCE_WALL.md` | `BRUTE_FORCE_WALL.md` | What holds for every run here: the checks, what must run on this machine and what can run in the cloud, the protected paths, the standing criteria. |
+| `BRUTE_FORCE_WALL.md` | `BRUTE_FORCE_WALL.md` | What holds for every run here: the checks; under Working here, the repo's language, tools and settings, what its checks need in the sandbox, and what runs learned (every worker's brief carries that section); what must run on this machine and what can run in the cloud; the protected paths; the standing criteria. |
 | `cloud-setup.sh` | `scripts/cloud-setup.sh` | The cloud environment's setup script: installs dependencies, holds no secrets. |
-| `sandbox-browser.ts` | merged into the base `test` the repo's Playwright tests import | Only where checks drive Chromium with Playwright. Inside Claude Code's macOS sandbox Chromium dies at launch; this gives each test its own single-process browser there, so a worker runs its own browser checks. Outside the sandbox nothing changes, and it is the same Chromium, so screenshots still match. |
+| `sandbox-browser.ts` | merged into the base `test` the repo's Playwright tests import | Optional: only where checks drive Chromium with Playwright, which dies at launch inside Claude Code's macOS sandbox. It gives each test its own single-process browser there; outside the sandbox nothing changes. |
 
 **Merge, never overwrite.** Into an existing `.claude/settings.json`, add the allow and deny
 rules and the Stop hook beside what is there; into `.claude/settings.local.json`, the two
@@ -47,7 +47,7 @@ excluded commands. Keep every existing rule, hook and entry, and drop exact dupl
   existing file the merged content, and wait for them to say it is done. Without
   `settings.local.json` every driver call needs the user's approval outside the sandbox. The template is
   written as prettier writes JSON; if the repo's formatter still wants a change, put its
-  command (such as `pnpm exec prettier --write .claude/settings.json`) in the same step.
+  command on that file in the same step.
 
 ## Steps
 
@@ -57,19 +57,23 @@ excluded commands. Keep every existing rule, hook and entry, and drop exact dupl
    2 minutes. If the tree fails it, stop and report: the hook would trap every session. If one
    of the repo's own checks already fails on the base, leave it out of `check.sh` and name it
    in the report, rather than stopping.
-   Run it inside the sandbox too, as a worker will. Two known fixes: a tool that writes its
-   config under `~/Library/Preferences` (wrangler) gets `XDG_CONFIG_HOME="$TMPDIR/xdg"` in the
-   command; Playwright's Chromium needs `sandbox-browser.ts`.
+   Run it inside the sandbox too, as a worker will, and the slower checks a task's done check
+   may use (a browser test, a dev server). Fix what fails only there in the command or the
+   repo, not in the sandbox's settings: a tool that writes outside the repo and `$TMPDIR` is
+   pointed into `$TMPDIR` by its own setting or environment variable, and Playwright's
+   Chromium takes `sandbox-browser.ts`. Write each fix as a line under Working here.
 3. Install the hook and merge both settings files. Add `.bfw/` to `.gitignore`: a run keeps
    its board, ledger, worker streams and worktrees there, and the driver refuses a repo that
-   would track them. Add `.bfw/` as well to the ignores of every tool that walks the tree
-   without reading `.gitignore`: the linter (eslint's `ignores`), the test runner (vitest's or
-   jest's `exclude`), the typechecker's `exclude`. The run's worktrees are nested checkouts
-   under `.bfw/`; without this the lead's own `check.sh` picks up their files and fails. Check `git check-ignore -q .claude/settings.local.json`, and add it too
+   would track them. Add `.bfw/` as well to the ignores of every tool `check.sh` runs that
+   walks the tree without reading `.gitignore` (linters, test runners and typecheckers often
+   don't). The run's worktrees are nested checkouts under `.bfw/`; without this the lead's own
+   `check.sh` picks up their files and fails. Check `git check-ignore -q .claude/settings.local.json`, and add it too
    if it isn't ignored: it holds this machine's paths.
 4. Write the verify skill. Run its steps once from a clean checkout (`git worktree add` into
    `$TMPDIR`). Note what was slow or flaky, then remove the worktree.
-5. Write `REVIEW.md` and `BRUTE_FORCE_WALL.md`. For the cloud routing, note what needs secrets,
+5. Write `REVIEW.md` and `BRUTE_FORCE_WALL.md`. Under Working here, put what this repo's
+   own files and step 2 taught you: the language and tools, how to run one test, the fixes the
+   sandbox needed. For the cloud routing, note what needs secrets,
    a simulator, a local database or a browser. Under Rebuildable, list the folders in
    `.gitignore` that a build or install recreates and that the default list (in the template)
    lacks, such as a generated-code folder. Never list what holds work or secrets: `.env`, a

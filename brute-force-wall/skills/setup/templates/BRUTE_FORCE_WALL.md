@@ -13,6 +13,15 @@ CLAUDE.md; a run that learns something new adds a line. -->
 - Full, before a task's PR and on the integration branch: {{FULL}}
 - Run it: the `verify` skill (`.claude/skills/verify/SKILL.md`).
 
+## Working here
+
+What a worker needs to know to work in this repo, one line each: the language, package manager
+and frameworks; how to run one test; the settings and config that trip agents up; what a check
+needs to run inside Claude Code's sandbox; and what earlier runs learned. The driver puts this
+section into every worker's brief, so keep it short and true of every task.
+
+{{WORKING_HERE}}
+
 ## Routing
 
 - Needs this machine (secrets in `.env`, a simulator, a local database, a browser): {{LOCAL_ONLY}}
