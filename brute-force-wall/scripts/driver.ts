@@ -28,8 +28,8 @@
 //                                             integration branch: merged, and released
 //   node driver.ts drop <task> --reason <why> --dir …   retire a todo task: it fails, with why
 //   node driver.ts gate --dir …               scripts/check.sh on the integration worktree
-//   node driver.ts runners start --count <n> [--slots <s>] --dir …   cloud runners: sessions that
-//                                             each run tasks as fresh workers on their own machine
+//   node driver.ts runners start --count <n> --dir …   cloud runners: sessions that each run one
+//                                             task at a time as a fresh worker on its own machine
 //   node driver.ts runners attach <name> --session <id> --dir …   record a runner started by hand
 //   node driver.ts runners --dir …            each runner, its session and its tasks
 //
@@ -93,11 +93,10 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
                                   .bfw/<run>/scratch/<name>, to build or measure another version;
                                   \`scratch <name> remove\` deletes it; finish-run deletes them all
   attach <task> --session <id>    record the cloud session started for a cloud task
-  runners start --count <n> [--slots <s>]
-                                  start n cloud runners, each running up to s runner tasks at a time
-                                  (default 1) as fresh workers on its own machine: one session start
-                                  to approve per runner, not per task; run then drives runner tasks
-                                  like local ones
+  runners start --count <n>       start n cloud runners, each running one runner task at a time as
+                                  a fresh worker on its own machine, so no two workers share a CPU:
+                                  one session start to approve per runner, not per task; run then
+                                  drives runner tasks like local ones
   runners attach <name> --session <id>
                                   record the cloud session started by hand for a runner
   runners                         each runner, its session and the tasks it has
@@ -927,7 +926,8 @@ function launchCloud(c: Ctx, t: Task, prompt: string): { session: string } | { w
 // on bfw/<run>/runners, which only the driver writes: .bfw/runner.ts and runners.json, and an
 // assignment per task under queue/<runner>/. finish-run deletes it, and the runners then stop.
 
-type Runners = { names: string[]; slots: number; sessions: Record<string, string> };
+// One task at a time on each: a worker has its runner's whole machine (a Rust build needs it).
+type Runners = { names: string[]; sessions: Record<string, string> };
 
 // The commands a runner session runs: allowed, it asks the user nothing while the run goes on.
 const RUNNER_RULES = ["Bash(git restore --source=refs/bfw/runners *)", "Bash(node .bfw/runner.ts *)"];
@@ -960,11 +960,10 @@ function runners(c: Ctx, pos: string[]): number {
 
 function runnersStart(c: Ctx): number {
   needBoard(c);
+  if (c.flags.slots !== undefined) throw new Fail("a runner runs one task at a time, so each worker has a machine to itself: for more at once, start more runners");
   if (readRunners(c) !== undefined) throw new Fail("this run's runners are started already: driver runners shows them");
   const count = Number(c.flags.count ?? "");
-  const slots = Number(c.flags.slots ?? 1);
   if (!Number.isInteger(count) || count < 1 || count > 20) throw new Fail("--count takes the number of runners, 1 to 20");
-  if (!Number.isInteger(slots) || slots < 1 || slots > 8) throw new Fail("--slots takes the number of tasks a runner runs at once, 1 to 8");
   if (git(c.repo, "remote", "get-url", "origin").code !== 0) throw new Fail("runners need an origin remote to share branches through");
   const branch = `bfw/${c.run}/runners`;
   if (git(c.repo, "ls-remote", "--exit-code", "origin", `refs/heads/${branch}`).code === 0) throw new Fail(`${branch} already exists on origin`);
@@ -974,9 +973,9 @@ function runnersStart(c: Ctx): number {
   if (p !== undefined) throw new Fail(p);
   const names = Array.from({ length: count }, (_, i) => `r${i + 1}`);
   const rec = ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", branch);
-  writeQueue(c, { ".bfw/runner.ts": readFileSync(RUNNER, "utf8"), "runners.json": `${JSON.stringify({ run: c.run, names, slots }, null, 2)}\n` });
+  writeQueue(c, { ".bfw/runner.ts": readFileSync(RUNNER, "utf8"), "runners.json": `${JSON.stringify({ run: c.run, names }, null, 2)}\n` });
   ledger(c, "live", rec);
-  saveRunners(c, { names, slots, sessions: {} });
+  saveRunners(c, { names, sessions: {} });
   out(`${branch} on origin holds the runners' queue\n`);
   mkdirSync(join(c.dir, "briefs"), { recursive: true });
   const here = workingHere(c);
@@ -1016,20 +1015,20 @@ function recordRunner(c: Ctx, name: string, session: string): void {
   saveRunners(c, r);
 }
 
-// The runner with the most room, if any has a slot free.
+// A runner with no task running, if any.
 function freeRunner(c: Ctx): string | undefined {
   const r = readRunners(c);
   if (r === undefined) return undefined;
   const board = needBoard(c);
   const load = (n: string) => board.tasks.filter(t => t.state === "running" && t.worker === `runner:${n}`).length;
-  return r.names.filter(n => load(n) < r.slots).sort((a, b) => load(a) - load(b))[0];
+  return r.names.find(n => load(n) === 0);
 }
 
 function startRunner(c: Ctx, board: Board, t: Task, branch: string): number {
   const r = readRunners(c);
   if (r === undefined) throw new Fail(`${t.id} is a runner task, and this run has no runners: start them with driver runners start --count <n>`);
   const name = freeRunner(c);
-  if (name === undefined) throw new Fail(`every runner is busy (${r.slots} task${r.slots > 1 ? "s" : ""} each)`);
+  if (name === undefined) throw new Fail(`every runner is busy (one task each, so each worker has its own machine)`);
   if (git(c.repo, "ls-remote", "--exit-code", "origin", `refs/heads/${branch}`).code === 0) throw new Fail(`branch ${branch} already exists on origin`);
   const problem = integrationProblem(c);
   if (problem !== undefined) throw new Fail(problem);

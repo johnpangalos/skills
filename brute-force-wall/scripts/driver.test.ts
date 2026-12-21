@@ -943,7 +943,8 @@ test("R1 runners start puts the runner script and its queue on origin, writes ea
   assert.match(r.out, /runners attach r1 --session/);
   assert.match(r.out, /runners attach r2 --session/);
   assert.equal(onOrigin(s, "bfw/r1/runners", ".bfw/runner.ts"), readFileSync(RUNNER, "utf8"));
-  assert.deepEqual(JSON.parse(onOrigin(s, "bfw/r1/runners", "runners.json")!), { run: "r1", names: ["r1", "r2"], slots: 1 });
+  assert.deepEqual(JSON.parse(onOrigin(s, "bfw/r1/runners", "runners.json")!), { run: "r1", names: ["r1", "r2"] });
+  assert.match(s.run(["runners", "start", "--count", "1", "--slots", "2"]).err, /one task at a time/);
   assert.ok(remoteHas(s, "bfw/r1/main"), "the integration branch is on origin for the runners");
   const brief = readFileSync(join(s.dir, "briefs", "runner-r2.md"), "utf8");
   assert.match(brief, /node \.bfw\/runner\.ts --run r1 --name r2 --for 540/);
@@ -961,7 +962,7 @@ test("R1 runners start puts the runner script and its queue on origin, writes ea
   assert.match(status, /^r2\t\(no session attached\)\tidle$/m);
 });
 
-test("R2 a runner task goes to a runner with a free slot, as an assignment on the queue; none free, or no runners, and it waits", () => {
+test("R2 a runner task goes to an idle runner, one task each, as an assignment on the queue; none idle, or no runners, and it waits", () => {
   const s = withOrigin();
   s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a"), runnerTask("b"), runnerTask("c")] }));
   const none = s.run(["start", "a"]);
