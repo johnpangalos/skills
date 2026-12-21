@@ -1831,26 +1831,29 @@ const isAlive = (pid: number) => {
   }
 };
 
-test("W1 the spec's install runs in each task's worktree before its worker, and in the integration worktree before each merge's check", () => {
+test("W1 the spec's install runs in the integration worktree at init, in each task's worktree before its worker, and in the integration worktree before each merge's check", () => {
   const s = runReady({ install: `pwd >> "$BFW_FAKE_DIR/install.log"` });
   s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
   const r = drive(s);
   assert.equal(r.code, 0, r.err + r.out);
   const log = readFileSync(join(s.fakes, "install.log"), "utf8").split("\n").filter(Boolean);
-  assert.deepEqual(log, [join(s.dir, "worktrees", "a"), s.integration]);
+  assert.deepEqual(log, [s.integration, join(s.dir, "worktrees", "a"), s.integration]);
 });
 
 test("W1 an install that fails stops the task: before its worker it fails, before a merge it blocks, and the integration worktree stays clean", () => {
   const bad = setUp();
   assert.equal(bad.run(["init", "--run", "r1", "--base", "main"], runSpec({ install: " " })).code, 1, "an empty install is refused");
-  const s = runReady({ install: `case "$PWD" in *_integration) echo no lockfile; exit 7;; esac; [ -f "$BFW_FAKE_DIR/noinstall" ] && exit 9; exit 0` });
+  // each install passes at init (no "ready" file yet), and fails as the test needs after
+  const s = runReady({ install: `[ -f "$BFW_FAKE_DIR/ready" ] || exit 0; case "$PWD" in *_integration) echo no lockfile; exit 7;; esac; [ -f "$BFW_FAKE_DIR/noinstall" ] && exit 9; exit 0` });
+  writeFileSync(join(s.fakes, "ready"), "");
   s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
   const r = driveUntil(s, () => s.task("a").state === "blocked" && s.task("b").state === "blocked");
   assert.equal(r.code, 2, r.err + r.out);
   assert.match(s.task("a").reason, /install failed[\s\S]*no lockfile/);
   assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
   assert.ok(!existsSync(join(s.integration, "a")), "nothing merged");
-  const t = runReady({ install: "exit 9" });
+  const t = runReady({ install: `[ -f "$BFW_FAKE_DIR/ready" ] || exit 0; exit 9` });
+  writeFileSync(join(t.fakes, "ready"), "");
   t.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
   const r2 = drive(t);
   assert.equal(r2.code, 2, r2.err + r2.out);
@@ -2248,4 +2251,15 @@ test("W19 scratch makes a throwaway checkout of the base, remove deletes it, and
   assert.ok(!existsSync(join(s.dir, "scratch")));
   assert.doesNotMatch(sh(s.repo, "git", "worktree", "list"), /scratch/);
   assert.match(r.out, /audit: nothing left behind/);
+});
+
+test("W20 init runs install in the integration worktree; when it fails, init says so and exits 1, the run set up", () => {
+  const s = setUp();
+  const r = s.run(["init", "--run", "r1", "--base", "main"], runSpec({ install: `pwd > "$BFW_FAKE_DIR/where"; echo no lockfile; exit 4` }));
+  assert.equal(r.code, 1);
+  assert.match(r.err, /the run is set up, but install failed in the integration worktree[\s\S]*no lockfile[\s\S]*each merge runs install again/);
+  assert.equal(readFileSync(join(s.fakes, "where"), "utf8").trim(), s.integration);
+  assert.ok(existsSync(join(s.dir, "board.json")) && existsSync(s.integration));
+  const ok = setUp();
+  assert.match(ok.ok(["init", "--run", "r1", "--base", "main"], runSpec({ install: "true" })).out, /installed in the integration worktree \(true\)/);
 });

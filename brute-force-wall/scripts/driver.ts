@@ -163,7 +163,18 @@ function init(c: Ctx): number {
   ledger(c, "live", w);
   copyInto(c, path, copies);
   writeFileSync(join(c.repo, ".bfw", "current"), `${c.run}\n`);
-  return out(`integration branch ${branch} at ${path}\n`);
+  out(`integration branch ${branch} at ${path}\n`);
+  // installed now, so the lead's own tests and builds there work before the first merge
+  const install = needBoard(c).install;
+  if (install !== undefined) {
+    const r = grouped(install, path, 900_000);
+    if (r.status !== 0) {
+      process.stderr.write(`the run is set up, but install failed in the integration worktree (${install}): ${tailOf(r)}\nFix it there and commit with driver commit; each merge runs install again before its check\n`);
+      return 1;
+    }
+    out(`installed in the integration worktree (${install})\n`);
+  }
+  return 0;
 }
 
 // A finished run's folder holds its conclusions (SUMMARY.md, the ledger): a new run of the same

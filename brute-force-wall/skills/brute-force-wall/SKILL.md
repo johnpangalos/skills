@@ -54,7 +54,8 @@ Plan with it; the driver puts that section into every worker's brief.
    "concurrency": 6, "install"}`. `budget_usd` is the board's: workers and reviewers.
    `lead_budget_usd` is yours, for your own planning, measuring and fixing; if the user split
    the money, use their split. `install` is the command that installs dependencies from the lockfile (such as
-   `npm ci` or `uv sync --locked`); the driver runs it in each task's worktree before its
+   `npm ci` or `uv sync --locked`); the driver runs it in the integration worktree at init, so
+   your own tests run there, in each task's worktree before its
    worker starts and in the integration worktree before each merge's check, since a task may
    change them. Leave it out only where nothing needs installing.
    A finished run's name can be used again: `D init` moves its folder to `.bfw/<run>.<n>`. It makes the
