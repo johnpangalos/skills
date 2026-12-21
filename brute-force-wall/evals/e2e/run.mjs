@@ -58,7 +58,7 @@ const task = (id, deps = []) => ({
   budget_usd: 0.5,
 })
 
-const init = D(['init', '--run', RUN, '--base', 'main'], JSON.stringify({ goal: 'three notes', done: ['each note holds its word'], out_of_scope: ['anything else'], budget_usd: 3, lead_budget_usd: 1, concurrency: 2 }))
+const init = D(['init', '--run', RUN, '--base', 'main'], JSON.stringify({ goal: 'three notes', done: ['each note holds its word'], out_of_scope: ['anything else'], budget_usd: 1, lead_budget_usd: 3, concurrency: 2 }))
 check('init', init.code === 0, init.err + init.out)
 const integration = join(dir, 'worktrees', '_integration')
 check('the integration worktree has the copied toolchain file', existsSync(join(integration, 'toolchain.txt')))
@@ -76,9 +76,9 @@ for (const id of ['a', 'b', 'c']) {
 }
 
 const lead = B('lead', { usd: 0.4 })
-check('B lead records the estimate', lead.status === 0 && /lead: ~\$0\.4 of \$1/.test(lead.stdout), lead.stderr + lead.stdout)
+check('B lead records the estimate', lead.status === 0 && /lead: ~\$0\.4 of \$3/.test(lead.stdout), lead.stderr + lead.stdout)
 const status = B('status').stdout
-check('status shows the lead line', /^lead: ~\$0\.40 \(its estimate\) of \$1$/m.test(status), status)
+check('status shows the lead line', /^lead: ~\$0\.40 \(its estimate\) of \$3$/m.test(status), status)
 
 const scratch = D(['scratch', 'base'])
 const base = join(dir, 'scratch', 'base')
@@ -95,7 +95,7 @@ check('the gate passes after the revert', gate.code === 0, gate.out)
 const finish = D(['finish-run', '--discard', 'e2e: graded'])
 const summary = existsSync(join(dir, 'SUMMARY.md')) ? readFileSync(join(dir, 'SUMMARY.md'), 'utf8') : ''
 check('SUMMARY.md says a was merged, then reverted, and why', /\*\*a\*\* \(local, merged, then reverted\): note a\n  reverted: e2e: measured no gain/.test(summary), summary)
-check("SUMMARY.md has the lead's estimate", /the lead's own, by its estimate: ~\$0\.4 of \$1/.test(summary), summary.split('\n').find(l => l.startsWith('Cost')))
+check("SUMMARY.md has the lead's estimate", /the lead's own, by its estimate: ~\$0\.4 of \$3/.test(summary), summary.split('\n').find(l => l.startsWith('Cost')))
 check('finish-run deleted the scratch checkout', /scratch: deleted 1 checkout\(s\): base/.test(finish.out) && !existsSync(join(dir, 'scratch')) && !git(repo, 'worktree', 'list').includes('scratch'), finish.out)
 check("finish-run's audit is clean", /audit: nothing left behind/.test(finish.out), finish.out.slice(-600))
 const audit = spawnSync(process.execPath, [ledger, 'audit', '--dir', dir], { cwd: repo, encoding: 'utf8', env })

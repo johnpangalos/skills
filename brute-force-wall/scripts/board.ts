@@ -77,6 +77,17 @@ const MOVES: Record<State, State[]> = {
 const ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const SHA = /^[0-9a-f]{7,40}$/;
 const REPORT = /```bfw-report[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
+// The lead's share of a run is expected to be the larger one: workers and reviewers run on Haiku
+// and cost cents a task, while the lead's planning, measuring and fixing run on its own model.
+// A split the other way is usually a mistake, so init says so (it doesn't refuse: the user may
+// have chosen it).
+function splitNote(board: Board): string {
+  if (board.budget_usd === undefined) return "";
+  if (board.lead_budget_usd === undefined) return `note: no lead_budget_usd. The lead usually costs more than the board ($${board.budget_usd}): ask the user for its share\n`;
+  if (board.lead_budget_usd >= board.budget_usd) return "";
+  return `note: the board's budget ($${board.budget_usd}) is more than the lead's ($${board.lead_budget_usd}). The lead usually costs most of a run (Haiku workers cost cents a task): split it the other way unless the user chose this\n`;
+}
+
 const PAUSE_AT = 0.8; // dispatch stops once this share of the run's budget is spent
 
 const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdin)
@@ -128,7 +139,7 @@ const OPS: Record<string, Op> = {
       if (typeof input.base !== "string" || !SHA.test(input.base)) throw new Fail("base must be a commit sha");
       board.base = input.base;
     }
-    return { board, out: `run ${board.run} started\n` };
+    return { board, out: `run ${board.run} started\n${splitNote(board)}` };
   },
 
   add(b, input) {

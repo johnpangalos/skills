@@ -400,8 +400,8 @@ test("B23 revert refuses a task that a running or merged task builds on", () => 
 
 test("B24 lead records the lead's own spend and budget, which status shows apart from the board's", () => {
   const s = setUp();
-  s.ok("init", { goal: "g", done: ["d"], out_of_scope: [], budget_usd: 70, lead_budget_usd: 10 });
-  assert.match(s.ok("status").out, /^run r1: \$0\.00 of \$70\nlead: ~\$0\.00 \(its estimate\) of \$10\n/);
+  s.ok("init", { goal: "g", done: ["d"], out_of_scope: [], budget_usd: 5, lead_budget_usd: 10 });
+  assert.match(s.ok("status").out, /^run r1: \$0\.00 of \$5\nlead: ~\$0\.00 \(its estimate\) of \$10\n/);
   assert.match(s.ok("lead", { usd: 4.5 }).out, /lead: ~\$4\.5 of \$10\n/);
   assert.match(s.ok("lead", { usd: 6 }).out, /~\$6 of \$10\n/, "an estimate replaces the last");
   assert.match(s.ok("lead", { usd: 10.2 }).out, /past the lead's budget: ask the user/);
@@ -413,4 +413,13 @@ test("B24 lead records the lead's own spend and budget, which status shows apart
 test("B24 status has no lead line when no lead budget or spend was given", () => {
   const s = started();
   assert.doesNotMatch(s.ok("status").out, /lead:/);
+});
+
+test("B25 init notes a split that gives the board more than the lead, or no lead share at all", () => {
+  const spec = { goal: "g", done: ["d"], out_of_scope: [] };
+  const flipped = setUp().ok("init", { ...spec, budget_usd: 70, lead_budget_usd: 10 }).out;
+  assert.match(flipped, /the board's budget \(\$70\) is more than the lead's \(\$10\)/);
+  assert.match(setUp().ok("init", { ...spec, budget_usd: 10 }).out, /no lead_budget_usd/);
+  assert.equal(setUp().ok("init", { ...spec, budget_usd: 10, lead_budget_usd: 70 }).out, "run r1 started\n");
+  assert.equal(setUp().ok("init", spec).out, "run r1 started\n", "no budgets, nothing to note");
 });

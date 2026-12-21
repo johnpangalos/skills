@@ -52,8 +52,13 @@ Plan with it; the driver puts that section into every worker's brief.
 2. **Spec.** `D init --run <run> --base <branch> --in <spec file>`, the spec as `{"goal",
    "done": [testable statements], "out_of_scope": [...], "budget_usd", "lead_budget_usd",
    "concurrency": 6, "install"}`. `budget_usd` is the board's: workers and reviewers.
-   `lead_budget_usd` is yours, for your own planning, measuring and fixing; if the user split
-   the money, use their split. `install` is the command that installs dependencies from the lockfile (such as
+   `lead_budget_usd` is yours, for your own planning, measuring and fixing. **Expect yours to
+   be the larger share, and that's the design working:** Haiku workers cost cents a task, and
+   the judgment the run needs (the plan, the checks, deciding what to keep) is yours. A run
+   whose lead spends $20 while its board spends $2 went as planned. If the user split the
+   money, use their split; if they gave one total, give the board about a seventh (a sum of
+   $80 is $10 for the board and $70 for you) and say so. init notes a split the other way.
+   `install` is the command that installs dependencies from the lockfile (such as
    `npm ci` or `uv sync --locked`); the driver runs it in the integration worktree at init, so
    your own tests run there, in each task's worktree before its
    worker starts and in the integration worktree before each merge's check, since a task may
@@ -167,8 +172,9 @@ Plan with it; the driver puts that section into every worker's brief.
 9. **Budget.** The board stops new starts at 80% of `budget_usd`, and `D run` then stops and says
    so. Ask the user before raising it (`B budget`). Your own spend isn't on any meter you can
    see: at each stop, `B lead {"usd": <your estimate so far>}`, and before it would pass
-   `lead_budget_usd`, ask the user. On work where measuring costs more than the code (speed,
-   say), most of the money is yours, not the board's.
+   `lead_budget_usd`, ask the user. Don't cut your own checking to save money, or raise the
+   board's budget to make the split look even: a board that ends far under its budget is
+   normal.
    - **A merged task that didn't help** (measuring showed no gain, or a loss): `D revert <id>
      --reason "<what you measured>"`. It reverts the task's merge on `bfw/<run>/main`, and the
      board and SUMMARY.md say it was reverted and why. Then `D gate`.
@@ -220,7 +226,7 @@ Plan with it; the driver puts that section into every worker's brief.
     archives itself with no prompt. One started by hand (`start_session`, claude.ai/code)
     waits at a permission prompt: that's the user's to approve or archive; give them its link.
 14. **Report.** What merged, what was reverted, what didn't and why, the run's cost against its
-    budget and your own estimate against yours (`B status`), the lines you added under Working here and any you suggest for `REVIEW.md`, what
+    budget and your own estimate against yours (`B status`; yours being the larger is expected), the lines you added under Working here and any you suggest for `REVIEW.md`, what
     finish-run kept, restored or found moved, and the one step left to the
     user: taking `bfw/<run>/main` into their branch. Never merge into `main` and never push
     yourself.
@@ -243,8 +249,9 @@ Plan with it; the driver puts that section into every worker's brief.
 - **Run what you try inside the run.** A server you start to try the work runs in the
   integration worktree, never in a copy of the repo elsewhere: finish-run stops what still runs
   in the worktrees it removes, and nothing finds a copy outside them.
-- **Budget:** the board stops new starts at 80% of `budget_usd`. Ask the user before raising it
-  (`B budget`), and before your own estimate passes `lead_budget_usd` (`B lead`).
+- **Budget:** the lead's share is the larger one, by design. The board stops new starts at 80%
+  of `budget_usd`. Ask the user before raising it (`B budget`), and before your own estimate
+  passes `lead_budget_usd` (`B lead`).
 - **Stop cleanly.** To abort, stop `D run` (TaskStop), `D stop` each running task, `D finish`
   each, then step 13. `D stop`
   on a cloud task only blocks it; its `D finish` asks the session to archive itself once its
