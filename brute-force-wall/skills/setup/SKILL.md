@@ -57,11 +57,14 @@ excluded commands. Keep every existing rule, hook and entry, and drop exact dupl
    2 minutes. If the tree fails it, stop and report: the hook would trap every session. If one
    of the repo's own checks already fails on the base, leave it out of `check.sh` and name it
    in the report, rather than stopping.
-   Run it inside the sandbox too, as a worker will, and the slower checks a task's done check
-   may use (a browser test, a dev server). Fix what fails only there in the command or the
-   repo, not in the sandbox's settings: a tool that writes outside the repo and `$TMPDIR` is
-   pointed into `$TMPDIR` by its own setting or environment variable, and Playwright's
-   Chromium takes `sandbox-browser.ts`. Write each fix as a line under Working here.
+   Where this session runs in Claude Code's sandbox (`SANDBOX_RUNTIME=1`; a macOS or Linux
+   machine with the sandbox on), run it inside the sandbox too, as a worker will, and the slower
+   checks a task's done check may use (a browser test, a dev server). Fix what fails only there
+   in the command or the repo, not in the sandbox's settings: a tool that writes outside the
+   repo and `$TMPDIR` is pointed into `$TMPDIR` by its own setting or environment variable, and
+   Playwright's Chromium takes `sandbox-browser.ts`. Write each fix as a line under Working
+   here. With no sandbox (a cloud container, say), skip this; `settings.local.json`'s
+   exclusions then change nothing, and Working here says the checks run unsandboxed.
 3. Install the hook and merge both settings files. Add `.bfw/` to `.gitignore`: a run keeps
    its board, ledger, worker streams and worktrees there, and the driver refuses a repo that
    would track them. Add `.bfw/` as well to the ignores of every tool `check.sh` runs that

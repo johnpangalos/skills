@@ -2155,3 +2155,97 @@ test("W15 finish-run removes the leftovers folder when all of it is rebuildable"
   s.run(["finish-run"]);
   assert.ok(!existsSync(join(s.dir, "leftovers")));
 });
+
+test("W16 a task's brief reaches its worker and its reviewer", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), brief: "BRIEFMARK: change the loop in a/x, keep its output byte for byte." }, runTask("b")] }));
+  assert.equal(drive(s).code, 0);
+  assert.ok(callsLog(s).includes("BRIEFMARK"), "worker brief");
+  assert.match(readFileSync(join(s.dir, "briefs", "a.md"), "utf8"), /## Your task\n\na\n\nBRIEFMARK: change the loop[^\n]*\n\nChange only these files/);
+  assert.match(readFileSync(join(s.dir, "workers", "a.review0.prompt.md"), "utf8"), /BRIEFMARK/);
+  assert.match(readFileSync(join(s.dir, "briefs", "b.md"), "utf8"), /## Your task\n\nb\n\nChange only these files/, "no brief, no gap");
+  assert.doesNotMatch(readFileSync(join(s.dir, "briefs", "b.md"), "utf8"), /\{\{BRIEF\}\}/);
+});
+
+test("W17 revert takes a merged task's change out of the integration branch, and the board and summary say why", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b"), runTask("c", ["b"])] }));
+  assert.equal(drive(s).code, 0);
+  assert.match(s.run(["revert", "a"]).err, /needs --reason/);
+  assert.match(s.run(["revert", "b", "--reason", "x"]).err, /c builds on b/);
+  writeFileSync(join(s.integration, "scratch.txt"), "dirty\n");
+  assert.match(s.run(["revert", "a", "--reason", "x"]).err, /uncommitted changes/);
+  rmSync(join(s.integration, "scratch.txt"));
+  const r = s.ok(["revert", "a", "--reason", "measured 4% slower on static"]);
+  assert.match(r.out, /reverts a\. Run the gate/);
+  assert.ok(!existsSync(join(s.integration, "a", "done.txt")), "a's change is gone");
+  assert.ok(existsSync(join(s.integration, "b", "done.txt")), "b's stays");
+  assert.match(sh(s.integration, "git", "log", "-1", "--format=%s%n%b"), /^bfw: revert a: a\nReverts [0-9a-f]{40}\.\n\nmeasured 4% slower on static/);
+  assert.equal(s.task("a").reverted, "measured 4% slower on static");
+  assert.match(s.run(["revert", "a", "--reason", "x"]).err, /reverted already/);
+  s.ok(["finish-run", "--discard", "test"]);
+  const summary = readFileSync(join(s.dir, "SUMMARY.md"), "utf8");
+  assert.match(summary, /\*\*a\*\* \(local, merged, then reverted\): a\n  reverted: measured 4% slower on static/);
+  assert.match(summary, /\*\*b\*\* \(local, merged\)/);
+});
+
+test("W17 revert refuses a merge whose revert conflicts with later work, and changes nothing", () => {
+  const s = runReady();
+  writeFileSync(join(s.fakes, "b.sh"), `mkdir -p a; echo changed > a/done.txt; mkdir -p b; echo ok > b/done.txt\n`);
+  s.mode("b", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), { ...runTask("b", ["a"]), files: ["b/**", "a/done.txt"] }] }));
+  assert.equal(drive(s).code, 0);
+  s.ok(["revert", "b", "--reason", "first"]);
+  writeFileSync(join(s.integration, "a", "done.txt"), "lead's edit\n");
+  s.ok(["commit", "--message", "lead edits a"]);
+  const head = sh(s.integration, "git", "rev-parse", "HEAD");
+  assert.match(s.run(["revert", "a", "--reason", "x"]).err, /conflicts with later work[\s\S]*Nothing changed/);
+  assert.equal(sh(s.integration, "git", "rev-parse", "HEAD"), head);
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  assert.equal(s.task("a").reverted, undefined);
+});
+
+test("W18 the integration worktree gets the Copy into worktrees files too, and finish-run still removes it", () => {
+  const s = setUp();
+  writeFileSync(join(s.repo, ".gitignore"), ".bfw/\ntoolchain.tar\n");
+  writeFileSync(join(s.repo, "toolchain.tar"), "TOOLS\n");
+  writeFileSync(join(s.repo, "BRUTE_FORCE_WALL.md"), "# x\n\n## Copy into worktrees\n\n- `toolchain.tar`: the compiler\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "project file");
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  assert.equal(readFileSync(join(s.integration, "toolchain.tar"), "utf8"), "TOOLS\n");
+  const r = s.ok(["finish-run", "--discard", "test"]);
+  assert.ok(!existsSync(s.integration), r.out);
+  assert.match(r.out, /audit: nothing left behind/);
+});
+
+test("W19 scratch makes a throwaway checkout of the base, remove deletes it, and finish-run deletes any left", () => {
+  const s = setUp();
+  writeFileSync(join(s.repo, ".gitignore"), ".bfw/\ntoolchain.tar\n");
+  writeFileSync(join(s.repo, "toolchain.tar"), "TOOLS\n");
+  writeFileSync(join(s.repo, "BRUTE_FORCE_WALL.md"), "# x\n\n## Copy into worktrees\n\n- `toolchain.tar`\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "project file");
+  s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  writeFileSync(join(s.integration, "new.txt"), "on the run's branch\n");
+  s.ok(["commit", "--message", "lead work"]);
+  const base = join(s.dir, "scratch", "base");
+  assert.match(s.ok(["scratch", "base"]).out, /scratch checkout of [0-9a-f]{12} at .*scratch\/base/);
+  assert.ok(existsSync(join(base, "README")) && !existsSync(join(base, "new.txt")), "the base, not the run's branch");
+  assert.equal(readFileSync(join(base, "toolchain.tar"), "utf8"), "TOOLS\n");
+  assert.match(s.run(["scratch", "base"]).err, /exists/);
+  assert.match(s.run(["scratch", "Bad Name"]).err, /use a-z/);
+  s.ok(["scratch", "tip", "--at", "bfw/r1/main"]);
+  assert.ok(existsSync(join(s.dir, "scratch", "tip", "new.txt")));
+  mkdirSync(join(base, "out"));
+  writeFileSync(join(base, "out", "build.bin"), "x");
+  writeFileSync(join(base, "README"), "edited\n");
+  s.ok(["scratch", "base", "remove"]);
+  assert.ok(!existsSync(base));
+  writeFileSync(join(s.dir, "scratch", "tip", "README"), "edited\n");
+  const r = s.ok(["finish-run", "--discard", "test"]);
+  assert.match(r.out, /scratch: deleted 1 checkout\(s\): tip/);
+  assert.ok(!existsSync(join(s.dir, "scratch")));
+  assert.doesNotMatch(sh(s.repo, "git", "worktree", "list"), /scratch/);
+  assert.match(r.out, /audit: nothing left behind/);
+});

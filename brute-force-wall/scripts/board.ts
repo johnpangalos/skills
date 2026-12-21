@@ -4,7 +4,7 @@
 //
 //   node board.ts <op> --dir .bfw/<run>      the op's input is JSON on stdin
 //
-// Ops: init, add, edit, move, report, cost, pause, resume, budget, next, show, status. Each change takes
+// Ops: init, add, edit, move, revert, report, cost, lead, pause, resume, budget, next, show, status. Each change takes
 // a lock, writes the board to a temp file and renames it over the old one, then appends one line
 // to log.jsonl. A refused op changes nothing and exits 1 with the reason on stderr.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -15,6 +15,7 @@ export type State = "todo" | "running" | "review" | "merged" | "failed" | "split
 export type Task = {
   id: string;
   title: string;
+  brief?: string; // what the worker is to do, in full: the title is only its name
   files: string[];
   depends_on: string[];
   done_check: string;
@@ -37,6 +38,7 @@ export type Task = {
   blocked_at?: "merge"; // blocked by merge's own checks, after review passed: merge may try again
   checks?: string[];
   left_running?: string[];
+  reverted?: string; // merged, then taken back out of the integration branch: why (driver revert)
 };
 export type Board = {
   run: string;
@@ -48,6 +50,8 @@ export type Board = {
   paused: boolean;
   cost_usd: number;
   review_usd?: number; // what reviews cost, of cost_usd
+  lead_budget_usd?: number; // what the lead may spend itself, apart from the board's budget
+  lead_usd?: number; // the lead's own estimate of what it has spent: it can't see a meter
   tasks: Task[];
 };
 
@@ -76,9 +80,10 @@ const REPORT = /```bfw-report[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
 const PAUSE_AT = 0.8; // dispatch stops once this share of the run's budget is spent
 
 const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdin)
-  init    {goal, done[], out_of_scope[], budget_usd?, concurrency?, install?, base?}
-  add     {tasks: [{id, title, files[], depends_on[], done_check, backend: local|cloud|subagent, model, budget_usd?}]}
-  edit    {id, done_check?, depends_on?}   a todo, blocked or failed task's check or dependencies
+  init    {goal, done[], out_of_scope[], budget_usd?, lead_budget_usd?, concurrency?, install?, base?}
+  add     {tasks: [{id, title, brief?, files[], depends_on[], done_check, backend: local|cloud|subagent, model, budget_usd?}]}
+          (title names the task; brief says in full what to do, and reaches the worker and reviewer)
+  edit    {id, done_check?, depends_on?, brief?}   a todo, blocked or failed task's check, dependencies or brief
   move    {id, to, worker?, branch?, verified_sha?, reason?, note?}   todo → running → review → merged;
           running → failed | split | blocked; review → running (one fix round) | failed | blocked;
           blocked | failed → todo (another worker, on the same branch; not a cloud task, and
@@ -90,6 +95,11 @@ const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdi
                            (a subagent task's done needs no sha and finishes it: nothing to merge)
   cost    {id, usd, kind?} add to the task's and the run's cost; kind "review" counts it as a
                            review's too, so status splits workers from reviewers
+  revert  {id, reason}     a merged task whose change the lead took back out (the driver's revert
+                           does the git side first): its dependents can't start, and status and
+                           SUMMARY.md say it was reverted and why
+  lead    {usd, budget_usd?}   the lead's own spend so far, its estimate (it replaces the last
+                           one), and its budget if given: status shows them beside the board's
   pause | resume | budget {usd}
   next                     the todo tasks that can start now
   show                     the board as JSON
@@ -112,6 +122,7 @@ const OPS: Record<string, Op> = {
       tasks: [],
     };
     if (input.budget_usd !== undefined) board.budget_usd = money(input.budget_usd, "budget_usd");
+    if (input.lead_budget_usd !== undefined) board.lead_budget_usd = money(input.lead_budget_usd, "lead_budget_usd");
     if (input.install !== undefined) board.install = str(input.install, "install");
     if (input.base !== undefined) {
       if (typeof input.base !== "string" || !SHA.test(input.base)) throw new Fail("base must be a commit sha");
@@ -141,7 +152,7 @@ const OPS: Record<string, Op> = {
     const board = need(b);
     const t = find(board, input.id);
     if (!["todo", "blocked", "failed"].includes(t.state)) throw new Fail(`${t.id} is ${t.state}; only a todo, blocked or failed task is edited`);
-    if (input.done_check === undefined && input.depends_on === undefined) throw new Fail("edit needs done_check or depends_on");
+    if (input.done_check === undefined && input.depends_on === undefined && input.brief === undefined) throw new Fail("edit needs done_check, depends_on or brief");
     const check = input.done_check === undefined ? t.done_check : str(input.done_check, "done_check");
     const deps = input.depends_on === undefined ? t.depends_on : [...new Set(strs(input.depends_on, "depends_on"))];
     for (const d of deps) {
@@ -151,6 +162,7 @@ const OPS: Record<string, Op> = {
     noCycles(board.tasks.map(x => (x.id === t.id ? { ...x, depends_on: deps } : x)), [t.id]);
     t.done_check = check;
     t.depends_on = deps;
+    if (input.brief !== undefined) t.brief = str(input.brief, "brief");
     return { board, out: `${t.id}: done check ${JSON.stringify(t.done_check)}, depends on ${t.depends_on.join(", ") || "nothing"}\n` };
   },
 
@@ -208,6 +220,23 @@ const OPS: Record<string, Op> = {
     return { board, out: `${t.id}: $${t.cost_usd}; run: $${board.cost_usd}\n` };
   },
 
+  revert(b, input) {
+    const board = need(b);
+    const t = find(board, input.id);
+    const why = revertProblem(board, t);
+    if (why !== undefined) throw new Fail(why);
+    t.reverted = str(input.reason, "reason");
+    return { board, out: `${t.id}: reverted\n` };
+  },
+
+  lead(b, input) {
+    const board = need(b);
+    board.lead_usd = money(input.usd, "usd");
+    if (input.budget_usd !== undefined) board.lead_budget_usd = money(input.budget_usd, "budget_usd");
+    const over = board.lead_budget_usd !== undefined && board.lead_usd >= board.lead_budget_usd;
+    return { board, out: `lead: ~$${board.lead_usd}${board.lead_budget_usd === undefined ? "" : ` of $${board.lead_budget_usd}`}${over ? " (at or past the lead's budget: ask the user before spending more)" : ""}\n` };
+  },
+
   pause(b) {
     const board = need(b);
     board.paused = true;
@@ -244,10 +273,11 @@ const OPS: Record<string, Op> = {
 
   status(b) {
     const board = need(b);
-    const rows = board.tasks.map(t => `${t.id.padEnd(16)} ${t.state.padEnd(8)} ${t.backend.padEnd(9)} r${t.rounds} $${t.cost_usd.toFixed(2).padStart(6)}${t.review_usd === undefined ? "" : ` (review $${t.review_usd.toFixed(2)})`}  ${t.title.slice(0, 60)}${t.reason ? `  (${t.reason.slice(0, 80)})` : ""}`);
+    const rows = board.tasks.map(t => `${t.id.padEnd(16)} ${(t.reverted === undefined ? t.state : "reverted").padEnd(8)} ${t.backend.padEnd(9)} r${t.rounds} $${t.cost_usd.toFixed(2).padStart(6)}${t.review_usd === undefined ? "" : ` (review $${t.review_usd.toFixed(2)})`}  ${t.title.slice(0, 60)}${t.reason ? `  (${t.reason.slice(0, 80)})` : ""}${t.reverted === undefined ? "" : `  (reverted: ${t.reverted.slice(0, 80)})`}`);
     const budget = board.budget_usd === undefined ? "no budget" : `of $${board.budget_usd}`;
     const split = board.review_usd === undefined ? "" : ` (workers $${(board.cost_usd - board.review_usd).toFixed(2)}, reviewers $${board.review_usd.toFixed(2)})`;
-    return { out: `run ${board.run}: $${board.cost_usd.toFixed(2)}${split} ${budget}${board.paused ? ", paused" : ""}\n${rows.join("\n")}\n` };
+    const lead = board.lead_usd === undefined && board.lead_budget_usd === undefined ? "" : `lead: ~$${(board.lead_usd ?? 0).toFixed(2)} (its estimate)${board.lead_budget_usd === undefined ? "" : ` of $${board.lead_budget_usd}`}\n`;
+    return { out: `run ${board.run}: $${board.cost_usd.toFixed(2)}${split} ${budget}${board.paused ? ", paused" : ""}\n${lead}${rows.join("\n")}\n` };
   },
 };
 
@@ -297,6 +327,7 @@ export function whyNot(board: Board, t: Task): string | undefined {
   for (const d of t.depends_on) {
     const dep = board.tasks.find(x => x.id === d);
     if (dep?.state !== "merged") return `depends on ${d} (${dep?.state ?? "missing"})`;
+    if (dep.reverted !== undefined) return `depends on ${d} (reverted)`;
   }
   if (board.paused) return "the run is paused";
   if (board.budget_usd !== undefined && board.cost_usd >= board.budget_usd * PAUSE_AT) return `budget: $${board.cost_usd} of $${board.budget_usd} spent`;
@@ -306,6 +337,16 @@ export function whyNot(board: Board, t: Task): string | undefined {
     if (other.id === t.id || (other.state !== "running" && other.state !== "review")) continue;
     if (clash(t.files, other.files)) return `its files clash with ${other.id}'s`;
   }
+  return undefined;
+}
+
+// Why a task can't be reverted, or undefined: it must be merged and not reverted already, and no
+// task that builds on it may be running, in review or merged (revert those first, or drop them).
+export function revertProblem(board: Board, t: Task): string | undefined {
+  if (t.state !== "merged") return `${t.id} is ${t.state}; only a merged task is reverted`;
+  if (t.reverted !== undefined) return `${t.id} is reverted already`;
+  const on = board.tasks.filter(x => x.depends_on.includes(t.id) && x.reverted === undefined && ["running", "review", "merged"].includes(x.state));
+  if (on.length > 0) return `${on.map(x => x.id).join(", ")} ${on.length > 1 ? "build" : "builds"} on ${t.id}: revert or stop ${on.length > 1 ? "them" : "it"} first`;
   return undefined;
 }
 
@@ -340,6 +381,7 @@ function newTask(raw: unknown, parent: string): Task {
   if (!ID.test(t.id)) throw new Fail(`task id ${t.id} is too long`);
   if (t.id === "main") throw new Fail("task id main is taken: the run's integration branch is bfw/<run>/main");
   if (r.budget_usd !== undefined) t.budget_usd = money(r.budget_usd, "budget_usd");
+  if (r.brief !== undefined) t.brief = str(r.brief, "brief");
   if (parent) t.parent = parent;
   return t;
 }

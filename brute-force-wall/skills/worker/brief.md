@@ -18,7 +18,7 @@ Out of scope for the whole run:
 
 {{TITLE}}
 
-Change only these files: {{FILES}}. If the task needs others, report `blocked` (`needs:`) rather
+{{BRIEF}}Change only these files: {{FILES}}. If the task needs others, report `blocked` (`needs:`) rather
 than editing them.
 
 The task is done when this command passes, run from the worktree's root:

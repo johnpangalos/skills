@@ -201,3 +201,16 @@ test("H11 a check that ignores SIGTERM is killed when Claude stops the hook", ()
   }
   assert.ok(!alive, `the check's ${pid} outlived the hook`);
 });
+
+test("H12 workers arriving with one session id keep separate try counts, one per task", () => {
+  const t = repo(PASS);
+  const fail = { BFW_DONE_CHECK: "echo nope; exit 1" };
+  for (let i = 1; i <= 3; i++) {
+    assert.equal(t.run(input("lead"), { ...fail, BFW_TASK: "a" }).code, 2);
+    const b = t.run(input("lead"), { ...fail, BFW_TASK: "b" });
+    assert.equal(b.code, 2);
+    assert.match(b.err, new RegExp(`try ${i} of 3`));
+  }
+  assert.equal(t.run(input("lead"), { ...fail, BFW_TASK: "a" }).code, 0, "a's 4th gives up");
+  assert.equal(t.run(input("lead"), { ...fail, BFW_TASK: "b" }).code, 0, "b's 4th gives up");
+});

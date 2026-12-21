@@ -354,3 +354,63 @@ test("B21 status shows each task's review cost on its row", () => {
   assert.match(rows.find(l => l.startsWith("a "))!, /\$ {2}0\.40 \(review \$0\.10\)/);
   assert.doesNotMatch(rows.find(l => l.startsWith("b "))!, /review/);
 });
+
+const mergedTask = (s: ReturnType<typeof setUp>, id: string) => {
+  s.ok("move", { id, to: "running" });
+  s.ok("move", { id, to: "review", verified_sha: "abcdef1" });
+  s.ok("move", { id, to: "merged" });
+};
+
+test("B22 a task's brief is kept with it, and edit can change it", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("a", { brief: "Change x in y; keep z." }), task("b")] });
+  assert.equal(s.board().tasks[0].brief, "Change x in y; keep z.");
+  assert.equal(s.board().tasks[1].brief, undefined);
+  assert.equal(s.op("add", { tasks: [task("c", { brief: 3 })] }).code, 1);
+  s.ok("edit", { id: "b", brief: "Now with a brief." });
+  assert.equal(s.board().tasks[1].brief, "Now with a brief.");
+});
+
+test("B23 revert marks a merged task reverted: status says so, and a task that depends on it can't start", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("a"), task("b", { depends_on: ["a"] }), task("c")] });
+  assert.match(s.op("revert", { id: "a", reason: "slower" }).err, /a is todo; only a merged task is reverted/);
+  mergedTask(s, "a");
+  assert.equal(s.op("revert", { id: "a" }).code, 1, "the reason is required");
+  s.ok("revert", { id: "a", reason: "measured 3% slower" });
+  assert.equal(s.board().tasks[0].reverted, "measured 3% slower");
+  assert.match(s.op("revert", { id: "a", reason: "again" }).err, /reverted already/);
+  assert.match(s.ok("status").out, /^a\s+reverted .*\(reverted: measured 3% slower\)/m);
+  assert.deepEqual(JSON.parse(s.ok("next").out), ["c"]);
+  assert.match(s.op("move", { id: "b", to: "running" }).err, /depends on a \(reverted\)/);
+});
+
+test("B23 revert refuses a task that a running or merged task builds on", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("a"), task("b", { depends_on: ["a"] })] });
+  mergedTask(s, "a");
+  s.ok("move", { id: "b", to: "running" });
+  assert.match(s.op("revert", { id: "a", reason: "x" }).err, /b builds on a/);
+  s.ok("move", { id: "b", to: "review", verified_sha: "abcdef1" });
+  s.ok("move", { id: "b", to: "merged" });
+  assert.match(s.op("revert", { id: "a", reason: "x" }).err, /b builds on a/);
+  s.ok("revert", { id: "b", reason: "x" });
+  s.ok("revert", { id: "a", reason: "y" });
+});
+
+test("B24 lead records the lead's own spend and budget, which status shows apart from the board's", () => {
+  const s = setUp();
+  s.ok("init", { goal: "g", done: ["d"], out_of_scope: [], budget_usd: 70, lead_budget_usd: 10 });
+  assert.match(s.ok("status").out, /^run r1: \$0\.00 of \$70\nlead: ~\$0\.00 \(its estimate\) of \$10\n/);
+  assert.match(s.ok("lead", { usd: 4.5 }).out, /lead: ~\$4\.5 of \$10\n/);
+  assert.match(s.ok("lead", { usd: 6 }).out, /~\$6 of \$10\n/, "an estimate replaces the last");
+  assert.match(s.ok("lead", { usd: 10.2 }).out, /past the lead's budget: ask the user/);
+  s.ok("lead", { usd: 10.2, budget_usd: 20 });
+  assert.match(s.ok("status").out, /lead: ~\$10\.20 \(its estimate\) of \$20/);
+  assert.equal(s.op("lead", { usd: -1 }).code, 1);
+});
+
+test("B24 status has no lead line when no lead budget or spend was given", () => {
+  const s = started();
+  assert.doesNotMatch(s.ok("status").out, /lead:/);
+});

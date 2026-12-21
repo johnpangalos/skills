@@ -35,7 +35,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, matchesGlob, relative, resolve } from "node:path";
-import { type Board, boardOp, Fail, JUDGED, readBoard, type Task, whyNot } from "./board.ts";
+import { type Board, boardOp, Fail, JUDGED, readBoard, revertProblem, type Task, whyNot } from "./board.ts";
 import { REBUILDABLE, repoRebuildable } from "./rebuildable.ts";
 
 const LEDGER = new URL("./ledger.ts", import.meta.url).pathname;
@@ -81,6 +81,11 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
   resolve <task> --reason <what>  a blocked or failed task whose work you did yourself and
                                   committed in the integration worktree: merged, then released
   drop <task> --reason <why>      retire a todo task (one whose dependency won't merge): it fails
+  revert <task> --reason <why>    take a merged task's change back out of bfw/<run>/main (a revert
+                                  commit of its merge); the board and SUMMARY.md say why
+  scratch <name> [--at <ref>]     a throwaway checkout of <ref> (default: the run's base) at
+                                  .bfw/<run>/scratch/<name>, to build or measure another version;
+                                  \`scratch <name> remove\` deletes it; finish-run deletes them all
   attach <task> --session <id>    record the cloud session started for a cloud task
   gate                            run scripts/check.sh on the integration worktree
 init, add and fix also take --in <file> in place of stdin: a command with no redirect can run
@@ -122,7 +127,7 @@ function main(argv: string[]): number | Promise<number> {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number | Promise<number>> = { init, add, commit, start, attach, poll, wait, run, fix, merge, finish, "finish-run": finishRun, stop, retry, edit, resolve: resolveTask, drop, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number | Promise<number>> = { init, add, commit, start, attach, poll, wait, run, fix, merge, finish, "finish-run": finishRun, stop, retry, edit, resolve: resolveTask, drop, revert, scratch, gate };
 
 // ---------- commands ----------
 
@@ -150,9 +155,13 @@ function init(c: Ctx): number {
   const b = ledger(c, "plan", "branch", "--repo", c.repo, "--name", branch, "--result", "yes");
   mustGit(c.repo, "branch", branch, base);
   ledger(c, "live", b);
-  const w = ledger(c, "plan", "worktree", "--repo", c.repo, "--path", path, "--branch", branch);
+  // the files a build needs that git doesn't hold (BRUTE_FORCE_WALL.md's Copy into worktrees)
+  // go into the integration worktree too: merges and the gate build there
+  const copies = toCopy(c);
+  const w = ledger(c, "plan", "worktree", "--repo", c.repo, "--path", path, "--branch", branch, ...(copies.length > 0 ? ["--copied", copies.join(",")] : []));
   mustGit(c.repo, "worktree", "add", "-q", path, branch);
   ledger(c, "live", w);
+  copyInto(c, path, copies);
   writeFileSync(join(c.repo, ".bfw", "current"), `${c.run}\n`);
   return out(`integration branch ${branch} at ${path}\n`);
 }
@@ -207,11 +216,7 @@ function launchTask(c: Ctx, board: Board, t: Task, branch: string, path: string,
     else mustGit(c.repo, "worktree", "add", "-q", "--track", "-b", branch, path, `bfw/${c.run}/main`);
     if (b !== undefined) ledger(c, "live", b);
     ledger(c, "live", w);
-    for (const f of copies) {
-      mkdirSync(dirname(join(path, f)), { recursive: true });
-      copyFileSync(join(c.repo, f), join(path, f));
-      chmodSync(join(path, f), statSync(join(c.repo, f)).mode & 0o777);
-    }
+    copyInto(c, path, copies);
   }
   const updated = earlier?.branch ? upToDate(c, path, branch) : false;
   if (board.install !== undefined) {
@@ -581,7 +586,7 @@ function launchReviewer(c: Ctx, t: Task, stream: string, pidFile: string): void 
     "",
     "## The task's brief",
     "",
-    existsSync(brief) ? readFileSync(brief, "utf8") : `${t.title}\n\nDone check: ${t.done_check}`,
+    existsSync(brief) ? readFileSync(brief, "utf8") : `${t.title}\n\n${t.brief === undefined ? "" : `${t.brief.trim()}\n\n`}Done check: ${t.done_check}`,
     "",
     "## The review checklist (REVIEW.md)",
     "",
@@ -694,7 +699,7 @@ function merge(c: Ctx, pos: string[]): number {
     // where its own check doesn't look: that task's check runs again on the merged result.
     const mine = mustGit(into, "diff", "--name-only", "--no-renames", "-z", base.out.trim(), head).split("\0").filter(Boolean);
     for (const o of board.tasks) {
-      if (o.id === t.id || o.state !== "merged") continue;
+      if (o.id === t.id || o.state !== "merged" || o.reverted !== undefined) continue;
       const theirs = mine.filter(f => o.files.some(g => matchesGlob(f, g.replace(/^\.\//, ""))));
       if (theirs.length === 0) continue;
       const again = grouped(o.done_check, into, 600_000);
@@ -981,6 +986,14 @@ function toCopy(c: Ctx): string[] {
   return ok;
 }
 
+function copyInto(c: Ctx, path: string, files: string[]): void {
+  for (const f of files) {
+    mkdirSync(dirname(join(path, f)), { recursive: true });
+    copyFileSync(join(c.repo, f), join(path, f));
+    chmodSync(join(path, f), statSync(join(c.repo, f)).mode & 0o777);
+  }
+}
+
 // The "## Working here" section of the integration branch's BRUTE_FORCE_WALL.md: this repo's
 // language, tools and settings, and what earlier runs learned, which every worker's brief carries.
 // Read from the integration branch, so a line the lead commits there mid-run reaches the next task.
@@ -1048,6 +1061,7 @@ function finishRun(c: Ctx): number {
     if (/^refs\/(heads|remotes\/[^/]+)\/bfw\//.test(ref)) throw new Fail(`--into ${c.flags.into} is a run's branch, not the branch the result belongs in`);
   }
   checkBranches(c);
+  clearScratch(c);
   const main = `bfw/${c.run}/main`;
   const tip = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${main}`).out.trim();
   writeFileSync(join(c.dir, "SUMMARY.md"), summaryOf(board, main, tip));
@@ -1150,9 +1164,10 @@ function mainBranch(c: Ctx): string {
 }
 
 function summaryOf(board: Board, main: string, tip: string): string {
-  const lines = [`# Run ${board.run}`, "", `Goal: ${board.spec.goal}`, "", `Result: ${main} at ${tip || "(deleted)"}`, `Cost: $${board.cost_usd ?? 0}${board.review_usd === undefined ? "" : ` (workers $${round2(board.cost_usd - board.review_usd)}, reviewers $${board.review_usd})`}`, "", "## Tasks", ""];
+  const lines = [`# Run ${board.run}`, "", `Goal: ${board.spec.goal}`, "", `Result: ${main} at ${tip || "(deleted)"}`, `Cost: $${board.cost_usd ?? 0}${board.review_usd === undefined ? "" : ` (workers $${round2(board.cost_usd - board.review_usd)}, reviewers $${board.review_usd})`}${board.lead_usd === undefined ? "" : `; the lead's own, by its estimate: ~$${board.lead_usd}${board.lead_budget_usd === undefined ? "" : ` of $${board.lead_budget_usd}`}`}`, "", "## Tasks", ""];
   for (const t of board.tasks) {
-    lines.push(`- **${t.id}** (${t.backend}, ${t.state}): ${t.title}`);
+    lines.push(`- **${t.id}** (${t.backend}, ${t.reverted === undefined ? t.state : "merged, then reverted"}): ${t.title}`);
+    if (t.reverted !== undefined) lines.push(`  reverted: ${t.reverted}`);
     if (t.summary) lines.push(`  ${t.summary}`);
     if (t.verified_sha) lines.push(`  verified ${t.verified_sha}`);
     if (t.reason) lines.push(`  reason: ${t.reason}`);
@@ -1232,6 +1247,75 @@ function drop(c: Ctx, pos: string[]): number {
   return out(boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `dropped: ${why}` }));
 }
 
+// A merged task the lead took back out, because measuring showed it didn't help, say: its merge
+// commit is reverted on the integration branch, and the board records why, so SUMMARY.md doesn't
+// list it as merged work.
+function revert(c: Ctx, pos: string[]): number {
+  const board = needBoard(c);
+  const t = task(board, pos[0]);
+  const why = (c.flags.reason ?? "").trim();
+  if (why === "") throw new Fail("revert needs --reason <why it comes out>");
+  const problem = revertProblem(board, t);
+  if (problem !== undefined) throw new Fail(problem);
+  const into = join(c.dir, "worktrees", INTEGRATION);
+  if (mustGit(into, "status", "--porcelain") !== "") throw new Fail("the integration worktree has uncommitted changes: commit them (driver commit) or take them out first");
+  const subject = `bfw: merge ${t.id}: `;
+  const sha = mustGit(into, "log", "--format=%H %s", "--fixed-strings", `--grep=${subject}`, "HEAD").split("\n").find(l => l.slice(41).startsWith(subject))?.slice(0, 40);
+  if (sha === undefined) throw new Fail(`no merge commit of ${t.id} on bfw/${c.run}/main (a task you resolved yourself has none): take its change out with driver commit, then board revert {"id": "${t.id}", "reason": ...}`);
+  const r = git(into, "revert", "--no-commit", "-m", "1", sha);
+  if (r.code !== 0) {
+    git(into, "revert", "--abort");
+    throw new Fail(`reverting ${sha.slice(0, 12)} conflicts with later work: ${(r.err || r.out).trim().split("\n")[0]}. Nothing changed`);
+  }
+  if (git(into, "diff", "--cached", "--quiet").code === 0) {
+    git(into, "revert", "--abort");
+    throw new Fail(`${t.id}'s merge ${sha.slice(0, 12)} changed nothing that is still there to take out`);
+  }
+  mustGit(into, "commit", "-q", "-m", `bfw: revert ${t.id}: ${t.title.slice(0, 60)}`, "-m", `Reverts ${sha}.\n\n${why}`);
+  out(boardOp(c.dir, "revert", { id: t.id, reason: why }));
+  return out(`${mustGit(into, "rev-parse", "--short", "HEAD")} on bfw/${c.run}/main reverts ${t.id}. Run the gate before you go on\n`);
+}
+
+// A throwaway checkout for the lead (a baseline build to measure against, say), kept under the
+// run's folder so finish-run deletes it: the guard keeps the lead from force-removing a worktree.
+function scratch(c: Ctx, pos: string[]): number {
+  const board = needBoard(c);
+  const name = pos[0] ?? "";
+  if (!RUN_ID.test(name)) throw new Fail(`scratch name ${JSON.stringify(name)}: use a-z, 0-9 and -`);
+  const path = join(c.dir, "scratch", name);
+  if (pos[1] !== undefined && pos[1] !== "remove") throw new Fail(`scratch ${name} ${pos[1]}: the only word after the name is remove`);
+  if (pos[1] === "remove") {
+    if (c.flags.at !== undefined) throw new Fail("remove takes no --at");
+    if (!existsSync(path)) throw new Fail(`no scratch checkout ${name}`);
+    removeScratch(c, path);
+    return out(`removed scratch checkout ${name}\n`);
+  }
+  if (existsSync(path)) throw new Fail(`${path} exists: remove it first (scratch ${name} remove)`);
+  const at = c.flags.at ?? board.base ?? `bfw/${c.run}/main`;
+  const sha = git(c.repo, "rev-parse", "--verify", "--quiet", `${at}^{commit}`).out.trim();
+  if (sha === "") throw new Fail(`no commit ${at}`);
+  mkdirSync(dirname(path), { recursive: true });
+  mustGit(c.repo, "worktree", "add", "-q", "--detach", path, sha);
+  copyInto(c, path, toCopy(c));
+  return out(`scratch checkout of ${sha.slice(0, 12)} at ${path}: it is deleted with everything in it at finish-run\n`);
+}
+
+// The folder goes first, then git forgets the checkout (prune): no forced git remove, which the
+// driver never runs.
+function removeScratch(c: Ctx, path: string): void {
+  rmSync(path, { recursive: true, force: true });
+  git(c.repo, "worktree", "prune");
+}
+
+function clearScratch(c: Ctx): void {
+  const dir = join(c.dir, "scratch");
+  if (!existsSync(dir)) return;
+  const names = readdirSync(dir);
+  for (const n of names) removeScratch(c, join(dir, n));
+  rmSync(dir, { recursive: true, force: true });
+  if (names.length > 0) out(`scratch: deleted ${names.length} checkout(s): ${names.join(", ")}\n`);
+}
+
 // The lead's own work on the integration branch (acceptance tests, fixes after the gate),
 // committed by the driver: a sandboxed git can't write a linked worktree's index, and the
 // driver runs outside the sandbox.
@@ -1307,10 +1391,16 @@ function setAsideLeftovers(c: Ctx, t: Task, into: string): void {
 // wait for them to let go of its output.
 // The shell's own stderr goes to /dev/null, so its job notices ("[1]+ Done") don't end up in a
 // block's reason; the command's stderr is kept.
+// setsid where there is one (Linux): dash's set -m without a terminal turns job control off, so
+// the command would share this shell's group and the kills below would miss what it started.
 const GROUP_SH = `exec 3>&2 2>/dev/null
-set -m
 trap 'kill -TERM -$p 2>/dev/null; sleep 1; kill -KILL -$p 2>/dev/null; exit 143' TERM INT
-sh -c "$1" 2>&3 &
+if command -v setsid >/dev/null 2>&1; then
+  setsid sh -c "$1" 2>&3 &
+else
+  set -m
+  sh -c "$1" 2>&3 &
+fi
 p=$!
 wait $p
 s=$?
@@ -1330,6 +1420,7 @@ function briefFor(board: Board, t: Task, branch: string, template: string, here:
   const fill: Record<string, string> = {
     ID: t.id,
     TITLE: t.title,
+    BRIEF: t.brief === undefined ? "" : `${t.brief.trim()}\n\n`,
     RUN: board.run,
     BRANCH: branch,
     GOAL: board.spec.goal,

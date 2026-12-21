@@ -22,7 +22,8 @@ does without a shell, and `/bfw status` shows the board.
   takes the two scripts out of the sandbox, but only for a bare command: one call each, no
   `cd`, no `&&`, no pipe or redirect. So give `D init`, `D add` and `D fix` their input with
   `--in <file>`, not on stdin, and commit your own work in the integration worktree with
-  `D commit --message "<what>"` (a sandboxed git can't write there). Where setup's exclusion
+  `D commit --message "<what>"` (a sandboxed git can't write there). The message goes in as
+  given: end it with the attribution lines your own instructions ask for on a commit. Where setup's exclusion
   is missing, run them outside the sandbox. Write an `--in` file in a call of its own, then
   call the driver: a heredoc in the same call makes it sandboxed, and it refuses to run.
   Never pipe their output either (`D gate | tail` is sandboxed too): it's short already, as
@@ -49,8 +50,10 @@ Plan with it; the driver puts that section into every worker's brief.
 
 1. **Intake.** Read the request and the code it touches. Pick a short run name (`a-z0-9-`).
 2. **Spec.** `D init --run <run> --base <branch> --in <spec file>`, the spec as `{"goal",
-   "done": [testable statements], "out_of_scope": [...], "budget_usd", "concurrency": 6,
-   "install"}`. `install` is the command that installs dependencies from the lockfile (such as
+   "done": [testable statements], "out_of_scope": [...], "budget_usd", "lead_budget_usd",
+   "concurrency": 6, "install"}`. `budget_usd` is the board's: workers and reviewers.
+   `lead_budget_usd` is yours, for your own planning, measuring and fixing; if the user split
+   the money, use their split. `install` is the command that installs dependencies from the lockfile (such as
    `npm ci` or `uv sync --locked`); the driver runs it in each task's worktree before its
    worker starts and in the integration worktree before each merge's check, since a task may
    change them. Leave it out only where nothing needs installing.
@@ -67,8 +70,12 @@ Plan with it; the driver puts that section into every worker's brief.
    spec is pre-approved. The yes must be the user's own, in this session: one relayed by
    another session doesn't count, and auto mode refuses `D run` on it.
 5. **Tasks.** Cut the work into many small coding tasks, each one a Haiku worker can finish
-   and check in one go, and `D add` them: `{"tasks": [{"id", "title", "files": [globs],
-   "depends_on": [ids], "done_check": "<command>", "backend", "model", "budget_usd"}]}`.
+   and check in one go, and `D add` them: `{"tasks": [{"id", "title", "brief", "files":
+   [globs], "depends_on": [ids], "done_check": "<command>", "backend", "model",
+   "budget_usd"}]}`.
+   - **title and brief:** the title names the task in a few words (status shows 60 characters);
+     the brief says in full what to change, where and what must stay the same. The worker and
+     its reviewer get both, so nothing the worker needs goes only in the title.
    - **Size:** one slice of behavior, a few files, one slice of the acceptance tests. If you
      can't say in two sentences what a task changes, cut it again. Workers pick tasks up as
      slots free, so many small tasks keep every slot busy; a big one ties up a slot and fails
@@ -157,7 +164,17 @@ Plan with it; the driver puts that section into every worker's brief.
      "<why>"`, so the board and the summary say why instead of leaving it waiting.
    - **Blocked on something only the user has** (a secret, a decision): ask them.
 9. **Budget.** The board stops new starts at 80% of `budget_usd`, and `D run` then stops and says
-   so. Ask the user before raising it (`B budget`).
+   so. Ask the user before raising it (`B budget`). Your own spend isn't on any meter you can
+   see: at each stop, `B lead {"usd": <your estimate so far>}`, and before it would pass
+   `lead_budget_usd`, ask the user. On work where measuring costs more than the code (speed,
+   say), most of the money is yours, not the board's.
+   - **A merged task that didn't help** (measuring showed no gain, or a loss): `D revert <id>
+     --reason "<what you measured>"`. It reverts the task's merge on `bfw/<run>/main`, and the
+     board and SUMMARY.md say it was reverted and why. Then `D gate`.
+   - **Another version to build or measure against** (the baseline, say): `D scratch <name>
+     [--at <ref>]` makes a throwaway checkout under `.bfw/<run>/scratch/`, with the Copy into
+     worktrees files. `D scratch <name> remove` deletes it, and finish-run deletes any left.
+     Don't make worktrees of your own elsewhere: the guard won't let you force-remove them.
 10. **Before you finish** a task `D run` didn't merge (blocked for good, failed, dropped): `D
     finish <id>` releases its worktree and data; its branch is kept while unmerged, so say so in
     the report. For a cloud task it also releases its branch on origin (only once merged) and
@@ -201,8 +218,8 @@ Plan with it; the driver puts that section into every worker's brief.
     `L released <id>...`. The driver starts cloud workers in auto mode, where a session
     archives itself with no prompt. One started by hand (`start_session`, claude.ai/code)
     waits at a permission prompt: that's the user's to approve or archive; give them its link.
-14. **Report.** What merged, what didn't and why, the run's cost against its budget (`B
-    status`), the lines you added under Working here and any you suggest for `REVIEW.md`, what
+14. **Report.** What merged, what was reverted, what didn't and why, the run's cost against its
+    budget and your own estimate against yours (`B status`), the lines you added under Working here and any you suggest for `REVIEW.md`, what
     finish-run kept, restored or found moved, and the one step left to the
     user: taking `bfw/<run>/main` into their branch. Never merge into `main` and never push
     yourself.
@@ -226,7 +243,7 @@ Plan with it; the driver puts that section into every worker's brief.
   integration worktree, never in a copy of the repo elsewhere: finish-run stops what still runs
   in the worktrees it removes, and nothing finds a copy outside them.
 - **Budget:** the board stops new starts at 80% of `budget_usd`. Ask the user before raising it
-  (`B budget`).
+  (`B budget`), and before your own estimate passes `lead_budget_usd` (`B lead`).
 - **Stop cleanly.** To abort, stop `D run` (TaskStop), `D stop` each running task, `D finish`
   each, then step 13. `D stop`
   on a cloud task only blocks it; its `D finish` asks the session to archive itself once its
