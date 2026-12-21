@@ -49,5 +49,19 @@ test("S3 settings.local.json takes exactly the run's two scripts out of the sand
 
 test("S2 the settings template is already as prettier writes it, so a repo that lints with prettier passes", () => {
   const text = readFileSync(join(TEMPLATES, "settings.json"), "utf8");
-  assert.match(text, /^    "allow": \["mcp__claude-code-remote__archive_session"\],$/m);
+  assert.match(text, /^    "allow": \[\n      "mcp__claude-code-remote__archive_session",\n/m);
+});
+
+test("S4 settings let a worker edit, commit, push its bfw/ branch and run the checks without a prompt, and still deny force and main", () => {
+  const s = JSON.parse(readFileSync(join(TEMPLATES, "settings.json"), "utf8"));
+  const allow: string[] = s.permissions.allow;
+  const deny: string[] = s.permissions.deny;
+  for (const r of ["Edit", "Write", "Bash(git add *)", "Bash(git commit *)", "Bash(git push origin bfw/*)", "Bash(sh scripts/check.sh*)"]) {
+    assert.ok(allow.includes(r), `${r} allowed`);
+  }
+  // no allow rule pushes anything but a bfw/ branch
+  assert.deepEqual(allow.filter(r => r.startsWith("Bash(git push") && r !== "Bash(git push origin bfw/*)"), []);
+  for (const r of ["Bash(git push --force*)", "Bash(git push *--force*)", "Bash(git push * -f*)", "Bash(git push * +*)", "Bash(git push origin main*)"]) {
+    assert.ok(deny.includes(r), `${r} denied`);
+  }
 });

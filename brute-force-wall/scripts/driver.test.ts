@@ -894,6 +894,17 @@ test("C10 BFW_CLOUD_LAUNCH=manual skips the launch", () => {
   assert.ok(!existsSync(join(s.fakes, "calls.log")) || !/--cloud/.test(callsLog(s)));
 });
 
+test("C11 a cloud task left to start by hand warns when the default branch's settings would make its worker ask about routine work", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c"), cloudTask("d")] }));
+  const bare = s.ok(["start", "c"]).out;
+  assert.match(bare, /ask the user before each edit, commit and push: \.claude\/settings\.json on origin\/main doesn't allow Edit, Bash\(git commit \*\), Bash\(git push origin bfw\/\*\)/);
+  assert.match(bare, /auto mode if it takes one/);
+  allowArchive(s.repo, { permissions: { allow: ["mcp__claude-code-remote__archive_session", "Edit", "Write", "Bash(git commit *)", "Bash(git push origin bfw/*)"] } });
+  sh(s.repo, "git", "push", "-q", "origin", "main");
+  assert.doesNotMatch(s.ok(["start", "d"]).out, /ask the user before each edit/);
+});
+
 // ---------- cleanup is part of the run ----------
 
 async function oneMerged() {

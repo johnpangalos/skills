@@ -778,7 +778,8 @@ function startCloud(c: Ctx, board: Board, t: Task, branch: string): number {
       recordSession(c, t, got.session);
       return out(`${t.id}: cloud session ${got.session} started (https://claude.ai/code/${got.session})\n`);
     }
-    out(`${t.id}: claimed, but its cloud session didn't start: ${got.why}\nStart it with start_session (target "cloud") or at claude.ai/code, the brief in ${file} as its prompt, then run:\n  driver attach ${t.id} --session <its id>\n(remote branch record ${r})\n`);
+    const prompts = promptingRules(c);
+    out(`${t.id}: claimed, but its cloud session didn't start: ${got.why}\nStart it with start_session (target "cloud", in auto mode if it takes one) or at claude.ai/code, the brief in ${file} as its prompt, then run:\n  driver attach ${t.id} --session <its id>\n(remote branch record ${r})\n${prompts === undefined ? "" : `${prompts}\n`}`);
     return 0;
   } catch (err) {
     boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `couldn't start: ${(err as Error).message}` });
@@ -818,6 +819,27 @@ function archiveRuleProblem(c: Ctx): string | undefined {
     }
   }
   return undefined;
+}
+
+// What a worker does on every task. A session started with start_session may not run in auto
+// mode, and then it asks the user about each of these unless the settings it starts with allow it.
+const WORKER_RULES = ["Edit", "Bash(git commit *)", "Bash(git push origin bfw/*)"];
+
+// Why a hand-started cloud worker will ask the user about its routine work, or undefined: the
+// worker rules missing from .claude/settings.json on origin's default branch.
+function promptingRules(c: Ctx): string | undefined {
+  const def = /ref: refs\/heads\/(\S+)\s+HEAD/.exec(git(c.repo, "ls-remote", "--symref", "origin", "HEAD").out)?.[1];
+  if (def === undefined || git(c.repo, "fetch", "-q", "origin", `refs/heads/${def}`).code !== 0) return undefined;
+  const show = git(c.repo, "show", "FETCH_HEAD:.claude/settings.json");
+  let allow: unknown = [];
+  try {
+    if (show.code === 0) allow = (JSON.parse(show.out.replace(/^\uFEFF/, "")) as { permissions?: { allow?: unknown } } | null)?.permissions?.allow ?? [];
+  } catch {
+    return undefined; // archiveRuleProblem already refused a file that isn't JSON
+  }
+  const missing = WORKER_RULES.filter(r => !(Array.isArray(allow) && allow.includes(r)));
+  if (missing.length === 0) return undefined;
+  return `If that session doesn't run in auto mode, it will ask the user before each edit, commit and push: .claude/settings.json on origin/${def} doesn't allow ${missing.join(", ")}. The setup skill's settings do; ask the user before you commit them there.`;
 }
 
 function attach(c: Ctx, pos: string[]): number {

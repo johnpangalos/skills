@@ -140,9 +140,12 @@ Plan with it; the driver puts that section into every worker's brief.
 
    Cloud and subagent tasks: `D start <id>` pushes `bfw/<run>/main` to origin, claims a cloud
    task, writes its brief and starts its cloud session with `claude --cloud`; if it says the
-   session didn't start, start one with `start_session` (`target: "cloud"`), the brief file as
-   the prompt, then `D attach <id> --session <its id>` (if the app refuses, ask whether to run
-   the task locally instead). `D wait` reads a cloud task's pushed report; review it yourself
+   session didn't start, start one with `start_session` (`target: "cloud"`, in auto mode if it
+   takes a mode), the brief file as the prompt, then `D attach <id> --session <its id>` (if the
+   app refuses, ask whether to run the task locally instead). Such a session may run in the
+   cloud's default mode and ask the user about everything its settings don't allow, in every
+   worker: when `D start` warns of that, tell the user before starting more, and offer to commit
+   the setup skill's allow rules to the default branch. `D wait` reads a cloud task's pushed report; review it yourself
    with a fresh Haiku subagent and `D merge` or `D fix --in <findings file>`. For a subagent
    task, `B move` it to `running`, spawn an Agent described `bfw <id>` with the task in its
    prompt, and `B report` its answer, which must end with a `bfw-report` block. `D run` leaves
