@@ -107,9 +107,12 @@ Plan with it; the driver puts that section into every worker's brief.
      what fails.
    - **model:** `haiku`. A task Haiku finds too big comes back to you (step 8), and only then
      gets a stronger model. **budget_usd** caps a worker's spend: about $1-2 for a Haiku task.
-   - **backend:** `local`, which `D run` drives. `cloud` (code that needs only the repo, or when
-     this machine may sleep; needs an `origin` on GitHub) and `subagent` (read-only work such as
-     mapping code, which you run with the Agent tool) you start yourself, as in step 7.
+   - **backend:** `local`, which `D run` drives. `runner` (when you are a cloud session, or this
+     machine can't run enough workers; needs an `origin` on GitHub), which `D run` also drives,
+     on runners you start once (step 7). `cloud` (one cloud session per task, each a start and
+     an archive for the user to approve: use `runner` instead for more than a task or two) and
+     `subagent` (read-only work such as mapping code, which you run with the Agent tool) you
+     start yourself, as in step 7.
    - **Concurrency:** put `"concurrency": 6` in the spec at `D init` unless the user said
      otherwise: six local workers at once, each with its own builds and checks.
 6. **Your second stop: ask the user to approve the task plan.** Show `B status` and the
@@ -137,6 +140,20 @@ Plan with it; the driver puts that section into every worker's brief.
      then `D run` in the background again; it picks up where it left off and never starts or
      reviews a task twice. (With `--timeout-sec` it also exits 2 at the timeout, workers still
      running.)
+
+   Runner tasks: before `D run`, `D runners start --count <n>` (about one runner per two
+   workers you want at once; `--slots <s>` runs s tasks on each, default 1; board concurrency
+   at least n × s). It pushes `bfw/<run>/runners`, the queue the driver writes, and starts each
+   runner's cloud session; if it says one didn't start, start it with `start_session`
+   (`target: "cloud"`, in auto mode if it takes a mode), the brief file it names as the
+   prompt, then `D runners attach <name> --session <its id>`. That is the user's one approval
+   per runner. Each runner session runs `.bfw/runner.ts` from the queue, which starts every
+   task given to it as a fresh Haiku worker on its machine and pushes the result with what it
+   cost; `D run` then gives tasks to free runners, reviews, fixes and merges them as it does
+   local ones. `D runners` shows each runner and its tasks; a runner whose tasks stop reporting
+   fails them after the cloud timeout, so look at its session. The runner sessions' own cost
+   (a little each time they rerun the script) is the lead's, not on the board. `D finish-run`
+   deletes the queue, and each runner then archives its session.
 
    Cloud and subagent tasks: `D start <id>` pushes `bfw/<run>/main` to origin, claims a cloud
    task, writes its brief and starts its cloud session with `claude --cloud`; if it says the

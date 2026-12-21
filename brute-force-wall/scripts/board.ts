@@ -10,7 +10,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
-export type Backend = "local" | "cloud" | "subagent";
+export type Backend = "local" | "cloud" | "runner" | "subagent";
 export type State = "todo" | "running" | "review" | "merged" | "failed" | "split" | "blocked";
 export type Task = {
   id: string;
@@ -62,7 +62,7 @@ export class Fail extends Error {}
 // case, so the match does too.
 export const JUDGED = /^(tests\/acceptance(\/|$)|REVIEW\.md$|scripts\/check\.sh$|\.claude\/hooks(\/|$)|\.claude\/settings[^/]*\.json$)/i;
 
-const BACKENDS = new Set(["local", "cloud", "subagent"]);
+const BACKENDS = new Set(["local", "cloud", "runner", "subagent"]);
 const MOVES: Record<State, State[]> = {
   todo: ["running", "failed"],
   running: ["review", "failed", "split", "blocked"],
@@ -92,12 +92,12 @@ const PAUSE_AT = 0.8; // dispatch stops once this share of the run's budget is s
 
 const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdin)
   init    {goal, done[], out_of_scope[], budget_usd?, lead_budget_usd?, concurrency?, install?, base?}
-  add     {tasks: [{id, title, brief?, files[], depends_on[], done_check, backend: local|cloud|subagent, model, budget_usd?}]}
+  add     {tasks: [{id, title, brief?, files[], depends_on[], done_check, backend: local|cloud|runner|subagent, model, budget_usd?}]}
           (title names the task; brief says in full what to do, and reaches the worker and reviewer)
   edit    {id, done_check?, depends_on?, brief?}   a todo, blocked or failed task's check, dependencies or brief
   move    {id, to, worker?, branch?, verified_sha?, reason?, note?}   todo → running → review → merged;
           running → failed | split | blocked; review → running (one fix round) | failed | blocked;
-          blocked | failed → todo (another worker, on the same branch; not a cloud task, and
+          blocked | failed → todo (another worker, on the same branch; not a cloud or runner task, and
           model may change) | merged (the lead did the work itself); todo → failed (dropped,
           with the reason)
   worker  {id, worker}     record the pid of a running task's worker (the driver claims the task
@@ -305,7 +305,7 @@ function move(board: Board, t: Task, to: State, input: Record<string, unknown>):
     t.rounds += 1;
   }
   if (to === "failed" && t.state === "todo" && (typeof input.reason !== "string" || input.reason.trim() === "")) throw new Fail(`${t.id}: dropping a task that never ran needs the reason`);
-  if (to === "todo" && t.backend === "cloud") throw new Fail(`${t.id} is a cloud task: its branch is on origin, made by its own session, so another worker can't take it up; add a new task instead`);
+  if (to === "todo" && (t.backend === "cloud" || t.backend === "runner")) throw new Fail(`${t.id} is a ${t.backend} task: its branch is on origin, made on another machine, so another worker can't take it up; add a new task instead`);
   if (to === "todo") {
     // another worker, on the same branch: it gets its own fix round, and the reason the last one
     // stopped stays for its brief
@@ -388,9 +388,10 @@ function newTask(raw: unknown, parent: string): Task {
     cost_usd: 0,
   };
   if (t.files.length === 0) throw new Fail(`${t.id}: files can't be empty`);
-  if (!BACKENDS.has(t.backend)) throw new Fail(`${t.id}: backend must be local, cloud or subagent`);
+  if (!BACKENDS.has(t.backend)) throw new Fail(`${t.id}: backend must be local, cloud, runner or subagent`);
   if (!ID.test(t.id)) throw new Fail(`task id ${t.id} is too long`);
   if (t.id === "main") throw new Fail("task id main is taken: the run's integration branch is bfw/<run>/main");
+  if (t.id === "runners") throw new Fail("task id runners is taken: the runners' queue is bfw/<run>/runners");
   if (r.budget_usd !== undefined) t.budget_usd = money(r.budget_usd, "budget_usd");
   if (r.brief !== undefined) t.brief = str(r.brief, "brief");
   if (parent) t.parent = parent;

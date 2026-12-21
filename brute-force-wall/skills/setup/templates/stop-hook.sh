@@ -25,6 +25,13 @@ else
     bfw/*/*) worker=1 ;;
   esac
 fi
+# A runner's session (runner.ts marks its checkout) runs no code of its own: its workers are
+# checked, each with its done check.
+if [ -z "$worker" ] && [ -f "$dir/.bfw/runner-session" ]; then
+  echo "bfw: a runner's session; its workers' done checks are what's checked" >&2
+  echo ok
+  exit 0
+fi
 if [ -n "$worker" ]; then
   if [ -z "$(printf '%s' "$BFW_DONE_CHECK" | tr -d '[:space:]')" ]; then
     echo "bfw: a worker, and no done check was passed in, so nothing was checked here; the lead's merge runs the done check" >&2

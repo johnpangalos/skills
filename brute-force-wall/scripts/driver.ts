@@ -28,6 +28,10 @@
 //                                             integration branch: merged, and released
 //   node driver.ts drop <task> --reason <why> --dir …   retire a todo task: it fails, with why
 //   node driver.ts gate --dir …               scripts/check.sh on the integration worktree
+//   node driver.ts runners start --count <n> [--slots <s>] --dir …   cloud runners: sessions that
+//                                             each run tasks as fresh workers on their own machine
+//   node driver.ts runners attach <name> --session <id> --dir …   record a runner started by hand
+//   node driver.ts runners --dir …            each runner, its session and its tasks
 //
 // Run it from the repo. Branch names: bfw/<run>/main for the run, bfw/<run>/<task> for tasks (git
 // can't hold a branch bfw/<run> beside branches under it). The driver never pushes, opens PRs,
@@ -41,6 +45,8 @@ import { REBUILDABLE, repoRebuildable } from "./rebuildable.ts";
 const LEDGER = new URL("./ledger.ts", import.meta.url).pathname;
 const BRIEF = new URL("../skills/worker/brief.md", import.meta.url).pathname;
 const CLOUD_BRIEF = new URL("../skills/worker/cloud-brief.md", import.meta.url).pathname;
+const RUNNER_BRIEF = new URL("../skills/worker/runner-brief.md", import.meta.url).pathname;
+const RUNNER = new URL("./runner.ts", import.meta.url).pathname;
 const INTEGRATION = "_integration";
 const TOOLS = "Bash,Read,Edit,Write,Glob,Grep,Agent,Skill";
 const RUN_ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
@@ -87,6 +93,14 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
                                   .bfw/<run>/scratch/<name>, to build or measure another version;
                                   \`scratch <name> remove\` deletes it; finish-run deletes them all
   attach <task> --session <id>    record the cloud session started for a cloud task
+  runners start --count <n> [--slots <s>]
+                                  start n cloud runners, each running up to s runner tasks at a time
+                                  (default 1) as fresh workers on its own machine: one session start
+                                  to approve per runner, not per task; run then drives runner tasks
+                                  like local ones
+  runners attach <name> --session <id>
+                                  record the cloud session started by hand for a runner
+  runners                         each runner, its session and the tasks it has
   gate                            run scripts/check.sh on the integration worktree
 init, add and fix also take --in <file> in place of stdin: a command with no redirect can run
 outside the sandbox through a sandbox.excludedCommands entry`;
@@ -127,7 +141,7 @@ function main(argv: string[]): number | Promise<number> {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number | Promise<number>> = { init, add, commit, start, attach, poll, wait, run, fix, merge, finish, "finish-run": finishRun, stop, retry, edit, resolve: resolveTask, drop, revert, scratch, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number | Promise<number>> = { init, add, commit, start, attach, poll, wait, run, fix, merge, finish, "finish-run": finishRun, stop, retry, edit, resolve: resolveTask, drop, revert, scratch, runners, gate };
 
 // ---------- commands ----------
 
@@ -204,6 +218,7 @@ function start(c: Ctx, pos: string[]): number {
   const earlier = t.backend === "local" && (t.attempts ?? 0) > 0 ? earlierWork(c, branch, path) : undefined;
   if (earlier === undefined) notThere(c, branch, path);
   if (t.backend === "cloud") return startCloud(c, board, t, branch);
+  if (t.backend === "runner") return startRunner(c, board, t, branch);
 
   // Claim the task first, under the board's lock: of two starts racing for clashing files, one
   // wins here and the other has made nothing yet.
@@ -277,6 +292,7 @@ function fix(c: Ctx, pos: string[]): number {
   const findings = input(c).trim();
   if (findings === "") throw new Fail("put the findings to fix on stdin or in --in <file>");
   if (t.backend === "cloud") return fixCloud(c, t, findings);
+  if (t.backend === "runner") return fixRunner(c, t, findings);
   return fixLocal(c, t, findings);
 }
 
@@ -397,7 +413,7 @@ function wait(c: Ctx): number {
   for (;;) {
     const cloud = Date.now() >= cloudAt;
     if (cloud) cloudAt = Date.now() + cloudEvery;
-    const changed = pollOnce(c, cloud);
+    const changed = pollOnce(c, cloud ? "all" : "none");
     if (changed.length > 0) return out(changed.join(""));
     const running = needBoard(c).tasks.filter(t => t.state === "running" && t.backend !== "subagent");
     if (running.length === 0) return out("nothing running\n");
@@ -406,13 +422,14 @@ function wait(c: Ctx): number {
   }
 }
 
-// Reads every finished local worker into the board; returns a line per task it moved.
-function pollOnce(c: Ctx, cloud = true): string[] {
+// Reads every finished worker into the board; returns a line per task it moved. Those on origin
+// (cloud and runner tasks) are a fetch each: remote says which to ask this time.
+function pollOnce(c: Ctx, remote: "all" | "runner" | "none" = "all"): string[] {
   const moved: string[] = [];
   for (const t of needBoard(c).tasks) {
     if (t.state !== "running") continue;
-    if (t.backend === "cloud") {
-      if (!cloud) continue;
+    if (t.backend === "cloud" || t.backend === "runner") {
+      if (remote === "none" || (remote === "runner" && t.backend !== "runner")) continue;
       const line = pollCloud(c, t);
       if (line !== undefined) moved.push(line);
       continue;
@@ -453,6 +470,8 @@ const REVIEW_ALLOWED = "Read,Grep,Glob,Bash(git show:*),Bash(git log:*)";
 // git show and git log write files with --output
 const REVIEW_DENIED = "Bash(git *--output*)";
 const LEAD = new Set(["blocked", "failed", "split"]);
+// the backends run drives end to end: workers it starts here, and runners' workers on theirs
+const DRIVEN = new Set(["local", "runner"]);
 
 async function run(c: Ctx): Promise<number> {
   const limit = c.flags["timeout-sec"] === undefined ? Infinity : Number(c.flags["timeout-sec"]);
@@ -486,11 +505,17 @@ async function loop(c: Ctx, until: number, every: number): Promise<number> {
   if (first.tasks.length === 0) return out("nothing to do: the board has no tasks\n");
   // what the lead already knows about doesn't wake it again
   const known = new Set(first.tasks.filter(t => LEAD.has(t.state)).map(t => t.id));
+  // a runner task's report is a fetch from origin, so it is asked for less often
+  const remoteEvery = Number(process.env.BFW_CLOUD_POLL_SEC ?? 30) * 1000;
+  let remoteAt = 0;
   for (;;) {
-    for (const line of pollOnce(c, false)) out(line);
-    for (const t of needBoard(c).tasks) if (t.state === "review" && t.backend === "local") review(c, t);
+    const due = Date.now() >= remoteAt;
+    if (due) remoteAt = Date.now() + remoteEvery;
+    for (const line of pollOnce(c, due ? "runner" : "none")) out(line);
+    for (const t of needBoard(c).tasks) if (t.state === "review" && DRIVEN.has(t.backend)) review(c, t);
     for (const t of needBoard(c).tasks) {
-      if (t.state !== "todo" || t.backend !== "local" || whyNot(needBoard(c), t) !== undefined) continue;
+      if (t.state !== "todo" || !DRIVEN.has(t.backend) || whyNot(needBoard(c), t) !== undefined) continue;
+      if (t.backend === "runner" && freeRunner(c) === undefined) continue;
       try {
         start(c, [t.id]);
       } catch (err) {
@@ -502,7 +527,7 @@ async function loop(c: Ctx, until: number, every: number): Promise<number> {
     // the lead gets them together, once nothing else can move.
     const lead = b.tasks.filter(t => LEAD.has(t.state) && !known.has(t.id));
     if (b.tasks.every(t => t.state === "merged")) return out(`all ${b.tasks.length} tasks merged\n`);
-    const active = b.tasks.filter(t => (t.state === "running" || t.state === "review") && t.backend === "local");
+    const active = b.tasks.filter(t => (t.state === "running" || t.state === "review") && DRIVEN.has(t.backend));
     if (active.length === 0) return lead.length > 0 ? stopFor(b, "needs the lead", lead) : stopFor(b, "nothing more can start without the lead", b.tasks.filter(t => t.state !== "merged"));
     if (Date.now() > until) return stopFor(b, "still working at the timeout", [...lead, ...active]);
     // a real wait, not a blocking one: Node reaps the workers and reviewers this process started
@@ -513,7 +538,7 @@ async function loop(c: Ctx, until: number, every: number): Promise<number> {
 
 function stopFor(b: Board, why: string, tasks: Task[]): number {
   const line = (t: Task) => {
-    if (t.state === "todo") return `${t.id}: ${t.backend === "local" ? `todo, ${whyNot(b, t) ?? "ready"}` : `a ${t.backend} task: start it yourself`}`;
+    if (t.state === "todo") return `${t.id}: ${DRIVEN.has(t.backend) ? `todo, ${whyNot(b, t) ?? (t.backend === "runner" ? "waiting for a runner (driver runners start, if none are)" : "ready")}` : `a ${t.backend} task: start it yourself`}`;
     return `${t.id}: ${t.state}${t.reason ? `: ${t.reason}` : ""}`;
   };
   out(`${why}:\n${tasks.map(t => `  ${line(t)}\n`).join("")}`);
@@ -528,7 +553,13 @@ function review(c: Ctx, t: Task): void {
   const block = (reason: string) => out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason }));
   let result = resultOf(stream);
   if (result === undefined) {
-    if (!existsSync(pidFile)) return launchReviewer(c, t, stream, pidFile);
+    if (!existsSync(pidFile)) {
+      if (t.backend === "runner") {
+        const why = reviewTree(c, t);
+        if (why !== undefined) return void block(`review: ${why}`);
+      }
+      return launchReviewer(c, t, stream, pidFile);
+    }
     if (alive(Number(readFileSync(pidFile, "utf8")))) return;
     // it may have written its result as it exited
     result = resultOf(stream);
@@ -544,7 +575,8 @@ function review(c: Ctx, t: Task): void {
   const findings = verdict.findings.map(f => `- ${f}`).join("\n");
   if (t.rounds >= 1) return void block(`review after the fix round: ${verdict.findings.join("; ")}`);
   try {
-    fixLocal(c, t, findings);
+    if (t.backend === "runner") fixRunner(c, t, findings);
+    else fixLocal(c, t, findings);
   } catch (err) {
     // left in review, the next pass would read this verdict, and count its cost, again
     block(`review found problems, and the fix round couldn't start (${(err as Error).message}): ${verdict.findings.join("; ")}`);
@@ -641,7 +673,7 @@ function merge(c: Ctx, pos: string[]): number {
   const t = task(board, pos[0]);
   // a task blocked at its merge (its check failed there, say), after its review passed, is tried
   // again once the lead fixed what failed; one its worker or reviewer blocked goes through retry
-  const again = t.state === "blocked" && t.backend === "local" && t.blocked_at === "merge" && t.verified_sha !== undefined;
+  const again = t.state === "blocked" && DRIVEN.has(t.backend) && t.blocked_at === "merge" && t.verified_sha !== undefined;
   if (t.state === "blocked" && !again) throw new Fail(`${t.id} was blocked before its merge (by its worker or its review), not at it: retry it instead`);
   if (t.state !== "review" && !again) throw new Fail(`${t.id} is ${t.state}; only a task in review merges`);
   const wt = join(c.dir, "worktrees", t.id);
@@ -654,7 +686,7 @@ function merge(c: Ctx, pos: string[]): number {
     return 1;
   };
   let head: string;
-  if (t.backend === "cloud") {
+  if (t.backend === "cloud" || t.backend === "runner") {
     const got = cloudHead(c, t, branch);
     if (typeof got !== "string") return block(got.why);
     head = got;
@@ -825,9 +857,9 @@ function archiveRuleProblem(c: Ctx): string | undefined {
 // mode, and then it asks the user about each of these unless the settings it starts with allow it.
 const WORKER_RULES = ["Edit", "Bash(git commit *)", "Bash(git push origin bfw/*)"];
 
-// Why a hand-started cloud worker will ask the user about its routine work, or undefined: the
-// worker rules missing from .claude/settings.json on origin's default branch.
-function promptingRules(c: Ctx): string | undefined {
+// Why a hand-started cloud session will ask the user about its routine work, or undefined: the
+// rules missing from .claude/settings.json on origin's default branch.
+function promptingRules(c: Ctx, rules = WORKER_RULES, doing = "each edit, commit and push"): string | undefined {
   const def = /ref: refs\/heads\/(\S+)\s+HEAD/.exec(git(c.repo, "ls-remote", "--symref", "origin", "HEAD").out)?.[1];
   if (def === undefined || git(c.repo, "fetch", "-q", "origin", `refs/heads/${def}`).code !== 0) return undefined;
   const show = git(c.repo, "show", "FETCH_HEAD:.claude/settings.json");
@@ -837,9 +869,9 @@ function promptingRules(c: Ctx): string | undefined {
   } catch {
     return undefined; // archiveRuleProblem already refused a file that isn't JSON
   }
-  const missing = WORKER_RULES.filter(r => !(Array.isArray(allow) && allow.includes(r)));
+  const missing = rules.filter(r => !(Array.isArray(allow) && allow.includes(r)));
   if (missing.length === 0) return undefined;
-  return `If that session doesn't run in auto mode, it will ask the user before each edit, commit and push: .claude/settings.json on origin/${def} doesn't allow ${missing.join(", ")}. The setup skill's settings do; ask the user before you commit them there.`;
+  return `If a session doesn't run in auto mode, it will ask the user before ${doing}: .claude/settings.json on origin/${def} doesn't allow ${missing.join(", ")}. The setup skill's settings do; ask the user before you commit them there.`;
 }
 
 function attach(c: Ctx, pos: string[]): number {
@@ -887,6 +919,234 @@ function launchCloud(c: Ctx, t: Task, prompt: string): { session: string } | { w
   return { why: `claude --cloud printed no session id (exit ${r.status ?? r.signal})${said ? `: ${said}` : ""}` };
 }
 
+// ---------- runners ----------
+// A runner is a cloud session lent to the run: runner.ts there runs each runner task the driver
+// hands it as a fresh `claude -p` worker on that machine, and pushes the result as a cloud worker
+// does, with what the worker cost. The user approves one session start (and one archive) per
+// runner, not per task, and run drives runner tasks as it does local ones. Tasks are handed over
+// on bfw/<run>/runners, which only the driver writes: .bfw/runner.ts and runners.json, and an
+// assignment per task under queue/<runner>/. finish-run deletes it, and the runners then stop.
+
+type Runners = { names: string[]; slots: number; sessions: Record<string, string> };
+
+// The commands a runner session runs: allowed, it asks the user nothing while the run goes on.
+const RUNNER_RULES = ["Bash(git restore --source=refs/bfw/runners *)", "Bash(node .bfw/runner.ts *)"];
+
+function readRunners(c: Ctx): Runners | undefined {
+  const f = join(c.dir, "runners.json");
+  return existsSync(f) ? (JSON.parse(readFileSync(f, "utf8")) as Runners) : undefined;
+}
+
+function saveRunners(c: Ctx, r: Runners): void {
+  writeFileSync(join(c.dir, "runners.json"), `${JSON.stringify(r, null, 2)}\n`);
+}
+
+function runners(c: Ctx, pos: string[]): number {
+  if (pos[0] === "start") return runnersStart(c);
+  if (pos[0] === "attach") return runnersAttach(c, pos[1]);
+  if (pos[0] !== undefined) throw new Fail(`no runners ${pos[0]}: use runners start, runners attach <name> or runners`);
+  const r = readRunners(c);
+  if (r === undefined) return out("no runners for this run: driver runners start --count <n>\n");
+  const board = needBoard(c);
+  return out(
+    r.names
+      .map(n => {
+        const mine = board.tasks.filter(t => t.worker === `runner:${n}` && (t.state === "running" || t.state === "review"));
+        return `${n}\t${r.sessions[n] ? `https://claude.ai/code/${r.sessions[n]}` : "(no session attached)"}\t${mine.map(t => `${t.id} (${t.state})`).join(", ") || "idle"}\n`;
+      })
+      .join(""),
+  );
+}
+
+function runnersStart(c: Ctx): number {
+  needBoard(c);
+  if (readRunners(c) !== undefined) throw new Fail("this run's runners are started already: driver runners shows them");
+  const count = Number(c.flags.count ?? "");
+  const slots = Number(c.flags.slots ?? 1);
+  if (!Number.isInteger(count) || count < 1 || count > 20) throw new Fail("--count takes the number of runners, 1 to 20");
+  if (!Number.isInteger(slots) || slots < 1 || slots > 8) throw new Fail("--slots takes the number of tasks a runner runs at once, 1 to 8");
+  if (git(c.repo, "remote", "get-url", "origin").code !== 0) throw new Fail("runners need an origin remote to share branches through");
+  const branch = `bfw/${c.run}/runners`;
+  if (git(c.repo, "ls-remote", "--exit-code", "origin", `refs/heads/${branch}`).code === 0) throw new Fail(`${branch} already exists on origin`);
+  const rule = archiveRuleProblem(c);
+  if (rule !== undefined) throw new Fail(rule);
+  const p = pushIntegration(c);
+  if (p !== undefined) throw new Fail(p);
+  const names = Array.from({ length: count }, (_, i) => `r${i + 1}`);
+  const rec = ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", branch);
+  writeQueue(c, { ".bfw/runner.ts": readFileSync(RUNNER, "utf8"), "runners.json": `${JSON.stringify({ run: c.run, names, slots }, null, 2)}\n` });
+  ledger(c, "live", rec);
+  saveRunners(c, { names, slots, sessions: {} });
+  out(`${branch} on origin holds the runners' queue\n`);
+  mkdirSync(join(c.dir, "briefs"), { recursive: true });
+  const here = workingHere(c);
+  for (const name of names) {
+    const fill: Record<string, string> = { RUN: c.run, NAME: name, WORKING_HERE: here === "" ? "" : `## Working in this repo\n\nFrom the repo's BRUTE_FORCE_WALL.md:\n\n${here}\n` };
+    const brief = readFileSync(RUNNER_BRIEF, "utf8").replace(/\{\{([A-Z_]+)\}\}/g, (m, k: string) => fill[k] ?? m);
+    const file = join(c.dir, "briefs", `runner-${name}.md`);
+    writeFileSync(file, brief);
+    const got = launchCloud(c, { id: `runner-${name}` } as Task, brief);
+    if ("session" in got) {
+      recordRunner(c, name, got.session);
+      out(`runner ${name}: session ${got.session} started (https://claude.ai/code/${got.session})\n`);
+    } else {
+      out(`runner ${name}: its session didn't start: ${got.why}\nStart it with start_session (target "cloud", in auto mode if it takes one) or at claude.ai/code, the brief in ${file} as its prompt, then run:\n  driver runners attach ${name} --session <its id>\n`);
+    }
+  }
+  const prompts = promptingRules(c, RUNNER_RULES, "each call of its runner script");
+  if (prompts !== undefined) out(`${prompts}\n`);
+  return 0;
+}
+
+function runnersAttach(c: Ctx, name: string | undefined): number {
+  const r = readRunners(c);
+  if (r === undefined) throw new Fail("no runners for this run: driver runners start --count <n>");
+  if (name === undefined || !r.names.includes(name)) throw new Fail(`no runner ${JSON.stringify(name ?? "")}: this run's are ${r.names.join(", ")}`);
+  if (r.sessions[name]) throw new Fail(`runner ${name} is attached to ${r.sessions[name]} already`);
+  const session = c.flags.session ?? "";
+  if (!/^(session_|cse_)[A-Za-z0-9_-]{1,100}$/.test(session)) throw new Fail(`--session ${JSON.stringify(session)} isn't a cloud session id (session_… or cse_…)`);
+  recordRunner(c, name, session);
+  return out(`runner ${name}: ${session}\n`);
+}
+
+function recordRunner(c: Ctx, name: string, session: string): void {
+  ledger(c, "live", ledger(c, "plan", "cloud-session", "--session", session, "--task", `runner-${name}`));
+  const r = readRunners(c)!;
+  r.sessions[name] = session;
+  saveRunners(c, r);
+}
+
+// The runner with the most room, if any has a slot free.
+function freeRunner(c: Ctx): string | undefined {
+  const r = readRunners(c);
+  if (r === undefined) return undefined;
+  const board = needBoard(c);
+  const load = (n: string) => board.tasks.filter(t => t.state === "running" && t.worker === `runner:${n}`).length;
+  return r.names.filter(n => load(n) < r.slots).sort((a, b) => load(a) - load(b))[0];
+}
+
+function startRunner(c: Ctx, board: Board, t: Task, branch: string): number {
+  const r = readRunners(c);
+  if (r === undefined) throw new Fail(`${t.id} is a runner task, and this run has no runners: start them with driver runners start --count <n>`);
+  const name = freeRunner(c);
+  if (name === undefined) throw new Fail(`every runner is busy (${r.slots} task${r.slots > 1 ? "s" : ""} each)`);
+  if (git(c.repo, "ls-remote", "--exit-code", "origin", `refs/heads/${branch}`).code === 0) throw new Fail(`branch ${branch} already exists on origin`);
+  const problem = integrationProblem(c);
+  if (problem !== undefined) throw new Fail(problem);
+  out(boardOp(c.dir, "move", { id: t.id, to: "running", branch, worker: `runner:${name}` }));
+  try {
+    const p = pushIntegration(c);
+    if (p !== undefined) throw new Fail(p);
+    ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", branch, "--into", `bfw/${c.run}/main`, "--task", t.id);
+    let brief = briefFor(board, t, branch, BRIEF, workingHere(c));
+    if (t.note) brief += `\n## A note from the lead\n\nThe lead's note: ${t.note}\n`;
+    mkdirSync(join(c.dir, "briefs"), { recursive: true });
+    writeFileSync(join(c.dir, "briefs", `${t.id}.md`), brief);
+    const base = mustGit(c.repo, "rev-parse", `bfw/${c.run}/main`);
+    writeQueue(c, { [`queue/${name}/${t.id}.json`]: assignment(board, t, branch, base, 0, brief) });
+    return out(`${t.id}: given to runner ${name}, on ${branch}\n`);
+  } catch (err) {
+    boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `couldn't start: ${(err as Error).message}` });
+    throw err;
+  }
+}
+
+function assignment(board: Board, t: Task, branch: string, base: string, round: number, prompt: string, brief?: string): string {
+  const a = { task: t.id, round, branch, base, model: t.model, ...(t.budget_usd === undefined ? {} : { budget_usd: t.budget_usd }), ...(board.install === undefined ? {} : { install: board.install }), done_check: t.done_check, prompt, ...(brief === undefined ? {} : { brief }) };
+  return `${JSON.stringify(a, null, 2)}\n`;
+}
+
+// A runner task's fix round: a round 1 assignment on the same runner, which resumes the worker's
+// session where it still has it. As for a cloud task, poll waits for a new report on top of the
+// first one.
+function fixRunner(c: Ctx, t: Task, findings: string): number {
+  const name = t.worker?.replace(/^runner:/, "");
+  if (!name) throw new Fail(`${t.id} has no runner`);
+  const branch = t.branch ?? `bfw/${c.run}/${t.id}`;
+  const f = git(c.repo, "fetch", "-q", "origin", `refs/heads/${branch}`);
+  if (f.code !== 0) throw new Fail(`couldn't fetch ${branch}: ${f.err.trim().split("\n")[0]}`);
+  const tip = mustGit(c.repo, "rev-parse", "FETCH_HEAD");
+  const prompt = `The lead's review of your work found the problems below. Fix them in this worktree, run the done check and scripts/check.sh again, commit, and end with a new bfw-report block.\n\n${findings}`;
+  const briefFile = join(c.dir, "briefs", `${t.id}.md`);
+  const board = needBoard(c);
+  writeQueue(c, { [`queue/${name}/${t.id}.json`]: assignment(board, t, branch, mustGit(c.repo, "rev-parse", `bfw/${c.run}/main`), t.rounds + 1, prompt, existsSync(briefFile) ? readFileSync(briefFile, "utf8") : undefined) });
+  writeFileSync(join(c.dir, "briefs", `${t.id}.fix-base`), `${tip}\n`);
+  out(boardOp(c.dir, "move", { id: t.id, to: "running", worker: `runner:${name}` }));
+  return out(`${t.id}: fix round given to runner ${name}\n`);
+}
+
+// Takes a task off its runner's queue: the runner stops its worker, if any, and drops its worktree.
+// Never fails the caller: a runner that can't hear it stops with the run.
+function unassign(c: Ctx, t: Task): void {
+  const name = t.worker?.replace(/^runner:/, "");
+  if (!name || readRunners(c) === undefined) return;
+  try {
+    writeQueue(c, { [`queue/${name}/${t.id}.json`]: null });
+  } catch (err) {
+    process.stderr.write(`${t.id}: couldn't take it off runner ${name}'s queue: ${(err as Error).message}\n`);
+  }
+}
+
+// A runner task's code on this machine, for its reviewer: its verified commit as a local branch
+// (cloudHead) in a worktree the ledger holds. Returns why not, or undefined.
+function reviewTree(c: Ctx, t: Task): string | undefined {
+  const branch = t.branch ?? `bfw/${c.run}/${t.id}`;
+  const got = cloudHead(c, t, branch);
+  if (typeof got !== "string") return got.why;
+  const path = join(c.dir, "worktrees", t.id);
+  if (existsSync(path)) return undefined;
+  const w = ledger(c, "plan", "worktree", "--repo", c.repo, "--path", path, "--branch", branch);
+  mustGit(c.repo, "worktree", "add", "-q", path, branch);
+  ledger(c, "live", w);
+  return undefined;
+}
+
+// Changes files on bfw/<run>/runners (null deletes one) in one commit on top of origin's copy,
+// pushed without force: only the driver writes there. No worktree: a private index builds it.
+function writeQueue(c: Ctx, files: Record<string, string | null>): void {
+  const branch = `bfw/${c.run}/runners`;
+  const ls = git(c.repo, "ls-remote", "origin", `refs/heads/${branch}`);
+  if (ls.code !== 0) throw new Fail(`couldn't reach origin: ${ls.err.trim().split("\n")[0]}`);
+  const tip = ls.out.split(/\s/)[0] ?? "";
+  if (tip !== "") {
+    const f = git(c.repo, "fetch", "-q", "origin", `refs/heads/${branch}`);
+    if (f.code !== 0) throw new Fail(`couldn't fetch ${branch}: ${f.err.trim().split("\n")[0]}`);
+  }
+  const index = join(c.dir, "runners.index");
+  rmSync(index, { force: true });
+  const g = (args: string[], input?: string) => {
+    const r = spawnSync("git", args, { cwd: c.repo, encoding: "utf8", input, env: { ...process.env, GIT_INDEX_FILE: index } });
+    if (r.status !== 0) throw new Fail(`git ${args[0]}: ${(r.stderr || r.stdout).trim().split("\n")[0]}`);
+    return r.stdout.trim();
+  };
+  try {
+    g(tip === "" ? ["read-tree", "--empty"] : ["read-tree", tip]);
+    for (const [path, content] of Object.entries(files)) {
+      if (content === null) g(["rm", "-q", "--cached", "--ignore-unmatch", "--", path]);
+      else g(["update-index", "--add", "--cacheinfo", `100644,${g(["hash-object", "-w", "--stdin"], content)},${path}`]);
+    }
+    const tree = g(["write-tree"]);
+    if (tip !== "" && tree === mustGit(c.repo, "rev-parse", `${tip}^{tree}`)) return;
+    const sha = g(["commit-tree", tree, ...(tip === "" ? [] : ["-p", tip]), "-m", "bfw: the runners' queue"]);
+    const p = git(c.repo, "push", "-q", "origin", `${sha}:refs/heads/${branch}`);
+    if (p.code !== 0) throw new Fail(`couldn't push ${branch}: ${(p.err || p.out).trim().split("\n")[0]}`);
+  } finally {
+    rmSync(index, { force: true });
+  }
+}
+
+// finish-run's first step for a run with runners: the queue branch goes (it holds no work of the
+// run's), and each runner, finding it gone, stops its workers and its session archives itself.
+function stopRunners(c: Ctx): void {
+  if (readRunners(c) === undefined) return;
+  const branch = `bfw/${c.run}/runners`;
+  for (const x of readLedger(c).filter(r => r.kind === "remote-branch" && r.name === branch && r.state !== "released" && r.state !== "gone")) {
+    const sha = git(c.repo, "ls-remote", "origin", `refs/heads/${branch}`).out.split(/\s/)[0] ?? "";
+    const d = sha === "" ? runLedger(c, "released", x.id!) : runLedger(c, "discard", x.id!, "--sha", sha, "--reason", "the runners' queue: it holds no work of the run's");
+    out(d.code === 0 ? `runners: stopped (${branch} deleted); each runner's session archives itself\n` : `runners: couldn't delete ${branch}: ${d.err.trim()}\n`);
+  }
+}
+
 // Reads a running cloud task's pushed report, if there is one; returns a line if it moved.
 function pollCloud(c: Ctx, t: Task): string | undefined {
   const branch = t.branch ?? `bfw/${c.run}/${t.id}`;
@@ -912,6 +1172,9 @@ function pollCloud(c: Ctx, t: Task): string | undefined {
       if (bad !== undefined) return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `the report commit ${bad}; it must be an empty commit on top of the work` });
       const parent = git(c.repo, "rev-parse", "--verify", "--quiet", `${tip}^1`).out.trim();
       const sha = /"verified_sha"\s*:\s*"([0-9a-f]{7,40})"/.exec(message)?.[1];
+      // a runner adds what its worker cost, which a cloud session can't see
+      const cost = t.backend === "runner" ? Number(/^bfw-cost-usd: ([0-9.]+)$/m.exec(message)?.[1]) : NaN;
+      if (cost > 0) boardOp(c.dir, "cost", { id: t.id, usd: cost });
       if (sha !== undefined && !parent.startsWith(sha)) {
         return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `the report's verified_sha ${sha} isn't the commit under the report (${parent.slice(0, 12)})` });
       }
@@ -927,7 +1190,8 @@ function pollCloud(c: Ctx, t: Task): string | undefined {
   const limit = Number(process.env.BFW_CLOUD_TIMEOUT_MIN ?? 90) * 60_000;
   const since = Date.parse(t.started_at ?? "");
   if (Number.isFinite(since) && Date.now() - since >= limit) {
-    return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `no report from the cloud worker after ${limit / 60_000} min; stop its session in the app` });
+    const who = t.backend === "runner" ? `${t.worker?.replace(/^runner:/, "runner ") ?? "its runner"} (look at its session)` : "the cloud worker; stop its session in the app";
+    return boardOp(c.dir, "move", { id: t.id, to: "failed", reason: `no report after ${limit / 60_000} min from ${who}` });
   }
   return undefined;
 }
@@ -949,7 +1213,12 @@ function cloudHead(c: Ctx, t: Task, branch: string): string | { why: string } {
     mustGit(c.repo, "branch", "--no-track", branch, head);
     mustGit(c.repo, "branch", `--set-upstream-to=bfw/${c.run}/main`, branch);
     ledger(c, "live", b);
-  } else if (have !== head) return { why: `a local ${branch} already exists at ${have.slice(0, 12)}` };
+  } else if (have !== head) {
+    // a runner task's fix round: its review worktree holds the branch at the last round's work
+    const wt = join(c.dir, "worktrees", t.id);
+    const ff = t.backend === "runner" && existsSync(wt) && git(c.repo, "merge-base", "--is-ancestor", have, head).code === 0 ? git(wt, "merge", "-q", "--ff-only", head) : undefined;
+    if (ff?.code !== 0) return { why: `a local ${branch} already exists at ${have.slice(0, 12)}` };
+  }
   return head;
 }
 
@@ -963,7 +1232,7 @@ function reportShape(c: Ctx, tip: string): string | undefined {
 }
 
 function hasCloud(c: Ctx): boolean {
-  return needBoard(c).tasks.some(t => t.backend === "cloud");
+  return needBoard(c).tasks.some(t => t.backend === "cloud" || t.backend === "runner");
 }
 
 // Why bfw/<run>/main can't go to origin, or undefined: origin unreachable, or its copy has
@@ -1071,10 +1340,12 @@ function notThere(c: Ctx, branch: string, path: string): void {
 function finish(c: Ctx, pos: string[]): number {
   const t = task(needBoard(c), pos[0]);
   if (t.state === "running" || t.state === "review" || t.state === "todo") throw new Fail(`${t.id} is ${t.state}; finish it after it is merged, failed, split or blocked`);
+  // its runner lets go of it (its worker, if any, and its worktree there)
+  if (t.backend === "runner") unassign(c, t);
   const ids = taskRecords(c, t).map(r => r.id);
   if (ids.length === 0) return out(`${t.id}: nothing to release\n`);
-  // A cloud task's branch on origin goes only if merged; its session archives itself.
-  const r = runLedger(c, "cleanup", "--apply", ...(t.backend === "cloud" ? ["--include-remote"] : []), "--id", ids.join(","));
+  // A cloud or runner task's branch on origin goes only if merged; a session archives itself.
+  const r = runLedger(c, "cleanup", "--apply", ...(t.backend === "cloud" || t.backend === "runner" ? ["--include-remote"] : []), "--id", ids.join(","));
   out(r.out);
   if (r.code !== 0) process.stderr.write(r.err);
   return r.code === 0 ? 0 : 1;
@@ -1095,6 +1366,7 @@ function finishRun(c: Ctx): number {
   }
   checkBranches(c);
   clearScratch(c);
+  stopRunners(c);
   const main = `bfw/${c.run}/main`;
   const tip = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${main}`).out.trim();
   writeFileSync(join(c.dir, "SUMMARY.md"), summaryOf(board, main, tip));
@@ -1213,6 +1485,12 @@ function stop(c: Ctx, pos: string[]): number {
   if (t.backend === "cloud" && t.state === "running") {
     out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
     return out(`${t.id}: blocked. \`finish ${t.id}\` asks its session ${t.worker ?? "(not attached)"} to archive itself once its turn ends\n`);
+  }
+  if (t.backend === "runner" && t.state === "running") {
+    // taken off its runner's queue: the runner stops the worker and drops its worktree
+    unassign(c, t);
+    out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
+    return out(`${t.id}: blocked; ${t.worker?.replace(/^runner:/, "runner ") ?? "its runner"} stops its worker at its next check\n`);
   }
   if (t.state !== "running" || !t.worker) throw new Fail(`${t.id} has no running worker`);
   const proc = taskRecords(c, t).find(r => r.kind === "process" && r.pid === t.worker);

@@ -52,11 +52,11 @@ test("S2 the settings template is already as prettier writes it, so a repo that 
   assert.match(text, /^    "allow": \[\n      "mcp__claude-code-remote__archive_session",\n/m);
 });
 
-test("S4 settings let a worker edit, commit, push its bfw/ branch and run the checks without a prompt, and still deny force and main", () => {
+test("S4 settings let a worker edit, commit, push its bfw/ branch and run the checks, and a runner session run its script, without a prompt, and still deny force and main", () => {
   const s = JSON.parse(readFileSync(join(TEMPLATES, "settings.json"), "utf8"));
   const allow: string[] = s.permissions.allow;
   const deny: string[] = s.permissions.deny;
-  for (const r of ["Edit", "Write", "Bash(git add *)", "Bash(git commit *)", "Bash(git push origin bfw/*)", "Bash(sh scripts/check.sh*)"]) {
+  for (const r of ["Edit", "Write", "Bash(git add *)", "Bash(git commit *)", "Bash(git push origin bfw/*)", "Bash(sh scripts/check.sh*)", "Bash(git restore --source=refs/bfw/runners *)", "Bash(node .bfw/runner.ts *)"]) {
     assert.ok(allow.includes(r), `${r} allowed`);
   }
   // no allow rule pushes anything but a bfw/ branch

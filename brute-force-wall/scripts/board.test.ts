@@ -423,3 +423,14 @@ test("B25 init notes a split that gives the board more than the lead, or no lead
   assert.equal(setUp().ok("init", { ...spec, budget_usd: 10, lead_budget_usd: 70 }).out, "run r1 started\n");
   assert.equal(setUp().ok("init", spec).out, "run r1 started\n", "no budgets, nothing to note");
 });
+
+test("B26 a runner task: its backend is accepted, the id runners is taken, and a stopped one isn't retried on its branch", () => {
+  const s = started();
+  const t = (id: string) => ({ id, title: id, files: [`${id}/**`], depends_on: [], done_check: "true", backend: "runner", model: "haiku" });
+  s.ok("add", { tasks: [t("a")] });
+  assert.equal(s.board().tasks[0].backend, "runner");
+  assert.match(s.op("add", { tasks: [t("runners")] }).err, /task id runners is taken/);
+  s.ok("move", { id: "a", to: "running", worker: "runner:r1" });
+  s.ok("move", { id: "a", to: "blocked", reason: "stopped" });
+  assert.match(s.op("move", { id: "a", to: "todo" }).err, /a runner task/);
+});

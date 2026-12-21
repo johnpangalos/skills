@@ -214,3 +214,14 @@ test("H12 workers arriving with one session id keep separate try counts, one per
   assert.equal(t.run(input("lead"), { ...fail, BFW_TASK: "a" }).code, 0, "a's 4th gives up");
   assert.equal(t.run(input("lead"), { ...fail, BFW_TASK: "b" }).code, 0, "b's 4th gives up");
 });
+
+test("H13 a runner's session isn't held by check.sh, but a worker on the runner's machine still gets its done check", () => {
+  const t = repo(FAIL);
+  mkdirSync(join(t.project, ".bfw"), { recursive: true });
+  writeFileSync(join(t.project, ".bfw", "runner-session"), "r1 r1\n");
+  const r = t.run(input("runner"));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /a runner's session/);
+  const w = t.run(input("runner"), { BFW_TASK: "a", BFW_DONE_CHECK: "exit 1" });
+  assert.equal(w.code, 2, "a worker is checked");
+});

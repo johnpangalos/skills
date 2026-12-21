@@ -11,6 +11,7 @@ import { JUDGED } from "./board.ts";
 const DRIVER = new URL("./driver.ts", import.meta.url).pathname;
 const BOARD = new URL("./board.ts", import.meta.url).pathname;
 const LEDGER = new URL("./ledger.ts", import.meta.url).pathname;
+const RUNNER = new URL("./runner.ts", import.meta.url).pathname;
 const PS = spawnSync("ps", ["-o", "pid=", "-p", String(process.pid)]).status === 0;
 const roots: string[] = [];
 after(() => {
@@ -629,10 +630,16 @@ test("D7 gate runs scripts/check.sh on the integration worktree", () => {
 
 // ---------- D8, E1 ----------
 
-test("D8 C8 the driver pushes in one place only, never calls gh, forces, or resets", () => {
+test("D8 C8 the driver pushes in two places only, never calls gh, forces, or resets", () => {
   const src = readFileSync(DRIVER, "utf8");
   for (const bad of [/"gh"/, /--force/, /"-f"/, /"\+/, /"-D"/, /"--hard"/, /reset/]) assert.doesNotMatch(src, bad);
-  assert.equal(src.match(/"push"/g)?.length, 1, "one push, in pushIntegration");
+  assert.equal(src.match(/"push"/g)?.length, 2, "two pushes: pushIntegration and writeQueue");
+});
+
+test("R10 the runner pushes in one place only, never calls gh, forces, or resets", () => {
+  const src = readFileSync(RUNNER, "utf8");
+  for (const bad of [/"gh"/, /--force/, /"-f"/, /"\+/, /"-D"/, /"--hard"/, /reset/]) assert.doesNotMatch(src, bad);
+  assert.equal(src.match(/"push"/g)?.length, 1, "one push, of a task branch with its report");
 });
 
 test("E1 ledger cleanup --id acts only on the named records", () => {
@@ -903,6 +910,203 @@ test("C11 a cloud task left to start by hand warns when the default branch's set
   allowArchive(s.repo, { permissions: { allow: ["mcp__claude-code-remote__archive_session", "Edit", "Write", "Bash(git commit *)", "Bash(git push origin bfw/*)"] } });
   sh(s.repo, "git", "push", "-q", "origin", "main");
   assert.doesNotMatch(s.ok(["start", "d"]).out, /ask the user before each edit/);
+});
+
+// ---------- runners ----------
+
+const runnerTask = (id: string, extra: Record<string, unknown> = {}) => ({ id, title: id, files: [`${id}/**`], depends_on: [], done_check: `test -f ${id}/done.txt`, backend: "runner", model: "haiku", budget_usd: 1, ...extra });
+
+// A runner's machine: a clone of origin that fetches the runner script as its brief says, and
+// runs it with the fake claude.
+function runnerMachine(s: ReturnType<typeof withOrigin>, name = "r1") {
+  const dir = join(s.root, `runner-${name}`);
+  sh(s.root, "git", "clone", "-q", s.origin, dir);
+  sh(dir, "git", "config", "user.email", "r@example.invalid");
+  sh(dir, "git", "config", "user.name", "r");
+  sh(dir, "git", "fetch", "-q", "origin", "+refs/heads/bfw/r1/runners:refs/bfw/runners");
+  sh(dir, "git", "restore", "--source=refs/bfw/runners", "--worktree", "--", ".bfw/runner.ts");
+  const run = (seconds = 3): Run => {
+    const r = spawnSync(process.execPath, [join(dir, ".bfw", "runner.ts"), "--run", "r1", "--name", name, "--for", String(seconds), "--poll", "0.2"], { cwd: dir, encoding: "utf8", env: { ...s.env, CLAUDECODE: "1" }, timeout: 120_000, killSignal: "SIGKILL" });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+  return { dir, run };
+}
+
+const onOrigin = (s: ReturnType<typeof withOrigin>, ref: string, path: string) => {
+  const r = spawnSync("git", ["--git-dir", s.origin, "show", `refs/heads/${ref}:${path}`], { encoding: "utf8" });
+  return r.status === 0 ? r.stdout : undefined;
+};
+
+test("R1 runners start puts the runner script and its queue on origin, writes each runner's brief, and records sessions attached by hand", () => {
+  const s = withOrigin();
+  const r = s.ok(["runners", "start", "--count", "2"]);
+  assert.match(r.out, /runners attach r1 --session/);
+  assert.match(r.out, /runners attach r2 --session/);
+  assert.equal(onOrigin(s, "bfw/r1/runners", ".bfw/runner.ts"), readFileSync(RUNNER, "utf8"));
+  assert.deepEqual(JSON.parse(onOrigin(s, "bfw/r1/runners", "runners.json")!), { run: "r1", names: ["r1", "r2"], slots: 1 });
+  assert.ok(remoteHas(s, "bfw/r1/main"), "the integration branch is on origin for the runners");
+  const brief = readFileSync(join(s.dir, "briefs", "runner-r2.md"), "utf8");
+  assert.match(brief, /node \.bfw\/runner\.ts --run r1 --name r2 --for 540/);
+  assert.match(brief, /git restore --source=refs\/bfw\/runners --worktree -- \.bfw\/runner\.ts/);
+  assert.match(r.out, /doesn't allow Bash\(git restore --source=refs\/bfw\/runners \*\), Bash\(node \.bfw\/runner\.ts \*\)/, "warns that the runner sessions would ask");
+
+  s.ok(["runners", "attach", "r1", "--session", "session_01run"]);
+  assert.ok(s.ledger().some(x => x.kind === "cloud-session" && x.session === "session_01run" && x.task === "runner-r1" && x.state === "live"));
+  assert.equal(s.run(["runners", "attach", "r1", "--session", "session_01other"]).code, 1, "attached already");
+  assert.equal(s.run(["runners", "attach", "r9", "--session", "session_01other"]).code, 1, "no such runner");
+  assert.equal(s.run(["runners", "attach", "r2", "--session", "nope"]).code, 1, "not a session id");
+  assert.equal(s.run(["runners", "start", "--count", "1"]).code, 1, "started already");
+  const status = s.ok(["runners"]).out;
+  assert.match(status, /^r1\thttps:\/\/claude\.ai\/code\/session_01run\tidle$/m);
+  assert.match(status, /^r2\t\(no session attached\)\tidle$/m);
+});
+
+test("R2 a runner task goes to a runner with a free slot, as an assignment on the queue; none free, or no runners, and it waits", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a"), runnerTask("b"), runnerTask("c")] }));
+  const none = s.run(["start", "a"]);
+  assert.equal(none.code, 1);
+  assert.match(none.err, /runners start/);
+  assert.equal(s.task("a").state, "todo");
+  s.ok(["runners", "start", "--count", "2"]);
+  s.ok(["start", "a"]);
+  s.ok(["start", "b"]);
+  assert.deepEqual([s.task("a").worker, s.task("b").worker].sort(), ["runner:r1", "runner:r2"]);
+  const name = s.task("a").worker.replace("runner:", "");
+  const a = JSON.parse(onOrigin(s, "bfw/r1/runners", `queue/${name}/a.json`)!);
+  assert.equal(a.round, 0);
+  assert.equal(a.branch, "bfw/r1/a");
+  assert.equal(a.base, sh(s.repo, "git", "rev-parse", "bfw/r1/main"));
+  assert.equal(a.done_check, "test -f a/done.txt");
+  assert.match(a.prompt, /# Your task: a \(a\)/);
+  const busy = s.run(["start", "c"]);
+  assert.equal(busy.code, 1);
+  assert.match(busy.err, /every runner is busy/);
+  assert.equal(s.task("c").state, "todo");
+});
+
+test("R3-R4 a runner runs its worker, pushes the report with the cost, and run reviews, merges and finishes it; the runner lets it go, and stops when finish-run deletes the queue", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
+  s.ok(["runners", "start", "--count", "1"]);
+  s.ok(["runners", "attach", "r1", "--session", "session_01run"]);
+  const m = runnerMachine(s);
+  s.ok(["start", "a"]);
+  const first = m.run();
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.out, /^a: worker \d+$/m);
+  assert.match(first.out, /^a: reported done$/m);
+  assert.match(first.out, /^bfw-runner: idle$/m);
+  const tip = sh(s.repo, "git", "ls-remote", s.origin, "refs/heads/bfw/r1/a").split(/\s/)[0]!;
+  const msg = spawnSync("git", ["--git-dir", s.origin, "log", "-1", "--format=%B", tip], { encoding: "utf8" }).stdout;
+  assert.match(msg, /```bfw-report/);
+  assert.match(msg, /^bfw-round: 0$/m);
+  assert.match(msg, /^bfw-cost-usd: 0\.05$/m);
+  assert.match(readFileSync(join(s.fakes, "env.log"), "utf8"), /claudecode=$/m, "the worker isn't a child of the runner's session");
+
+  const again = m.run(1);
+  assert.doesNotMatch(again.out, /worker/, "a reported round isn't run again");
+  rmSync(join(m.dir, ".bfw", "runner", "r1", "state"), { recursive: true });
+  mkdirSync(join(m.dir, ".bfw", "runner", "r1", "state"));
+  assert.doesNotMatch(m.run(1).out, /worker/, "nor when the runner lost its state: the report is on origin");
+
+  const ran = s.run(["run", "--timeout-sec", "60"], "", { BFW_CLOUD_POLL_SEC: "0.2" });
+  assert.equal(ran.code, 0, ran.err + ran.out);
+  assert.equal(s.task("a").state, "merged");
+  assert.equal(s.task("a").cost_usd, 0.06, "the worker's cost from the runner, and its review's");
+  assert.ok(existsSync(join(s.integration, "a", "done.txt")));
+  assert.ok(!remoteHas(s, "bfw/r1/a"), "the merged branch is gone from origin");
+  assert.equal(onOrigin(s, "bfw/r1/runners", "queue/r1/a.json"), undefined, "off the runner's queue");
+  assert.ok(!existsSync(join(s.dir, "worktrees", "a")), "the review checkout is gone");
+  assert.match(m.run(1).out, /^a: released$/m);
+  assert.ok(!existsSync(join(m.dir, ".bfw", "runner", "r1", "wt", "a")), "the runner dropped its worktree");
+
+  // the audit holds on the runner's session until the lead has seen it archived, as for a cloud task
+  const fin = s.run(["finish-run", "--discard", "test"]);
+  assert.equal(fin.code, 1, fin.err);
+  assert.deepEqual(fin.out.split("\n").filter(l => l.startsWith("left: ")).map(l => l.split(" ")[2]), ["asked"], fin.out);
+  assert.match(fin.out, /runners: stopped/);
+  assert.ok(!remoteHas(s, "bfw/r1/runners"));
+  assert.match(fin.out, /asked\tarchive cloud session session_01run/);
+  const last = m.run(1);
+  assert.equal(last.code, 0);
+  assert.match(last.out, /^bfw-runner: stopped$/m);
+});
+
+test("R4 a runner's worker that ends without a report fails the task, saying why", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
+  s.ok(["runners", "start", "--count", "1"]);
+  const m = runnerMachine(s);
+  s.mode("a", "noreport");
+  s.ok(["start", "a"]);
+  assert.match(m.run().out, /^a: reported failed$/m);
+  s.ok(["poll"]);
+  assert.equal(s.task("a").state, "failed");
+  assert.match(s.task("a").reason, /runner: the worker ended without a bfw-report block/);
+});
+
+test("R5 a runner task's fix round goes back to its runner, which resumes the worker; the new report merges", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
+  s.ok(["runners", "start", "--count", "1"]);
+  const m = runnerMachine(s);
+  writeFileSync(join(s.fakes, "a.review"), "fix,pass");
+  s.ok(["start", "a"]);
+  m.run();
+  const first = s.run(["run", "--timeout-sec", "3"], "", { BFW_CLOUD_POLL_SEC: "0.2" });
+  assert.equal(first.code, 2, first.err + first.out);
+  assert.match(first.out, /a: fix round given to runner r1/);
+  assert.equal(s.task("a").rounds, 1);
+  assert.equal(JSON.parse(onOrigin(s, "bfw/r1/runners", "queue/r1/a.json")!).round, 1);
+  const fix = m.run();
+  assert.match(fix.out, /^a: worker \d+ \(fix round, resumed\)$/m);
+  assert.match(fix.out, /^a: reported done \(fix round\)$/m);
+  assert.match(callsLog(s), /--resume sess-a-/);
+  const second = s.run(["run", "--timeout-sec", "60"], "", { BFW_CLOUD_POLL_SEC: "0.2" });
+  assert.equal(second.code, 0, second.err + second.out);
+  assert.equal(s.task("a").state, "merged");
+});
+
+test("R6 stopping a runner task takes it off the queue, and its runner stops the worker and drops its worktree", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
+  s.ok(["runners", "start", "--count", "1"]);
+  const m = runnerMachine(s);
+  s.mode("a", "sleep");
+  s.ok(["start", "a"]);
+  assert.match(m.run(1).out, /^bfw-runner: working on a$/m);
+  const pid = JSON.parse(readFileSync(join(m.dir, ".bfw", "runner", "r1", "state", "a.json"), "utf8")).pid as number;
+  s.ok(["stop", "a"]);
+  assert.equal(s.task("a").state, "blocked");
+  assert.equal(onOrigin(s, "bfw/r1/runners", "queue/r1/a.json"), undefined);
+  assert.match(m.run(1).out, /^a: released$/m);
+  assert.throws(() => process.kill(pid, 0), "the worker is stopped");
+  assert.ok(!existsSync(join(m.dir, ".bfw", "runner", "r1", "wt", "a")));
+});
+
+test("R7 the runner skips an assignment it can't trust, and keeps going", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
+  s.ok(["runners", "start", "--count", "1"]);
+  const m = runnerMachine(s);
+  s.ok(["start", "a"]);
+  // a second assignment, written by hand, with a branch outside the run
+  const other = join(s.root, "hand");
+  sh(s.root, "git", "clone", "-q", "-b", "bfw/r1/runners", s.origin, other);
+  sh(other, "git", "config", "user.email", "h@example.invalid");
+  sh(other, "git", "config", "user.name", "h");
+  const good = JSON.parse(readFileSync(join(other, "queue", "r1", "a.json"), "utf8"));
+  writeFileSync(join(other, "queue", "r1", "x.json"), JSON.stringify({ ...good, task: "x", branch: "main" }));
+  writeFileSync(join(other, "queue", "r1", "y.json"), "{not json");
+  sh(other, "git", "add", "-A");
+  sh(other, "git", "commit", "-qm", "hand");
+  sh(other, "git", "push", "-q", "origin", "bfw/r1/runners");
+  const r = m.run();
+  assert.match(r.out, /^skipped queue\/r1\/x\.json: a branch outside bfw\/<run>\/$/m);
+  assert.match(r.out, /^skipped queue\/r1\/y\.json: not JSON$/m);
+  assert.match(r.out, /^a: reported done$/m);
+  assert.ok(!remoteHas(s, "main-x"));
 });
 
 // ---------- cleanup is part of the run ----------
