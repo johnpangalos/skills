@@ -104,10 +104,10 @@ it("marks the selection and the current period", async () => {
   vi.setSystemTime(new Date("2026-07-15T12:00:00Z"));
   const { user, getByRole } = setup(picker("Month", { defaultValue: "2026-05" }));
   await user.click(getByRole("button", { name: "May 2026" }));
-  const selected = document.querySelector("[data-selected]")!;
+  const selected = document.querySelector("button[data-selected]")!;
   expect(selected.getAttribute("data-value")).toBe("2026-05");
   expect(selected.closest("[aria-selected='true']")).toBeTruthy();
-  expect(document.querySelector("[data-current]")?.getAttribute("data-value")).toBe("2026-07");
+  expect(document.querySelector("button[data-current]")?.getAttribute("data-value")).toBe("2026-07");
   vi.useRealTimers();
 });
 

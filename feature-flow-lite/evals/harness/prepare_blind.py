@@ -21,7 +21,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 BUILD_OUTPUT = ("target", "bin", "node_modules", "__pycache__", ".ruff_cache", ".mypy_cache", ".venv", ".turbo", "dist")
-FULL_COPY = ("rac-shadow-hide", "comp0-autofocus", "comp0-pickers")  # judges can't reinstall these dependencies, so clone them along
+FULL_COPY = ("rac-shadow-hide", "comp0-autofocus", "comp0-pickers", "blog-redesign")  # judges can't reinstall these dependencies, so clone them along
 
 
 def has_history(workspace):
@@ -60,6 +60,8 @@ def main(dest, *batches):
                 shots.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["node", str(HERE / "hidden" / "website-bookshop" / "render.js"), str(target), str(shots)], capture_output=True,
                                env=dict(os.environ, NODE_PATH=os.environ.get("NODE_PATH", "/opt/node22/lib/node_modules")))
+            if scenario == "blog-redesign" and (run_dir / "shots").exists():
+                shutil.copytree(run_dir / "shots", dest / scenario / f"{letter}-shots", dirs_exist_ok=True)
             grading = json.loads((run_dir / "grading.json").read_text())
             mapping.setdefault(scenario, {})[letter] = {
                 "arm": meta["arm"],

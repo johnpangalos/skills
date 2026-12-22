@@ -35,6 +35,11 @@ if [[ "$scenario" = comp0-* ]]; then
   ls -l "$alias"; export PLAYWRIGHT_BROWSERS_PATH=$alias
 fi
 
+if [ "$scenario" = blog-redesign ]; then
+  export NODE_PATH=${NODE_PATH:-/opt/node22/lib/node_modules}
+  node -e 'require("playwright").chromium.launch().then((b) => b.close()).then(() => console.log("playwright: ok"))' || { echo "smoke: FAILED playwright can't start Chromium"; exit 3; }
+fi
+
 python3 run.py -s "$scenario" -a "$arms" -n "$reps" -j "$jobs" -o "$out" 2>&1 | tee "$data/results.log"
 python3 probes/run_probes.py "$out" 2>&1 | tee "$data/probes.log"
 python3 audit.py "$out" --model "$model" -j "$jobs" --budget 10 2>&1 | tee "$data/audit.log"

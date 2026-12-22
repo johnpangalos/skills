@@ -20,6 +20,8 @@ case "$name" in
   chi) go mod download 2>/dev/null ;;
   # copies, not links into the shared store, so a build that edits node_modules changes only itself
   comp0) pnpm install -s --frozen-lockfile --prefer-offline --config.package-import-method=copy >/dev/null ;;
+  # pnpm 12 stops on build scripts it was not told about; the blog runs without them
+  blog.pangalos.dev) pnpm install -s --frozen-lockfile --prefer-offline >/dev/null 2>&1 || [ -x node_modules/.bin/astro ] ;;
   click) uv sync -q --frozen ;;
   fd)
     # seed target/ from a cached build so each run only recompiles fd itself
