@@ -21,7 +21,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 BUILD_OUTPUT = ("target", "bin", "node_modules", "__pycache__", ".ruff_cache", ".mypy_cache", ".venv", ".turbo", "dist")
-FULL_COPY = ("rac-shadow-hide", "comp0-autofocus")  # judges can't reinstall these dependencies, so clone them along
+FULL_COPY = ("rac-shadow-hide", "comp0-autofocus", "comp0-pickers")  # judges can't reinstall these dependencies, so clone them along
 
 
 def has_history(workspace):
