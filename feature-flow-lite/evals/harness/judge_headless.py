@@ -45,7 +45,7 @@ End your answer with one JSON block and nothing after it, every build once, best
 # Added when a task is judged by eye. The score then means "would its owner be proud of it", not only "is it correct".
 VISUAL = """
 
-THIS TASK IS ABOUT HOW THE RESULT LOOKS. Each build's screenshots are in <letter>-shots/ beside its folder, named page-size-theme, taken the same way for every build; BEFORE-shots/ shows the site it started from. Open every build's screenshots with Read before you score, and compare the same page across builds. Judge design as an experienced designer would: typography, spacing, colour, hierarchy, character, how well it suits this blog and its writer, how finished every page is in both themes and on a phone. Mark down what looks generic, crowded, broken or unreadable. In this task weigh design most, then whether everything still works, then the code. Add two fields to every entry of the ranking, both 1-10: "design" for the look alone and "engineering" for the rest; "score" is your overall verdict."""
+THIS TASK IS ABOUT HOW THE RESULT LOOKS. Each build's screenshots are in <letter>-shots/ beside its folder, named page-size-theme, taken the same way for every build{before}. Open every build's screenshots with Read before you score, and compare the same page across builds. Judge design as an experienced designer would: typography, spacing, colour, hierarchy, character, how well it suits {subject}, how finished every page is in both themes and on a phone. Mark down what looks generic, crowded, broken or unreadable. In this task weigh design most, then whether everything still works, then the code. Add two fields to every entry of the ranking, both 1-10: "design" for the look alone and "engineering" for the rest; "score" is your overall verdict."""
 
 
 LEFT_OUT = "toolchain output and virtualenvs were left out, so rebuild or `uv sync --frozen` first"
@@ -61,9 +61,12 @@ def judge(dest, sid, request, builds, i, args):
         v = (json.loads(path.read_text()).get("verdict") or {}) if path.exists() else {}
         reports.append({"letter": letter, "must_fix": v.get("must_fix", "no audit"), "nits": v.get("nits", [])})
     prompt = PROMPT.format(n=len(builds), request=request, builds=listing, copies=INSTALLED if sid in FULL_COPY else LEFT_OUT, reports=json.dumps(reports, indent=1))
-    if (dest / sid / "BEFORE-shots").exists():
+    if any((dest / sid).glob("*-shots")):
+        redesign = (dest / sid / "BEFORE-shots").exists()
+        visual = VISUAL.replace("{before}", "; BEFORE-shots/ shows the site it started from" if redesign else "")
+        visual = visual.replace("{subject}", "this blog and its writer" if redesign else "what was asked for")
         head, tail = prompt.split("\n\nEnd your answer with one JSON block")
-        prompt = head + VISUAL + "\n\nEnd your answer with one JSON block" + tail
+        prompt = head + visual + "\n\nEnd your answer with one JSON block" + tail
     cmd = ["claude", "-p", prompt, *isolation(), "--model", args.model, "--effort", args.effort, "--output-format", "json",
            "--allowedTools", "Bash,Read,Glob,Grep", "--permission-prompts", "none", "--max-budget-usd", str(args.budget),
            "--no-session-persistence", "--add-dir", str(dest / sid)]
