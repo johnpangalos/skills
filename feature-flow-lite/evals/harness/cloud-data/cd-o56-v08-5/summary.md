@@ -1,0 +1,7 @@
+| scenario | arm | runs | process | outcome | cost $ | opus share | main tool calls | spawns (role:model/effort) |
+|---|---|---|---|---|---|---|---|---|
+| click-duration | o56-v08 | 1 | 0.93 | 1.0 | 0.82 | 1.0 | 8.0 | none |
+
+## Failed checks
+
+- click-duration / o56-v08 rep: [process] a reviewer checked the result — 0 reviewer or looker or gate spawns
