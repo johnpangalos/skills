@@ -1,0 +1,585 @@
+diff --git a/README.md b/README.md
+index 5f9f443..9fb1bc4 100644
+--- a/README.md
++++ b/README.md
+@@ -345,6 +345,7 @@ with `net/http` can be used with chi's mux.
+ | [Compress]             | Gzip compression for clients that accept compressed responses           |
+ | [ContentCharset]       | Ensure charset for Content-Type request headers                         |
+ | [CleanPath]            | Clean double slashes from request path                                  |
++| [ETag]                 | Set ETag on GET/HEAD responses, reply 304 on If-None-Match match        |
+ | [GetHead]              | Automatically route undefined HEAD requests to GET handlers             |
+ | [Heartbeat]            | Monitoring endpoint to check the servers pulse                          |
+ | [Logger]               | Logs the start and end of each request with the elapsed processing time |
+@@ -374,6 +375,7 @@ with `net/http` can be used with chi's mux.
+ [Compress]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#Compress
+ [ContentCharset]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ContentCharset
+ [CleanPath]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#CleanPath
++[ETag]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ETag
+ [GetHead]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#GetHead
+ [GetReqID]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#GetReqID
+ [Heartbeat]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#Heartbeat
+diff --git a/middleware/etag.go b/middleware/etag.go
+new file mode 100644
+index 0000000..37a7e15
+--- /dev/null
++++ b/middleware/etag.go
+@@ -0,0 +1,263 @@
++package middleware
++
++import (
++	"bufio"
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"net"
++	"net/http"
++	"strconv"
++	"strings"
++)
++
++// ETag is a middleware that adds an ETag to 200 OK responses to GET and HEAD
++// requests, and answers with 304 Not Modified when the ETag matches the
++// request's If-None-Match header (RFC 9110, section 13.1.2).
++//
++// If the handler sets an ETag header itself, that value is used and the response
++// is not buffered. Otherwise the whole body is held in memory and a strong ETag
++// is computed from it. All other methods and statuses pass through unchanged.
++//
++// No ETag is computed when the full body isn't known:
++//   - the handler flushes the response (e.g. server-sent events), in which case
++//     it is streamed from then on, or
++//   - the body doesn't have the declared Content-Length, or the handler answers
++//     a HEAD request without writing the body it would write for GET.
++//
++// NOTE: ETag should be placed before Compress, so that each encoding of
++// a response gets its own ETag:
++//
++//	r.Use(middleware.ETag)
++//	r.Use(middleware.Compress(5))
++func ETag(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodGet && r.Method != http.MethodHead {
++			next.ServeHTTP(w, r)
++			return
++		}
++
++		ew := &etagWriter{ResponseWriter: w, r: r}
++		next.ServeHTTP(ew, r)
++		// Not deferred: if the handler panics, the buffered response is dropped
++		// so that e.g. Recoverer can still respond with an error.
++		ew.finish()
++	})
++}
++
++// etagWriter holds back 200 OK responses that need an ETag computed.
++type etagWriter struct {
++	http.ResponseWriter
++	r *http.Request
++
++	header      http.Header // headers as of WriteHeader, while buffering
++	buf         bytes.Buffer
++	wroteHeader bool
++	buffering   bool // the response is being held back in buf
++	discard     bool // 304 was sent, drop the body
++	hijacked    bool
++}
++
++func (w *etagWriter) WriteHeader(code int) {
++	if w.buffering || w.discard {
++		return
++	}
++	if w.wroteHeader || code != http.StatusOK {
++		// Informational responses may be followed by the final one.
++		if code < 100 || code > 199 || code == http.StatusSwitchingProtocols {
++			w.wroteHeader = true
++		}
++		w.ResponseWriter.WriteHeader(code)
++		return
++	}
++
++	w.wroteHeader = true
++	etag := w.Header().Get("ETag")
++	if etag == "" {
++		w.buffering = true
++		w.header = w.Header().Clone()
++		return
++	}
++	if w.matches(etag) {
++		w.notModified()
++		return
++	}
++	w.ResponseWriter.WriteHeader(code)
++}
++
++func (w *etagWriter) Write(p []byte) (int, error) {
++	if !w.wroteHeader {
++		w.WriteHeader(http.StatusOK)
++	}
++	if w.discard {
++		return len(p), nil
++	}
++	if w.buffering {
++		return w.buf.Write(p)
++	}
++	return w.ResponseWriter.Write(p)
++}
++
++// Flush implements http.Flusher.
++func (w *etagWriter) Flush() {
++	_ = w.FlushError()
++}
++
++// FlushError sends what has been buffered so far, without an ETag, and switches
++// to streaming. It is used by http.ResponseController.
++func (w *etagWriter) FlushError() error {
++	if !w.wroteHeader {
++		w.WriteHeader(http.StatusOK)
++	}
++	if w.buffering {
++		if err := w.release(); err != nil {
++			return err
++		}
++	}
++	return http.NewResponseController(w.ResponseWriter).Flush()
++}
++
++// Hijack implements http.Hijacker.
++func (w *etagWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
++	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
++	if err == nil {
++		w.hijacked = true
++	}
++	return conn, rw, err
++}
++
++// Push implements http.Pusher.
++func (w *etagWriter) Push(target string, opts *http.PushOptions) error {
++	if ps, ok := w.ResponseWriter.(http.Pusher); ok {
++		return ps.Push(target, opts)
++	}
++	return http.ErrNotSupported
++}
++
++// Unwrap returns the original ResponseWriter, for http.ResponseController.
++func (w *etagWriter) Unwrap() http.ResponseWriter {
++	return w.ResponseWriter
++}
++
++// finish sends the held back response once the handler has returned.
++func (w *etagWriter) finish() {
++	if w.hijacked {
++		return
++	}
++	if !w.wroteHeader {
++		if w.r.Context().Err() != nil {
++			// The handler gave up without responding. Leave the response to
++			// the outer middlewares, e.g. Timeout.
++			return
++		}
++		w.WriteHeader(http.StatusOK)
++	}
++	if !w.buffering {
++		return
++	}
++
++	if w.bodyComplete() {
++		sum := sha256.Sum256(w.buf.Bytes())
++		w.header.Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
++	}
++	if w.matches(w.header.Get("ETag")) {
++		w.buffering = false
++		w.restoreHeader()
++		w.notModified()
++		return
++	}
++	_ = w.release()
++}
++
++// bodyComplete reports whether the buffer holds the full representation that
++// a GET request would receive.
++func (w *etagWriter) bodyComplete() bool {
++	if cl := w.header.Get("Content-Length"); cl != "" {
++		return cl == strconv.Itoa(w.buf.Len())
++	}
++	return w.r.Method != http.MethodHead || w.buf.Len() > 0
++}
++
++// release sends the buffered response and stops buffering.
++func (w *etagWriter) release() error {
++	w.buffering = false
++	late := w.restoreHeader()
++	w.ResponseWriter.WriteHeader(http.StatusOK)
++
++	var err error
++	if w.buf.Len() > 0 {
++		_, err = w.ResponseWriter.Write(w.buf.Bytes())
++	}
++	w.buf = bytes.Buffer{}
++
++	// Headers added after WriteHeader may be trailers.
++	for k, v := range late {
++		w.Header()[k] = v
++	}
++	return err
++}
++
++// restoreHeader resets the headers to those captured by WriteHeader, since later
++// changes must not affect the response. It returns the headers added since.
++func (w *etagWriter) restoreHeader() http.Header {
++	late := http.Header{}
++	h := w.Header()
++	for k, v := range h {
++		if _, ok := w.header[k]; !ok {
++			late[k] = v
++		}
++	}
++	clear(h)
++	for k, v := range w.header {
++		h[k] = v
++	}
++	return late
++}
++
++// notModified sends 304 Not Modified, without the headers describing the
++// omitted body. It mirrors what http.ServeContent does.
++func (w *etagWriter) notModified() {
++	h := w.Header()
++	h.Del("Content-Type")
++	h.Del("Content-Length")
++	h.Del("Content-Encoding")
++	if h.Get("ETag") != "" {
++		h.Del("Last-Modified")
++	}
++	w.discard = true
++	w.ResponseWriter.WriteHeader(http.StatusNotModified)
++}
++
++func (w *etagWriter) matches(etag string) bool {
++	return etagMatches(strings.Join(w.r.Header.Values("If-None-Match"), ","), etag)
++}
++
++// etagMatches reports whether an If-None-Match value matches the etag, using
++// weak comparison. Entity tags may contain commas, so the list can't be simply
++// split on them. Parsing stops at the first malformed entry.
++func etagMatches(ifNoneMatch, etag string) bool {
++	list := strings.Trim(ifNoneMatch, " \t")
++	if list == "*" {
++		return true
++	}
++	etag = strings.TrimPrefix(etag, "W/")
++
++	for {
++		list = strings.TrimLeft(list, " \t,")
++		opaque, ok := strings.CutPrefix(strings.TrimPrefix(list, "W/"), `"`)
++		if !ok {
++			return false
++		}
++		tag, rest, ok := strings.Cut(opaque, `"`)
++		if !ok {
++			return false
++		}
++		if `"`+tag+`"` == etag {
++			return true
++		}
++		list = strings.TrimLeft(rest, " \t")
++		if list != "" && list[0] != ',' {
++			return false
++		}
++	}
++}
+diff --git a/middleware/etag_test.go b/middleware/etag_test.go
+new file mode 100644
+index 0000000..ec79de5
+--- /dev/null
++++ b/middleware/etag_test.go
+@@ -0,0 +1,290 @@
++package middleware
++
++import (
++	"crypto/sha256"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++)
++
++func testETag(body string) string {
++	return fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(body)))
++}
++
++func TestETag(t *testing.T) {
++	t.Parallel()
++
++	write := func(status int, body string, headers ...string) http.HandlerFunc {
++		return func(w http.ResponseWriter, r *http.Request) {
++			for i := 0; i < len(headers); i += 2 {
++				w.Header().Set(headers[i], headers[i+1])
++			}
++			if status != 0 {
++				w.WriteHeader(status)
++			}
++			io.WriteString(w, body)
++		}
++	}
++	hello := testETag("hello")
++
++	tests := []struct {
++		name        string
++		method      string
++		ifNoneMatch string
++		handler     http.HandlerFunc
++		wantStatus  int
++		wantETag    string
++		wantBody    string
++	}{
++		{"GET", "GET", "", write(0, "hello"), 200, hello, "hello"},
++		{"GET explicit 200", "GET", "", write(200, "hello"), 200, hello, "hello"},
++		{"GET empty body", "GET", "", func(http.ResponseWriter, *http.Request) {}, 200, testETag(""), ""},
++		{"GET match", "GET", hello, write(0, "hello"), 304, hello, ""},
++		{"GET mismatch", "GET", `"other"`, write(0, "hello"), 200, hello, "hello"},
++		{"GET star", "GET", "*", write(0, "hello"), 304, hello, ""},
++		{"HEAD", "HEAD", "", write(0, "hello"), 200, hello, ""},
++		{"HEAD match", "HEAD", hello, write(0, "hello"), 304, hello, ""},
++		{"HEAD without body", "HEAD", "", write(200, ""), 200, "", ""},
++		{"HEAD with only Content-Length", "HEAD", "", write(200, "", "Content-Length", "5"), 200, "", ""},
++		{"handler ETag", "GET", "", write(0, "hello", "ETag", `"v1"`), 200, `"v1"`, "hello"},
++		{"handler ETag match", "GET", `"v1"`, write(0, "hello", "ETag", `"v1"`), 304, `"v1"`, ""},
++		{"handler weak ETag match", "GET", `"v1"`, write(0, "hello", "ETag", `W/"v1"`), 304, `W/"v1"`, ""},
++		{"handler ETag ignores body hash", "GET", hello, write(0, "hello", "ETag", `"v1"`), 200, `"v1"`, "hello"},
++		{"POST", "POST", "*", write(0, "hello"), 200, "", "hello"},
++		{"404", "GET", "*", write(404, "hello"), 404, "", "hello"},
++		{"201 with ETag", "GET", `"v1"`, write(201, "hello", "ETag", `"v1"`), 201, `"v1"`, "hello"},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			t.Parallel()
++
++			r := chi.NewRouter()
++			r.Use(ETag)
++			r.HandleFunc("/", tt.handler)
++			ts := httptest.NewServer(r)
++			defer ts.Close()
++
++			req, err := http.NewRequest(tt.method, ts.URL, nil)
++			assertNoError(t, err)
++			if tt.ifNoneMatch != "" {
++				req.Header.Set("If-None-Match", tt.ifNoneMatch)
++			}
++			resp, err := http.DefaultClient.Do(req)
++			assertNoError(t, err)
++			defer resp.Body.Close()
++			body, err := io.ReadAll(resp.Body)
++			assertNoError(t, err)
++
++			assertEqual(t, tt.wantStatus, resp.StatusCode)
++			assertEqual(t, tt.wantETag, resp.Header.Get("ETag"))
++			assertEqual(t, tt.wantBody, string(body))
++		})
++	}
++}
++
++func TestETagMatches(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		ifNoneMatch string
++		etag        string
++		want        bool
++	}{
++		{``, `"a"`, false},
++		{``, ``, false},
++		{`*`, `"a"`, true},
++		{` * `, `"a"`, true},
++		{`"*"`, `"a"`, false},
++		{`"a"`, `"a"`, true},
++		{`"A"`, `"a"`, false},
++		{`W/"a"`, `"a"`, true},
++		{`"a"`, `W/"a"`, true},
++		{`W/"a"`, `W/"a"`, true},
++		{`"x", W/"y" ,"a"`, `"a"`, true},
++		{`"x","y"`, `"a"`, false},
++		{`, ,"a",`, `"a"`, true},
++		{`"x,y", "a"`, `"a"`, true},
++		{`"x,a,y"`, `"a"`, false},
++		{`"x,y"`, `"x,y"`, true},
++		{`""`, `""`, true},
++		{`a`, `"a"`, false},
++		{`"a`, `"a"`, false},
++		{`"x" "a"`, `"a"`, false},
++	}
++
++	for _, tt := range tests {
++		if got := etagMatches(tt.ifNoneMatch, tt.etag); got != tt.want {
++			t.Errorf("etagMatches(%q, %q) = %v, want %v", tt.ifNoneMatch, tt.etag, got, tt.want)
++		}
++	}
++}
++
++func TestETagMultipleHeaderLines(t *testing.T) {
++	t.Parallel()
++
++	req := httptest.NewRequest("GET", "/", nil)
++	req.Header.Add("If-None-Match", `"x"`)
++	req.Header.Add("If-None-Match", testETag("hello"))
++	rec := httptest.NewRecorder()
++	ETag(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		io.WriteString(w, "hello")
++	})).ServeHTTP(rec, req)
++
++	assertEqual(t, 304, rec.Code)
++}
++
++func TestETagNotModifiedHeaders(t *testing.T) {
++	t.Parallel()
++
++	req := httptest.NewRequest("GET", "/", nil)
++	req.Header.Set("If-None-Match", testETag("hello"))
++	rec := httptest.NewRecorder()
++	ETag(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/plain")
++		w.Header().Set("Content-Length", "5")
++		w.Header().Set("Cache-Control", "no-cache")
++		io.WriteString(w, "hello")
++	})).ServeHTTP(rec, req)
++
++	assertEqual(t, 304, rec.Code)
++	assertEqual(t, 0, rec.Body.Len())
++	assertEqual(t, http.Header{
++		"Etag":          {testETag("hello")},
++		"Cache-Control": {"no-cache"},
++	}, rec.Result().Header)
++}
++
++func TestETagLateHeadersAndTrailers(t *testing.T) {
++	t.Parallel()
++
++	ts := httptest.NewServer(ETag(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Trailer", "X-Trailer")
++		w.Header().Set("X-Early", "1")
++		io.WriteString(w, "hello")
++		w.Header().Set("X-Early", "2")
++		w.Header().Set("X-Late", "1")
++		w.Header().Set("X-Trailer", "done")
++	})))
++	defer ts.Close()
++
++	resp, body := testRequest(t, ts, "GET", "/", nil)
++	assertEqual(t, "hello", body)
++	assertEqual(t, testETag("hello"), resp.Header.Get("ETag"))
++	assertEqual(t, "1", resp.Header.Get("X-Early"))
++	assertEqual(t, "", resp.Header.Get("X-Late"))
++	assertEqual(t, "done", resp.Trailer.Get("X-Trailer"))
++}
++
++func TestETagFlushStreams(t *testing.T) {
++	t.Parallel()
++
++	received := make(chan struct{})
++	ts := httptest.NewServer(ETag(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		io.WriteString(w, "one")
++		w.(http.Flusher).Flush()
++		select {
++		case <-received:
++		case <-time.After(5 * time.Second):
++			t.Error("flushed data was not sent to the client")
++		}
++		io.WriteString(w, "two")
++	})))
++	defer ts.Close()
++
++	resp, err := http.Get(ts.URL)
++	assertNoError(t, err)
++	defer resp.Body.Close()
++	first := make([]byte, 3)
++	_, err = io.ReadFull(resp.Body, first)
++	assertNoError(t, err)
++	close(received)
++	rest, err := io.ReadAll(resp.Body)
++	assertNoError(t, err)
++
++	assertEqual(t, "onetwo", string(first)+string(rest))
++	assertEqual(t, "", resp.Header.Get("ETag"))
++}
++
++func TestETagHijack(t *testing.T) {
++	t.Parallel()
++
++	ts := httptest.NewServer(ETag(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		conn, _, err := w.(http.Hijacker).Hijack()
++		if err != nil {
++			t.Error(err)
++			return
++		}
++		defer conn.Close()
++		io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nraw")
++	})))
++	defer ts.Close()
++
++	resp, body := testRequest(t, ts, "GET", "/", nil)
++	assertEqual(t, "raw", body)
++	assertEqual(t, "", resp.Header.Get("ETag"))
++}
++
++func TestETagWithTimeout(t *testing.T) {
++	t.Parallel()
++
++	h := Timeout(time.Millisecond)(ETag(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		<-r.Context().Done()
++	})))
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
++
++	assertEqual(t, http.StatusGatewayTimeout, rec.Code)
++	assertEqual(t, "", rec.Header().Get("ETag"))
++}
++
++func TestETagPanicDropsBufferedResponse(t *testing.T) {
++	t.Parallel()
++
++	rec := httptest.NewRecorder()
++	func() {
++		defer func() {
++			if recover() == nil {
++				t.Error("expected the panic to propagate")
++			}
++			rec.WriteHeader(http.StatusInternalServerError)
++		}()
++		ETag(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			io.WriteString(w, "partial")
++			panic("oops")
++		})).ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
++	}()
++
++	assertEqual(t, http.StatusInternalServerError, rec.Code)
++	assertEqual(t, 0, rec.Body.Len())
++}
++
++func TestETagWithCompress(t *testing.T) {
++	t.Parallel()
++
++	h := ETag(Compress(5)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/plain")
++		io.WriteString(w, strings.Repeat("hello", 100))
++	})))
++	get := func(encoding, ifNoneMatch string) *httptest.ResponseRecorder {
++		req := httptest.NewRequest("GET", "/", nil)
++		req.Header.Set("Accept-Encoding", encoding)
++		req.Header.Set("If-None-Match", ifNoneMatch)
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, req)
++		return rec
++	}
++
++	plain, gzipped := get("", ""), get("gzip", "")
++	assertEqual(t, "gzip", gzipped.Header().Get("Content-Encoding"))
++	if plain.Header().Get("ETag") == gzipped.Header().Get("ETag") {
++		t.Error("expected different ETags for different encodings")
++	}
++	assertEqual(t, 304, get("gzip", gzipped.Header().Get("ETag")).Code)
++}
