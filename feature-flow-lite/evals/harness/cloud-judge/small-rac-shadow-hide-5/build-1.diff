@@ -1,0 +1,472 @@
+diff --git a/packages/@react-aria/overlays/package.json b/packages/@react-aria/overlays/package.json
+index 558df4c..b0164fa 100644
+--- a/packages/@react-aria/overlays/package.json
++++ b/packages/@react-aria/overlays/package.json
+@@ -32,6 +32,7 @@
+     "@react-aria/ssr": "^3.9.10",
+     "@react-aria/utils": "^3.33.0",
+     "@react-aria/visually-hidden": "^3.8.30",
++    "@react-stately/flags": "^3.1.2",
+     "@react-stately/overlays": "^3.6.22",
+     "@react-types/button": "^3.15.0",
+     "@react-types/overlays": "^3.9.3",
+diff --git a/packages/@react-aria/overlays/src/ariaHideOutside.ts b/packages/@react-aria/overlays/src/ariaHideOutside.ts
+index 763c376..9214d39 100644
+--- a/packages/@react-aria/overlays/src/ariaHideOutside.ts
++++ b/packages/@react-aria/overlays/src/ariaHideOutside.ts
+@@ -10,7 +10,9 @@
+  * governing permissions and limitations under the License.
+  */
+ 
+-import {getOwnerWindow, nodeContains} from '@react-aria/utils';
++import {getOwnerWindow, isShadowRoot} from '@react-aria/utils';
++import {shadowDOM} from '@react-stately/flags';
++
+ const supportsInert = typeof HTMLElement !== 'undefined' && 'inert' in HTMLElement.prototype;
+ 
+ interface AriaHideOutsideOptions {
+@@ -29,10 +31,61 @@ interface ObserverWrapper {
+ }
+ let observerStack: Array<ObserverWrapper> = [];
+ 
++/**
++ * Returns the parent of a node. When shadow DOM support is enabled, this is the parent in the
++ * flattened tree (i.e. a slotted node's parent is its slot, and a shadow root's parent is its host),
++ * because that is the tree through which aria-hidden and inert are inherited.
++ */
++function getParent(node: Node): Node | null {
++  if (shadowDOM()) {
++    if (isShadowRoot(node)) {
++      return node.host;
++    }
++    return (node as Element).assignedSlot ?? node.parentNode;
++  }
++  return node.parentNode;
++}
++
++/** Returns whether the node is, or is inside, one of the given elements. */
++function isWithin(node: Node, elements: Set<Element>): boolean {
++  for (let current: Node | null = node; current; current = getParent(current)) {
++    if (elements.has(current as Element)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++/** Returns a set containing the given elements and all of their ancestors. */
++function getPath(elements: Set<Element>): Set<Node> {
++  let path = new Set<Node>();
++  for (let element of elements) {
++    for (let current: Node | null = element; current && !path.has(current); current = getParent(current)) {
++      path.add(current);
++    }
++  }
++  return path;
++}
++
++/** Finds live announcers and top layer elements (e.g. toasts), including those in nested open shadow roots. */
++function findAlwaysVisible(root: Element | ShadowRoot): Element[] {
++  let elements: Element[] = [...root.querySelectorAll('[data-live-announcer], [data-react-aria-top-layer]')];
++  if (shadowDOM()) {
++    let hosts = isShadowRoot(root) ? [] : [root];
++    for (let element of [...hosts, ...root.querySelectorAll('*')]) {
++      if (element.shadowRoot) {
++        elements.push(...findAlwaysVisible(element.shadowRoot));
++      }
++    }
++  }
++  return elements;
++}
++
+ /**
+  * Hides all elements in the DOM outside the given targets from screen readers using aria-hidden,
+  * and returns a function to revert these changes. In addition, changes to the DOM are watched
+- * and new elements outside the targets are automatically hidden.
++ * and new elements outside the targets are automatically hidden. When shadow DOM support is enabled,
++ * this includes elements inside the shadow roots that contain the targets.
+  * @param targets - The elements that should remain visible.
+  * @param root - Nothing will be hidden above this element.
+  * @returns - A function to restore all hidden elements.
+@@ -64,12 +117,24 @@ export function ariaHideOutside(targets: Element[], options?: AriaHideOutsideOpt
+     }
+   };
+ 
+-  let walk = (root: Element) => {
++  // The root, plus each shadow root we have walked into. Mutation observers do not cross shadow boundaries.
++  let observedRoots = new Set<Node>([root]);
++
++  let walk = (root: Element | ShadowRoot) => {
+     // Keep live announcer and top layer elements (e.g. toasts) visible.
+-    for (let element of root.querySelectorAll('[data-live-announcer], [data-react-aria-top-layer]')) {
++    for (let element of findAlwaysVisible(root)) {
+       visibleNodes.add(element);
+     }
+ 
++    let visiblePath = getPath(visibleNodes);
++    let shadowRoots: ShadowRoot[] = [];
++    let closedRoots = new Map<Element, ShadowRoot>();
++    for (let node of visiblePath) {
++      if (isShadowRoot(node) && node.mode === 'closed') {
++        closedRoots.set(node.host, node);
++      }
++    }
++
+     let acceptNode = (node: Element) => {
+       // Skip this node and its children if it is one of the target nodes, or a live announcer.
+       // Also skip children of already hidden nodes, as aria-hidden is recursive. An exception is
+@@ -83,11 +148,21 @@ export function ariaHideOutside(targets: Element[], options?: AriaHideOutsideOpt
+         return NodeFilter.FILTER_REJECT;
+       }
+ 
++      // Slotted content is rendered inside its slot, so it is visible if the slot is inside a target.
++      if (shadowDOM() && node.assignedSlot && isWithin(node.assignedSlot, visibleNodes)) {
++        return NodeFilter.FILTER_REJECT;
++      }
++
+       // Skip this node but continue to children if one of the targets is inside the node.
+-      for (let target of visibleNodes) {
+-        if (nodeContains(node, target)) {
+-          return NodeFilter.FILTER_SKIP;
++      if (visiblePath.has(node)) {
++        if (shadowDOM()) {
++          // A closed shadow root is not accessible from its host, but it is in the path if it contains a target.
++          let shadowRoot = node.shadowRoot ?? closedRoots.get(node);
++          if (shadowRoot) {
++            shadowRoots.push(shadowRoot);
++          }
+         }
++        return NodeFilter.FILTER_SKIP;
+       }
+ 
+       return NodeFilter.FILTER_ACCEPT;
+@@ -100,9 +175,9 @@ export function ariaHideOutside(targets: Element[], options?: AriaHideOutsideOpt
+     );
+ 
+     // TreeWalker does not include the root.
+-    let acceptRoot = acceptNode(root);
++    let acceptRoot = isShadowRoot(root) ? NodeFilter.FILTER_SKIP : acceptNode(root);
+     if (acceptRoot === NodeFilter.FILTER_ACCEPT) {
+-      hide(root);
++      hide(root as Element);
+     }
+ 
+     if (acceptRoot !== NodeFilter.FILTER_REJECT) {
+@@ -112,6 +187,14 @@ export function ariaHideOutside(targets: Element[], options?: AriaHideOutsideOpt
+         node = walker.nextNode() as Element;
+       }
+     }
++
++    for (let shadowRoot of shadowRoots) {
++      if (!observedRoots.has(shadowRoot)) {
++        observedRoots.add(shadowRoot);
++        observer.observe(shadowRoot, {childList: true, subtree: true});
++      }
++      walk(shadowRoot);
++    }
+   };
+ 
+   let hide = (node: Element) => {
+@@ -137,8 +220,6 @@ export function ariaHideOutside(targets: Element[], options?: AriaHideOutsideOpt
+     observerStack[observerStack.length - 1].disconnect();
+   }
+ 
+-  walk(root);
+-
+   let observer = new MutationObserver(changes => {
+     for (let change of changes) {
+       if (change.type !== 'childList') {
+@@ -149,9 +230,8 @@ export function ariaHideOutside(targets: Element[], options?: AriaHideOutsideOpt
+       // and not already inside a hidden node, hide all of the new children.
+       if (
+         change.target.isConnected &&
+-        ![...visibleNodes, ...hiddenNodes].some((node) =>
+-          nodeContains(node, change.target)
+-        )
++        !isWithin(change.target, visibleNodes) &&
++        !isWithin(change.target, hiddenNodes)
+       ) {
+         for (let node of change.addedNodes) {
+           if (
+@@ -167,13 +247,16 @@ export function ariaHideOutside(targets: Element[], options?: AriaHideOutsideOpt
+     }
+   });
+ 
++  walk(root);
+   observer.observe(root, {childList: true, subtree: true});
+ 
+   let observerWrapper: ObserverWrapper = {
+     visibleNodes,
+     hiddenNodes,
+     observe() {
+-      observer.observe(root, {childList: true, subtree: true});
++      for (let root of observedRoots) {
++        observer.observe(root, {childList: true, subtree: true});
++      }
+     },
+     disconnect() {
+       observer.disconnect();
+diff --git a/packages/@react-aria/overlays/test/ariaHideOutside.test.js b/packages/@react-aria/overlays/test/ariaHideOutside.test.js
+index 36f9210..2c6e8c7 100644
+--- a/packages/@react-aria/overlays/test/ariaHideOutside.test.js
++++ b/packages/@react-aria/overlays/test/ariaHideOutside.test.js
+@@ -10,8 +10,10 @@
+  * governing permissions and limitations under the License.
+  */
+ 
+-import {act, render, waitFor} from '@react-spectrum/test-utils-internal';
++import {act, createShadowRoot, render, waitFor} from '@react-spectrum/test-utils-internal';
+ import {ariaHideOutside} from '../src';
++import {enableShadowDOM} from '@react-stately/flags';
++import {keepVisible} from '../src/ariaHideOutside';
+ import React, {useRef, useState} from 'react';
+ 
+ describe('ariaHideOutside', function () {
+@@ -301,12 +303,14 @@ describe('ariaHideOutside', function () {
+ 
+     let {queryByRole, getAllByRole, getByTestId} = render(<Test />);
+ 
+-    ariaHideOutside([getByTestId('test')]);
++    let revert = ariaHideOutside([getByTestId('test')]);
+ 
+     queryByRole('button').click();
+     await Promise.resolve(); // Wait for mutation observer tick
+ 
+     expect(getAllByRole('listitem')).toHaveLength(1);
++
++    revert();
+   });
+ 
+   it('should handle when a new element is added and then reparented to a hidden container', async function () {
+@@ -336,12 +340,14 @@ describe('ariaHideOutside', function () {
+ 
+     let {queryByRole, queryAllByRole, getByTestId} = render(<Test />);
+ 
+-    ariaHideOutside([getByTestId('test')]);
++    let revert = ariaHideOutside([getByTestId('test')]);
+ 
+     queryByRole('button').click();
+     await Promise.resolve(); // Wait for mutation observer tick
+ 
+     expect(queryAllByRole('listitem')).toHaveLength(0);
++
++    revert();
+   });
+ 
+ 
+@@ -505,4 +511,203 @@ describe('ariaHideOutside', function () {
+     revert();
+     expect(row.parentElement).not.toHaveAttribute('aria-hidden', 'true');
+   });
++
++  it('should not hide content in shadow roots when shadow DOM support is disabled', async function () {
++    let {shadowHost, shadowRoot, cleanup} = createShadowRoot();
++    shadowRoot.innerHTML = '<div id="target"></div><div id="sibling"></div>';
++    let {getByRole} = render(<button>Button</button>);
++
++    let revert = ariaHideOutside([getByRole('button'), shadowRoot.getElementById('target')]);
++    let added = document.createElement('div');
++    shadowRoot.append(added);
++    await Promise.resolve();
++
++    expect(shadowHost).toHaveAttribute('aria-hidden', 'true');
++    expect(shadowRoot.querySelectorAll('[aria-hidden]')).toHaveLength(0);
++
++    revert();
++    expect(shadowHost).not.toHaveAttribute('aria-hidden');
++    cleanup();
++  });
++
++  // Shadow DOM support cannot be disabled once enabled, so these tests must be last.
++  describe('with shadow DOM support', function () {
++    let container;
++
++    beforeAll(() => {
++      enableShadowDOM();
++    });
++
++    beforeEach(() => {
++      container = document.createElement('div');
++      document.body.append(container);
++    });
++
++    afterEach(() => {
++      container.remove();
++    });
++
++    let attach = (host, html, mode = 'open') => {
++      let root = host.attachShadow({mode});
++      root.innerHTML = html;
++      return root;
++    };
++
++    let append = (parent, attributes = {}) => {
++      let element = document.createElement('div');
++      for (let key in attributes) {
++        element.setAttribute(key, attributes[key]);
++      }
++      parent.append(element);
++      return element;
++    };
++
++    let isHidden = element => element.getAttribute('aria-hidden') === 'true';
++
++    // MutationObserver is async
++    let flush = () => Promise.resolve();
++
++    it.each(['open', 'closed'])('should hide siblings and added content in all enclosing %s shadow roots', async function (mode) {
++      container.innerHTML = '<div id="outer"></div><div id="light"></div>';
++      let host = container.querySelector('#outer');
++      let light = container.querySelector('#light');
++      let outer = attach(host, '<p></p><section><div id="inner"></div></section>', mode);
++      let innerHost = outer.getElementById('inner');
++      let inner = attach(innerHost, '<main><div id="target"></div><p></p></main><p></p>', mode);
++      let target = inner.getElementById('target');
++
++      let revert = ariaHideOutside([target]);
++      let hidden = [light, outer.querySelector('p'), ...inner.querySelectorAll('p')];
++      let visible = [container, host, outer.querySelector('section'), innerHost, inner.querySelector('main'), target];
++      expect(hidden.map(isHidden)).toEqual(hidden.map(() => true));
++      expect(visible.map(isHidden)).toEqual(visible.map(() => false));
++
++      let added = [container, outer, outer.querySelector('section'), inner, inner.querySelector('main')].map(parent => append(parent));
++      let addedInside = append(target);
++      await flush();
++      expect(added.map(isHidden)).toEqual(added.map(() => true));
++      expect(isHidden(addedInside)).toBe(false);
++
++      revert();
++      expect([...hidden, ...added].some(isHidden)).toBe(false);
++
++      let afterRevert = [append(container), append(outer), append(inner)];
++      await flush();
++      expect(afterRevert.some(isHidden)).toBe(false);
++    });
++
++    it('should use inert in shadow roots', function () {
++      let supportsInert = 'inert' in HTMLElement.prototype;
++      let root = attach(container, '<div id="target"></div><p></p>');
++      let sibling = root.querySelector('p');
++      let revert = ariaHideOutside([root.getElementById('target')], {shouldUseInert: true});
++      expect(supportsInert ? sibling.inert : isHidden(sibling)).toBe(true);
++      revert();
++      expect(supportsInert ? sibling.inert : isHidden(sibling)).toBe(false);
++    });
++
++    it('should support targets in different shadow roots', async function () {
++      let roots = [append(container), append(container)].map(host => attach(host, '<div id="target"></div><p></p>'));
++      let other = append(container);
++      attach(other, '<p></p>');
++
++      let revert = ariaHideOutside(roots.map(root => root.getElementById('target')));
++      let added = roots.map(root => append(root));
++      await flush();
++
++      for (let root of roots) {
++        expect(isHidden(root.host)).toBe(false);
++        expect(isHidden(root.getElementById('target'))).toBe(false);
++        expect(isHidden(root.querySelector('p'))).toBe(true);
++      }
++      expect(added.every(isHidden)).toBe(true);
++      expect(isHidden(other)).toBe(true);
++
++      revert();
++      expect(isHidden(other)).toBe(false);
++      for (let root of roots) {
++        expect(root.querySelectorAll('[aria-hidden]')).toHaveLength(0);
++      }
++    });
++
++    it('should keep live announcers and top layer elements visible', async function () {
++      let root = attach(append(container), `
++        <div id="target"></div>
++        <div id="wrapper"><div data-live-announcer="true"></div><p></p></div>
++      `);
++      // Not on the path to the target, but contains a top layer element.
++      let toastRoot = attach(append(container), '<div data-react-aria-top-layer="true"></div><p></p>');
++
++      let revert = ariaHideOutside([root.getElementById('target')]);
++      expect(isHidden(root.getElementById('wrapper'))).toBe(false);
++      expect(isHidden(root.querySelector('[data-live-announcer]'))).toBe(false);
++      expect(isHidden(root.querySelector('p'))).toBe(true);
++      expect(isHidden(toastRoot.host)).toBe(false);
++      expect(isHidden(toastRoot.querySelector('div'))).toBe(false);
++      expect(isHidden(toastRoot.querySelector('p'))).toBe(true);
++
++      let announcer = append(root, {'data-live-announcer': 'true'});
++      let toast = append(root, {'data-react-aria-top-layer': 'true'});
++      let newHost = document.createElement('div');
++      let newRoot = attach(newHost, '<div data-react-aria-top-layer="true"></div><p></p>');
++      root.append(newHost);
++      await flush();
++      let addedToNewRoot = append(newRoot);
++      await flush();
++
++      expect([announcer, toast, newHost, newRoot.querySelector('div')].some(isHidden)).toBe(false);
++      expect(isHidden(newRoot.querySelector('p'))).toBe(true);
++      expect(isHidden(addedToNewRoot)).toBe(true);
++
++      revert();
++      expect(newRoot.querySelectorAll('[aria-hidden]')).toHaveLength(0);
++    });
++
++    it('should not hide the slot that a target is rendered into', function () {
++      container.innerHTML = '<div id="target"></div><p></p>';
++      let root = attach(container, '<nav></nav><main><slot></slot></main>');
++
++      let revert = ariaHideOutside([container.querySelector('#target')]);
++      expect(isHidden(root.querySelector('nav'))).toBe(true);
++      expect(isHidden(root.querySelector('main'))).toBe(false);
++      expect(isHidden(root.querySelector('slot'))).toBe(false);
++      expect(isHidden(container.querySelector('p'))).toBe(true);
++      revert();
++    });
++
++    it('should not hide content slotted into a target', async function () {
++      container.innerHTML = '<div id="content"></div><div id="other" slot="other"></div>';
++      let root = attach(container, '<div id="target"><slot></slot></div><slot name="other"></slot>');
++      let content = container.querySelector('#content');
++
++      let revert = ariaHideOutside([root.getElementById('target')]);
++      let added = [append(container), append(content)];
++      await flush();
++
++      expect([content, ...added].some(isHidden)).toBe(false);
++      expect(isHidden(container.querySelector('#other'))).toBe(true);
++      revert();
++    });
++
++    it('should resume observing shadow roots when a nested call is reverted', async function () {
++      let root = attach(container, '<div id="a"><div id="b"></div><p></p></div>');
++      let revertA = ariaHideOutside([root.getElementById('a')]);
++      let revertB = ariaHideOutside([root.getElementById('b')]);
++      expect(isHidden(root.querySelector('p'))).toBe(true);
++
++      revertB();
++      expect(isHidden(root.querySelector('p'))).toBe(false);
++
++      let added = append(root);
++      let popover = document.createElement('div');
++      keepVisible(popover);
++      root.append(popover);
++      await flush();
++      expect(isHidden(added)).toBe(true);
++      expect(isHidden(popover)).toBe(false);
++
++      revertA();
++      expect(isHidden(added)).toBe(false);
++    });
++  });
+ });
+diff --git a/yarn.lock b/yarn.lock
+index f5e3e3e..a5e46b0 100644
+--- a/yarn.lock
++++ b/yarn.lock
+@@ -5911,6 +5911,7 @@ __metadata:
+     "@react-aria/ssr": "npm:^3.9.10"
+     "@react-aria/utils": "npm:^3.33.0"
+     "@react-aria/visually-hidden": "npm:^3.8.30"
++    "@react-stately/flags": "npm:^3.1.2"
+     "@react-stately/overlays": "npm:^3.6.22"
+     "@react-types/button": "npm:^3.15.0"
+     "@react-types/overlays": "npm:^3.9.3"
