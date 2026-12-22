@@ -15,7 +15,7 @@ hidden() { # hidden <project> <files...>
 run() { out=$(pnpm "$@" 2>&1); rc=$?; grep -E "^ FAIL|Test Files|Tests |Error:|newly compiled|no longer|dist/" <<<"$out" | sort -u | head -12; exit "$rc"; }
 case "$1" in
   hidden-keyboard) hidden browser zz-hidden-month.browser.test.tsx zz-hidden-week.browser.test.tsx zz-hidden-year.browser.test.tsx ;;
-  hidden-form) hidden browser zz-hidden-form.browser.test.tsx ;;
+  hidden-form) hidden browser zz-hidden-form.browser.test.tsx zz-hidden-name.browser.test.tsx ;;
   hidden-composition) hidden unit zz-hidden-composition.test.tsx ;;
   hidden-spec) hidden unit zz-hidden-spec.test.tsx ;;
   unit) run test ;;
