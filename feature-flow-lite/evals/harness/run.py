@@ -40,6 +40,45 @@ SCRUB = [
 ]
 
 
+# Sandbox for local runs (FF_EVALS_SANDBOX=1): the run's Bash can write only its workspace, temp and
+# the toolchains' caches, and can't read the repo that holds the hidden tests and the user's projects.
+def sandbox_settings():
+    home = pathlib.Path.home()
+    root = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=HERE, capture_output=True, text=True).stdout.strip()
+    darwin_tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
+    write = [tempfile.gettempdir(), "/tmp", "/private/tmp", os.environ.get("GOCACHE"), darwin_tmp,
+             str(home / "go/pkg/mod"), str(home / ".cache/uv"), str(home / ".cargo/registry"), str(home / ".cargo/git")]
+    return json.dumps({"sandbox": {
+        "enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+        "filesystem": {"allowWrite": [w for w in write if w], "denyRead": [str(pathlib.Path(root).parent)]},
+        "network": {"allowLocalBinding": True, "allowedDomains": [
+            "github.com", "proxy.golang.org", "sum.golang.org", "pypi.org", "files.pythonhosted.org",
+            "index.crates.io", "static.crates.io", "crates.io",
+            "registry.npmjs.org", "registry.yarnpkg.com", "repo.yarnpkg.com"]},
+    }})
+
+
+def isolation():
+    """No user settings, plugins, skills or MCP servers in the run: a user-level copy of the skill
+    would otherwise load in the baselines."""
+    flags = ["--setting-sources", "project,local", "--strict-mcp-config"]
+    if os.environ.get("FF_EVALS_SANDBOX"):
+        flags += ["--settings", sandbox_settings()]
+    return flags
+
+
+def clean_env():
+    """The environment without the calling session's variables."""
+    # Locally a run signs in from the keychain, so nothing of the calling session has to stay. A cloud
+    # session signs in through its CLAUDE_* and ANTHROPIC_BASE_URL variables, so there only SCRUB goes.
+    local = bool(os.environ.get("FF_EVALS_SANDBOX"))
+    env = {k: v for k, v in os.environ.items()
+           if k not in SCRUB and not (local and k.startswith(("CLAUDE_", "ANTHROPIC_BASE_URL")))}
+    if local:
+        env["CLAUDE_CODE_TMPDIR"] = tempfile.gettempdir()  # sandboxed Bash uses the harness's temp dir
+    return env
+
+
 def prepare(workspace, scenario, arm):
     skip = shutil.ignore_patterns("__pycache__", ".ruff_cache")
     if scenario.get("fixture") == "empty":
@@ -114,7 +153,7 @@ def command(scenario, arm, prompt):
     for other in arm.get("also_sources", ()):  # plugins the arm's skill hands off to
         plugin += ["--plugin-dir", str(other)]
     return [
-        "claude", "-p", prefix + prompt, *plugin,
+        "claude", "-p", prefix + prompt, *plugin, *isolation(),
         "--model", arm["model"], "--effort", arm["effort"],
         "--output-format", "stream-json", "--verbose", "--forward-subagent-text",
         "--permission-mode", "acceptEdits", "--allowedTools", ",".join([TOOLS, *arm.get("extra_tools", ())]), "--permission-prompts", "none",
@@ -134,12 +173,14 @@ def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
     scratch = pathlib.Path(tempfile.mkdtemp(prefix="ff-eval-"))  # outside any repo, so no CLAUDE.md leaks in
     workspace = scratch / "workspace"
     prepare(workspace, scenario, arm)
-    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    env = clean_env()
     env["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"] = str(scenario.get("depth", 3))
     env["FEATURE_FLOW_USAGE_LOG"] = str(run_dir / "usage.jsonl")  # read by the plugin's mod, when loaded
     # claude -p stops background subagents 10 minutes after the last turn by default, which cut off
     # slow gatekeepers mid-review. Wait for them; the timeout below still bounds the run.
     env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
+    for k, v in (scenario.get("env") or {}).items():  # what the repo needs, e.g. a browser path; the caller's own value wins
+        env.setdefault(k, os.path.expanduser(v))
     env.update(arm.get("env") or {})  # an arm's own variables, e.g. to turn on a mod feature for an A/B
     started = time.time()
     with open(run_dir / "trace.jsonl", "w") as trace, open(run_dir / "stderr.txt", "w") as err:

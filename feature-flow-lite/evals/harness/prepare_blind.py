@@ -15,11 +15,13 @@ import json
 import os
 import pathlib
 import shutil
+import string
 import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 BUILD_OUTPUT = ("target", "bin", "node_modules", "__pycache__", ".ruff_cache", ".mypy_cache", ".venv", ".turbo", "dist")
+FULL_COPY = ("rac-shadow-hide", "comp0-autofocus")  # judges can't reinstall these dependencies, so clone them along
 
 
 def has_history(workspace):
@@ -37,13 +39,19 @@ def main(dest, *batches):
     mapping = {}
     for scenario, runs in by_scenario.items():
         runs.sort(key=lambda r: hashlib.sha256(str(r[0]).encode()).hexdigest())
-        for letter, (run_dir, meta) in zip("ABCDEFGHIJKLMNOPQRSTUVWX", runs):
+        for letter, (run_dir, meta) in zip(string.ascii_uppercase, runs, strict=len(runs) > 26):  # more than 26 raises, not drops
             workspace = pathlib.Path(meta["workspace"])
             keep_git = has_history(workspace)
             target = dest / scenario / letter
             shutil.rmtree(target, ignore_errors=True)
             drop = BUILD_OUTPUT + (".claude",) + (() if keep_git else (".git",))
-            shutil.copytree(workspace, target, ignore=shutil.ignore_patterns(*drop), symlinks=True)
+            if scenario in FULL_COPY:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                clone = ["cp", "-cR"] if sys.platform == "darwin" else ["cp", "-a", "--reflink=auto"]
+                subprocess.run([*clone, str(workspace), str(target)], check=True)
+                shutil.rmtree(target / ".claude", ignore_errors=True)
+            else:
+                shutil.copytree(workspace, target, ignore=shutil.ignore_patterns(*drop), symlinks=True)
             if keep_git:
                 diff = subprocess.run("git add -A -N . && git diff HEAD", shell=True, cwd=target, capture_output=True, text=True).stdout
                 (dest / scenario / f"{letter}.diff").write_text(diff)

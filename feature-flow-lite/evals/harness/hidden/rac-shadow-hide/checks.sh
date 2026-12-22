@@ -15,7 +15,14 @@ case "$1" in
   lint)
     yarn eslint packages/@react-aria/overlays packages/@react-aria/utils 2>&1 | tail -12; exit "${PIPESTATUS[0]}" ;;
   types)
-    yarn check-types 2>&1 | tail -12; exit "${PIPESTATUS[0]}" ;;
+    # The repo's postinstall patches @mdx-js/react on every install, so a build that runs `yarn install`
+    # again gets the patch's import twice. Those two errors aren't the build's; anything else is.
+    out=$(yarn check-types 2>&1); rc=$?
+    mine=$(grep "error TS" <<<"$out" | grep -v "^node_modules/@mdx-js/react/lib/index.d.ts.*TS2300: Duplicate identifier 'JSX'")
+    if [ "$rc" -ne 0 ] && [ -z "$mine" ] && grep -q "Duplicate identifier 'JSX'" <<<"$out"; then
+      echo "clean (ignored @mdx-js/react patched twice by a repeated install)"; exit 0
+    fi
+    tail -12 <<<"$out"; exit "$rc" ;;
   lockfile)
     saved=$(mktemp); cp yarn.lock "$saved"
     yarn install --mode=update-lockfile >/dev/null 2>&1
