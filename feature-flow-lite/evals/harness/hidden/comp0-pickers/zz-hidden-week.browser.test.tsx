@@ -66,6 +66,7 @@ describeApg("WeekPickerGrid", weekGrid, {
   subject: {
     grid: page.getByRole("grid"),
     week: (n: number) =>
-      page.getByRole("button", { name: new RegExp("^W" + String(n).padStart(2, "0")) }),
+      // "W1" or "W01": the prompt only shows a two-digit week
+      page.getByRole("button", { name: new RegExp("^W0?" + n + "\\b") }),
   },
 });
