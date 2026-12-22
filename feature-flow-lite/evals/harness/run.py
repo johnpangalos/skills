@@ -190,10 +190,14 @@ def run_one(out, scenario, arm_name, arm, rep, prompt, dry_run):
             err.write("\nharness: timed out\n")
     # the skill's per-repo project file is kept with the run, out of the build a judge sees
     project_file = workspace / "FEATURE_FLOW.md"
-    if project_file.exists():
+    tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "FEATURE_FLOW.md"], cwd=workspace, capture_output=True).returncode == 0
+    if tracked and project_file.exists():  # the repo ships its own: keep a copy, and leave the build's edits to it in the diff
+        shutil.copy(project_file, run_dir / "FEATURE_FLOW.md")
+    elif project_file.exists():
         shutil.move(project_file, run_dir / "FEATURE_FLOW.md")
     diff = subprocess.run(
-        "git add -A -N . ':!.claude' && git diff HEAD -- . ':!.claude'",
+        # `git add` exits 1 when the repo ignores .claude itself, which isn't a reason to skip the diff
+        "git add -A -N . ':!.claude'; git diff HEAD -- . ':!.claude'",
         shell=True, cwd=workspace, capture_output=True, text=True,
     ).stdout
     (run_dir / "diff.patch").write_text(diff)

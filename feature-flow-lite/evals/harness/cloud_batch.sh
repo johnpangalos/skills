@@ -49,4 +49,7 @@ for m in runs:
     verdict = json.loads(a.read_text()).get("verdict") if a.exists() else None
     print(m.parent.relative_to(sys.argv[1]), "failed:", failed, "mergeable:", verdict and verdict["mergeable"])
 print(len(runs), "builds")
+empty = [str(m.parent) for m in runs if not m.with_name("diff.patch").stat().st_size]
+if empty:
+    raise SystemExit(f"EMPTY DIFF, the build can't be rebuilt without it: {empty}")
 P
