@@ -25,19 +25,19 @@ P
 )
 echo "smoke: $smoke"; [ "$smoke" = ok ] || exit 3
 
-if [ "$scenario" = comp0-autofocus ]; then
-  # comp0's Playwright wants Chromium build 1255; point it at the build the container has
+if [[ "$scenario" = comp0-* ]]; then
+  # comp0's Playwright wants Chromium build 1255 (1258 at the pickers' commit); point both at the build the container has
   alias=$HOME/.cache/ff-evals/pw-browsers; mkdir -p "$alias"
   for n in chromium chromium_headless_shell; do
     have=$(ls -d "${PW_INSTALLED:-/opt/pw-browsers}/$n"-[0-9]* 2>/dev/null | sort -V | tail -1)
-    [ -n "$have" ] && ln -sfn "$have" "$alias/$n-1255"
+    [ -n "$have" ] && ln -sfn "$have" "$alias/$n-1255" && ln -sfn "$have" "$alias/$n-1258"
   done
   ls -l "$alias"; export PLAYWRIGHT_BROWSERS_PATH=$alias
 fi
 
 python3 run.py -s "$scenario" -a "$arms" -n "$reps" -j "$jobs" -o "$out" 2>&1 | tee "$data/results.log"
 python3 probes/run_probes.py "$out" 2>&1 | tee "$data/probes.log"
-python3 audit.py "$out" --model "$model" -j "$jobs" 2>&1 | tee "$data/audit.log"
+python3 audit.py "$out" --model "$model" -j "$jobs" --budget 10 2>&1 | tee "$data/audit.log"
 cp -r "$out/." "$data/"
 find "$data" -name '*.jsonl' -exec gzip -f {} +
 python3 - "$data" <<'P'
