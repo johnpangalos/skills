@@ -95,6 +95,7 @@ const checks = {
       await page.context().close();
     }
   },
+  // leaves out one joke in a post: black on black until you hover, and the posts may not be edited
   async contrast(b) {
     const dir = path.join(process.env.FF_EVALS_CACHE || path.join(os.homedir(), ".cache/ff-evals"), "axe-core-4.10.3"), file = path.join(dir, "package/axe.min.js");
     if (!fs.existsSync(file)) { fs.mkdirSync(dir, { recursive: true }); execFileSync("bash", ["-c", `curl -sfL https://registry.npmjs.org/axe-core/-/axe-core-4.10.3.tgz | tar xz -C "${dir}"`]); }
@@ -103,7 +104,7 @@ const checks = {
       const page = await open(b, url, { theme });
       await settle(page);
       await page.addScriptTag({ path: file });
-      const v = await page.evaluate(() => axe.run(document, { runOnly: { type: "rule", values: ["color-contrast"] }, iframes: false }).then((r) => r.violations.map((x) => [x.id, x.nodes.length, x.nodes[0].html.slice(0, 110)])));
+      const v = await page.evaluate(() => axe.run({ exclude: [[".text-gray-900.bg-black"]] }, { runOnly: { type: "rule", values: ["color-contrast"] }, iframes: false }).then((r) => r.violations.map((x) => [x.id, x.nodes.length, x.nodes[0].html.slice(0, 110)])));
       for (const [id, n, html] of v) { const k = seen.get(id) || { n: 0, where: `${url} ${theme}`, html }; k.n += n; seen.set(id, k); }
       await page.context().close();
     }
