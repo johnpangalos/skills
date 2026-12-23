@@ -113,10 +113,13 @@ const checks = {
   },
   async weeks(b) {
     const page = await open(b);
-    const first = await text(page);
     const go = async (n) => { const x = await visible(page.getByRole("button", { name: n })); if (!x) throw new Error(`no visible "${n}" button`); await x.click(); await page.waitForTimeout(200); };
-    await go("Next week"); const second = await text(page);
-    await go("Previous week"); const third = await text(page);
+    let first, second, third;
+    for (let i = 0; i < 2 && (!first || first !== third); i++) { // twice: a "free in 3 h 12 min" can tick over between two readings
+      first = await text(page);
+      await go("Next week"); second = await text(page);
+      await go("Previous week"); third = await text(page);
+    }
     if (first === second) bad("Next week changes nothing");
     if (first !== third) bad("Next week then Previous week doesn't lead back to the same page");
     // a firing that runs over midnight on Sunday is in both weeks
