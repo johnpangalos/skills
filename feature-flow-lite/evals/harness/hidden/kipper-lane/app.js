@@ -132,7 +132,7 @@ async function onLine(page, words, button) {
   return h.asElement();
 }
 const proofSays = async (page) => { const s = await page.evaluate(() => { const p = kl.proof(); return p && kl.said(p); }); if (s === undefined) throw new Error('nothing visible is labelled "Proof"'); return squash(s); };
-// how bright the proof is on average (0-255) and which share of it is clearly red
+// how bright the proof is on average (0-255), and which shares of it are clearly red and as dark as Midnight
 async function proofLooks(page) {
   const h = (await page.evaluateHandle(() => kl.proof())).asElement();
   if (!h) throw new Error('nothing visible is labelled "Proof"');
@@ -141,9 +141,9 @@ async function proofLooks(page) {
 const pixels = (page, png) => page.evaluate(async (src) => {
   const i = new Image(); i.src = src; await i.decode();
   const c = new OffscreenCanvas(i.width, i.height), x = c.getContext("2d"); x.drawImage(i, 0, 0);
-  const d = x.getImageData(0, 0, i.width, i.height).data; let sum = 0, red = 0;
-  for (let k = 0; k < d.length; k += 4) { sum += (d[k] + d[k + 1] + d[k + 2]) / 3; if (d[k] > d[k + 1] + 60 && d[k] > d[k + 2] + 50) red++; }
-  return { bright: sum / (d.length / 4), red: red / (d.length / 4) };
+  const d = x.getImageData(0, 0, i.width, i.height).data; let sum = 0, red = 0, night = 0;
+  for (let k = 0; k < d.length; k += 4) { sum += (d[k] + d[k + 1] + d[k + 2]) / 3; if (d[k] > d[k + 1] + 60 && d[k] > d[k + 2] + 50) red++; if (d[k] + d[k + 1] + d[k + 2] < 210 && d[k + 2] >= d[k] + 6) night++; }
+  return { bright: sum / (d.length / 4), red: red / (d.length / 4), night: night / (d.length / 4) };
 }, "data:image/png;base64," + png.toString("base64"));
 
 const long = { headline: "UNCOPYRIGHTABLE FISH", details: "Doors at seven, first band at eight, last bus at ten past eleven. Soup, stout and a raffle. Dogs welcome, geese are not.", picture: "Herring" };
@@ -171,7 +171,8 @@ const checks = {
     await choose(page, "First ink", "Red");
     if (!(await until(async () => (await proofLooks(page)).red > bone.red + 0.002))) bad("a red first ink puts no red on the proof");
     await fill(page, { headline: "Barn Dance", details: "Bring your own chair", paper: "Midnight", first: "Chalk", name: "" });
-    if (!(await until(async () => (await proofLooks(page)).bright < bone.bright - 12))) bad("the proof is as bright on Midnight as on Bone");
+    // The labelled region can be much bigger than the sheet, so its average may hardly move: a clear gain in dark blue counts too.
+    if (!(await until(async () => { const p = await proofLooks(page); return p.bright < bone.bright - 12 || p.bright < bone.bright - 2 && p.night > bone.night + 0.03; }))) bad("the proof is as bright on Midnight as on Bone");
   },
   async price(b) {
     const page = await open(b);
@@ -336,7 +337,9 @@ function offSheet([headline, details]) {
   for (let n; (n = walk.nextNode());) {
     const s = squash(n.data), e = n.parentElement;
     if (!s || !e.checkVisibility() || e.closest("title, desc, style, script, figcaption")) continue;
-    if (e.getBoundingClientRect().width <= 1) continue; // for screen readers only
+    let hidden = false; // for screen readers only: it, or a box around it, is a pixel wide or high
+    for (let box = e; box && box !== proof; box = box.parentElement) { const b = box.getBoundingClientRect(); hidden ||= getComputedStyle(box).display !== "contents" && getComputedStyle(box).display !== "inline" && (b.width <= 1 || b.height <= 1); }
+    if (hidden || e.getBoundingClientRect().width <= 1) continue;
     if (squash(headline).includes(s) && n.data === n.data.toUpperCase() || getComputedStyle(e).textTransform === "uppercase" && squash(headline).includes(s)) parts.headline.push(n);
     else if (squash(details).includes(s)) parts.details.push(n);
   }
