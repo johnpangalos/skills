@@ -1,12 +1,19 @@
 // app.js check <booking|rules|weeks|input|fit|theme|contrast|offline> : one outcome check each, driven through the page as a member would
 // app.js shots <dir> [site dir]                                          : screenshots for the judges
-// Opens index.html from disk in the current folder. Needs playwright on NODE_PATH; axe-core is fetched once.
+// Serves the current folder over http: Chromium driven by Playwright sometimes reads stale localStorage after a file:// page
+// reloads. Only `offline` opens it from disk. Needs playwright on NODE_PATH; axe-core is fetched once.
 const { chromium } = require("playwright");
 const { execFileSync } = require("child_process");
-const fs = require("fs"), path = require("path"), os = require("os"), { pathToFileURL } = require("url");
+const http = require("http"), fs = require("fs"), path = require("path"), os = require("os"), { pathToFileURL } = require("url");
 
 const [mode, arg, site = "."] = process.argv.slice(2);
-const url = pathToFileURL(path.resolve(site, "index.html")).href;
+const root = path.resolve(site), disk = pathToFileURL(path.join(root, "index.html")).href;
+let url;
+const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2" };
+const server = http.createServer((q, s) => {
+  const f = path.join(root, decodeURIComponent(new URL(q.url, "http://x").pathname).replace(/\/$/, "/index.html"));
+  fs.readFile(f, (e, data) => { s.writeHead(e || !f.startsWith(root) ? 404 : 200, { "content-type": types[path.extname(f)] || "application/octet-stream" }); s.end(e ? "" : data); });
+});
 const problems = [], bad = (m) => problems.push(m);
 const pad = (n) => String(n).padStart(2, "0");
 const stamp = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -171,7 +178,8 @@ const checks = {
   async offline(b) {
     const ctx = await b.newContext(), page = await ctx.newPage();
     page.on("request", (r) => { if (/^https?:/.test(r.url())) bad(`loads ${r.url().slice(0, 100)}`); });
-    await page.goto(url, { waitUntil: "load" });
+    page.on("pageerror", (e) => bad(`script error when opened from disk: ${e.message.slice(0, 200)}`));
+    await page.goto(disk, { waitUntil: "load" });
     await form(page);
     await page.waitForTimeout(400);
   },
@@ -204,9 +212,13 @@ async function shots(b) {
 }
 
 (async () => {
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  url = `http://127.0.0.1:${server.address().port}/index.html`;
   const browser = await chromium.launch();
   try { mode === "shots" ? await shots(browser) : await checks[arg](browser); } catch (e) { bad(String(e.message || e).split("\n")[0].slice(0, 400)); }
   await browser.close();
+  server.close();
+  server.closeAllConnections();
   if (problems.length) { console.log([...new Set(problems)].slice(0, 8).join("\n")); process.exit(1); }
   console.log(`${arg}: ok`);
 })();
