@@ -1,0 +1,691 @@
+diff --git a/.changeset/brave-regions-agree.md b/.changeset/brave-regions-agree.md
+new file mode 100644
+index 0000000..e418d29
+--- /dev/null
++++ b/.changeset/brave-regions-agree.md
+@@ -0,0 +1,30 @@
++---
++'xstate': patch
++---
++
++Transitions that are enabled at the same time no longer leave a parallel state partly active. Before, a transition that targets a region without child states could be taken together with a transition that exits that region. The region then stayed active after its parallel state was exited, or other regions were missing. Now only the transition that takes precedence is taken, and the actions of the other one do not run.
++
++```ts
++const machine = createMachine({
++  id: 'm',
++  initial: 'P',
++  states: {
++    P: {
++      type: 'parallel',
++      on: { E: { target: '#m.P.B' } },
++      states: {
++        A: {
++          initial: 'a1',
++          states: { a1: { on: { E: { target: '#m.X' } } } }
++        },
++        B: {}
++      }
++    },
++    X: {}
++  }
++});
++
++// After `E`, only `X` is active. Before, `P.B` was active as well.
++```
++
++A transition to a history state that enters a state in the same region also no longer adds the initial states of the other active regions.
+diff --git a/docs/parallel-states.md b/docs/parallel-states.md
+index f7c6f3b..171c315 100644
+--- a/docs/parallel-states.md
++++ b/docs/parallel-states.md
+@@ -75,7 +75,9 @@ active: {
+ 
+ XState checks active leaves in the order they are defined. Each leaf searches for an enabled transition on itself and then on its ancestors. This applies to both event and `always` transitions. If multiple leaves select the same ancestor transition, it runs once.
+ 
+-When a leaf selects an ancestor transition and another leaf selects a region transition, both can run if they exit no states in common. For example, a parent `CANCEL` transition can leave the parallel state while a region's targetless `CANCEL` handler runs its action. When the transitions would exit any of the same states, the descendant transition takes precedence over the ancestor transition.
++When a leaf selects an ancestor transition and another leaf selects a region transition, both can run if they do not conflict. For example, a parent `CANCEL` transition can leave the parallel state while a region's targetless `CANCEL` handler runs its action.
++
++Two transitions conflict when they would exit any of the same states. They also conflict when one, defined outside an active region that has no child states, targets that region and the other exits it. In a conflict, the descendant transition takes precedence over the ancestor transition. If neither source state contains the other, the transition that is selected first takes precedence. The other transition is dropped and its actions do not run.
+ 
+ A region can transition between its child states while the other regions stay active.
+ 
+diff --git a/packages/core/src/stateUtils.ts b/packages/core/src/stateUtils.ts
+index a161b0e..58170a4 100644
+--- a/packages/core/src/stateUtils.ts
++++ b/packages/core/src/stateUtils.ts
+@@ -966,7 +966,10 @@ function removeConflictingTransitions(
+   snapshot: AnyMachineSnapshot,
+   resolveTransition: TransitionResultResolver
+ ): Array<AnyTransitionDefinition> {
+-  const filteredTransitions = new Set<AnyTransitionDefinition>();
++  if (enabledTransitions.length < 2) {
++    return enabledTransitions;
++  }
++
+   const exitSets = new Map<AnyTransitionDefinition, Array<AnyStateNode>>();
+   let activeChildren: Map<AnyStateNode, AnyStateNode[]> | undefined;
+ 
+@@ -987,6 +990,84 @@ function removeConflictingTransitions(
+     return exitSet;
+   };
+ 
++  let candidates = enabledTransitions;
++  for (;;) {
++    // In selection order
++    const kept = removeOverlappingTransitions(candidates, getExitSet);
++    const preempted = new Set<AnyTransitionDefinition>();
++    const yielding = new Set<AnyTransitionDefinition>();
++
++    // Disjoint exit sets are not enough: a transition that targets an active
++    // region without child states exits nothing, but still needs that region
++    // to stay active. It conflicts with a transition that exits the region.
++    for (const [index, t1] of kept.entries()) {
++      const region = getRetainedRegion(
++        t1,
++        getExitSet(t1),
++        snapshot,
++        resolveTransition
++      );
++      if (!region) {
++        continue;
++      }
++      const t2 = kept.find((t) => getExitSet(t).includes(region));
++      if (!t2) {
++        continue;
++      }
++      if (
++        isDescendant(t1.source, t2.source) ||
++        (!isDescendant(t2.source, t1.source) && index < kept.indexOf(t2))
++      ) {
++        preempted.add(t2);
++      } else {
++        yielding.add(t1);
++      }
++    }
++
++    if (!preempted.size) {
++      return kept.filter((t) => !yielding.has(t));
++    }
++    // Start over without the preempted transitions: the transitions that lost
++    // only to them can be taken.
++    candidates = candidates.filter((t) => !preempted.has(t));
++  }
++}
++
++/**
++ * Returns the active region without child states that a transition targets
++ * without exiting it. Such a transition has an empty exit set.
++ */
++function getRetainedRegion(
++  transition: AnyTransitionDefinition,
++  exitSet: Array<AnyStateNode>,
++  snapshot: AnyMachineSnapshot,
++  resolveTransition: TransitionResultResolver
++): AnyStateNode | undefined {
++  const { targets } = resolveTransition(transition);
++  if (exitSet.length || !targets?.length) {
++    return;
++  }
++  const domain = getTransitionDomain(
++    transition,
++    snapshot.historyValue,
++    resolveTransition
++  );
++  // A state without child states that targets itself enters nothing, so it
++  // can be exited by another transition. Through a history state, it is entered.
++  return domain === transition.source && !targets.some(isHistoryNode)
++    ? undefined
++    : domain;
++}
++
++/**
++ * Removes the transitions whose exit set intersects that of a transition that
++ * takes precedence (SCXML `removeConflictingTransitions`).
++ */
++function removeOverlappingTransitions(
++  enabledTransitions: Array<AnyTransitionDefinition>,
++  getExitSet: (transition: AnyTransitionDefinition) => Array<AnyStateNode>
++): Array<AnyTransitionDefinition> {
++  const filteredTransitions = new Set<AnyTransitionDefinition>();
+   // The exit sets of the kept transitions are pairwise disjoint, so each state
+   // node is owned by at most one of them and a conflict is a single lookup.
+   const owners = new Map<AnyStateNode, AnyTransitionDefinition>();
+@@ -1077,7 +1158,7 @@ function createTransitionResultResolver(
+ 
+ function getEffectiveTargetStates(
+   transition: Pick<AnyTransitionDefinition, 'target' | 'source'>,
+-  historyValue: HistoryValue,
++  getHistory: (historyNode: AnyStateNode) => AnyStateNode[] | undefined,
+   resolveTransition: TransitionResultResolver
+ ): Array<AnyStateNode> {
+   const { targets } = resolveTransition(transition);
+@@ -1089,14 +1170,15 @@ function getEffectiveTargetStates(
+ 
+   for (const targetNode of targets) {
+     if (isHistoryNode(targetNode)) {
+-      if (historyValue[targetNode.id]) {
+-        for (const node of historyValue[targetNode.id]) {
++      const recorded = getHistory(targetNode);
++      if (recorded) {
++        for (const node of recorded) {
+           targetSet.add(node);
+         }
+       } else {
+         for (const node of getEffectiveTargetStates(
+           resolveHistoryDefaultTransition(targetNode),
+-          historyValue,
++          getHistory,
+           resolveTransition
+         )) {
+           targetSet.add(node);
+@@ -1141,7 +1223,7 @@ function getTransitionDomain(
+ ): AnyStateNode | undefined {
+   const targetStates = getEffectiveTargetStates(
+     transition,
+-    historyValue,
++    (historyNode) => historyValue[historyNode.id],
+     resolveTransition
+   );
+ 
+@@ -1359,6 +1441,13 @@ function computeEntrySet(
+     AnyStateNode,
+     AnyTransitionDefinition[]
+   >();
++  let currentDomain: AnyStateNode | undefined;
++  // A history state outside the domain can only be recorded in this step by
++  // another transition. Its earlier value determined the domain, so use that.
++  const getHistory = (historyNode: AnyStateNode) =>
++    (!currentDomain || isDescendant(historyNode, currentDomain)
++      ? historyValue
++      : domainHistoryValue)[historyNode.id];
+   const addAncestorStatesToEnter = (
+     ancestors: AnyStateNode[],
+     reentrancyDomain: AnyStateNode | undefined
+@@ -1367,7 +1456,12 @@ function computeEntrySet(
+       if (!reentrancyDomain || isDescendant(anc, reentrancyDomain)) {
+         statesToEnter.add(anc);
+       }
+-      if (anc.type === 'parallel') {
++      // A history target can have ancestors above the transition domain. Their
++      // other regions stay active, so they are not entered by default.
++      if (
++        anc.type === 'parallel' &&
++        !(currentDomain && isDescendant(currentDomain, anc))
++      ) {
+         for (const child of getChildren(anc)) {
+           if (!hasDescendantState(statesToEnter, child)) {
+             statesToEnter.add(child);
+@@ -1402,8 +1496,9 @@ function computeEntrySet(
+ 
+   const addDescendantStatesToEnter = (stateNode: AnyStateNode) => {
+     if (isHistoryNode(stateNode)) {
+-      if (historyValue[stateNode.id]) {
+-        addTargetsToEnter(historyValue[stateNode.id], stateNode.parent);
++      const recorded = getHistory(stateNode);
++      if (recorded) {
++        addTargetsToEnter(recorded, stateNode.parent);
+       } else {
+         const historyDefaultTransition =
+           resolveHistoryDefaultTransition(stateNode);
+@@ -1455,6 +1550,7 @@ function computeEntrySet(
+       domainHistoryValue,
+       resolveTransition
+     );
++    currentDomain = domain;
+ 
+     const { targets, reenter } = resolveTransition(transition);
+     const enteredTargets = new Set<AnyStateNode>();
+@@ -1482,7 +1578,7 @@ function computeEntrySet(
+     }
+     const targetStates = getEffectiveTargetStates(
+       transition,
+-      historyValue,
++      getHistory,
+       resolveTransition
+     );
+     for (const s of targetStates) {
+diff --git a/packages/core/test/history.test.ts b/packages/core/test/history.test.ts
+index e5274f1..06f9553 100644
+--- a/packages/core/test/history.test.ts
++++ b/packages/core/test/history.test.ts
+@@ -1486,6 +1486,81 @@ it('internal transition to a history state should enter default history state co
+   });
+ });
+ 
++it('should keep the other regions as they are when a region targets a default history configuration inside itself', () => {
++  const machine = createMachine({
++    id: 'm',
++    initial: 'P',
++    states: {
++      P: {
++        type: 'parallel',
++        states: {
++          A: {
++            initial: 'a1',
++            states: { a1: {}, a2: { on: { RESET: { target: '#m.hist' } } } },
++            on: { NEXT: { target: '.a2' } }
++          },
++          B: {
++            initial: 'b1',
++            states: { b1: {}, b2: {} },
++            on: { NEXT: { target: '.b2' } }
++          }
++        }
++      },
++      hist: { type: 'history', target: '#m.P.A.a1' }
++    }
++  });
++  const actor = createActor(machine).start();
++  actor.send({ type: 'NEXT' });
++  actor.send({ type: 'RESET' });
++
++  const { nodes, value } = actor.getSnapshot();
++  expect(value).toEqual({ P: { A: 'a1', B: 'b2' } });
++  expect(nodes.map((node) => node.id).sort()).toEqual([
++    'm',
++    'm.P',
++    'm.P.A',
++    'm.P.A.a1',
++    'm.P.B',
++    'm.P.B.b2'
++  ]);
++});
++
++it('should enter the default history configuration when another transition exits the parent of the history state', () => {
++  const machine = createMachine({
++    id: 'm',
++    type: 'parallel',
++    on: { E: { target: '#m.b.p.q' } },
++    states: {
++      a: {
++        initial: 'x',
++        states: { x: { on: { E: { target: '#m.b.p.h' } } } }
++      },
++      b: {
++        initial: 'p',
++        states: {
++          p: {
++            type: 'parallel',
++            states: {
++              q: {},
++              r: {},
++              h: { type: 'history', target: '#m.a.x' }
++            }
++          }
++        }
++      }
++    }
++  });
++  const actor = createActor(machine).start();
++  actor.send({ type: 'E' });
++
++  expect(
++    actor
++      .getSnapshot()
++      .nodes.map((node) => node.id)
++      .sort()
++  ).toEqual(['m', 'm.a', 'm.a.x', 'm.b', 'm.b.p', 'm.b.p.q', 'm.b.p.r']);
++});
++
+ describe('multistage history states', () => {
+   it('should go to the most recently visited state', () => {
+     const machine = createMachine({
+diff --git a/packages/core/test/parallel.test.ts b/packages/core/test/parallel.test.ts
+index 26c2f23..41952d1 100644
+--- a/packages/core/test/parallel.test.ts
++++ b/packages/core/test/parallel.test.ts
+@@ -1204,6 +1204,354 @@ describe('parallel states', () => {
+       expect(log).toEqual(['exit a', 'enter b', 'exit b']);
+       expect(actor.getSnapshot().value).toEqual({ wide: 'a', other: 'x' });
+     });
++
++    describe('when a transition targets a region without child states', () => {
++      type Taken = string[];
++
++      const take =
++        (taken: Taken, name: string, target?: string) =>
++        (_: unknown, enq: any) => {
++          enq(() => taken.push(name));
++          return target ? { target } : {};
++        };
++
++      function send(config: any, taken: Taken, type = 'E') {
++        const machine = createMachine(config);
++        const flushTracked = trackEntries(machine);
++        const actor = createActor(machine).start();
++        flushTracked();
++        actor.send({ type });
++
++        const { nodes } = actor.getSnapshot();
++        for (const node of nodes) {
++          if (node.parent) expect(nodes).toContain(node.parent);
++          const active = Object.values(node.states).filter((child) =>
++            nodes.includes(child)
++          );
++          if (node.type === 'compound') expect(active).toHaveLength(1);
++          if (node.type === 'parallel') {
++            expect(active).toHaveLength(Object.keys(node.states).length);
++          }
++        }
++
++        return {
++          active: nodes.map((node) => node.id).sort(),
++          taken,
++          tracked: flushTracked()
++        };
++      }
++
++      const exitP = ['exit: P.B', 'exit: P.A.a1', 'exit: P.A', 'exit: P'];
++
++      it('takes only the descendant transition that exits the parallel state', () => {
++        const taken: Taken = [];
++        const result = send(
++          {
++            id: 'm',
++            initial: 'P',
++            states: {
++              P: {
++                type: 'parallel',
++                on: { E: take(taken, 'P', '#m.P.B') },
++                states: {
++                  A: {
++                    initial: 'a1',
++                    states: { a1: { on: { E: take(taken, 'a1', '#m.X') } } }
++                  },
++                  B: {}
++                }
++              },
++              X: {}
++            }
++          },
++          taken
++        );
++
++        expect(result).toEqual({
++          active: ['m', 'm.X'],
++          taken: ['a1'],
++          tracked: [...exitP, 'enter: X']
++        });
++      });
++
++      it('takes only the descendant transition when it is selected last', () => {
++        const taken: Taken = [];
++        const result = send(
++          {
++            id: 'm',
++            initial: 'P',
++            states: {
++              P: {
++                type: 'parallel',
++                on: { E: { target: '#m.P.B' } },
++                states: {
++                  B: {},
++                  C: { on: { E: take(taken, 'C', '#m.X') } }
++                }
++              },
++              X: {}
++            }
++          },
++          taken
++        );
++
++        expect(result.active).toEqual(['m', 'm.X']);
++        expect(result.taken).toEqual(['C']);
++      });
++
++      it('applies to `always` transitions', () => {
++        const taken: Taken = [];
++        const always =
++          (name: string, target: string) =>
++          ({ context }: any, enq: any) =>
++            context.go ? take(taken, name, target)(undefined, enq) : undefined;
++        const result = send(
++          {
++            id: 'm',
++            context: { go: false },
++            on: { E: { context: { go: true } } },
++            initial: 'P',
++            states: {
++              P: {
++                type: 'parallel',
++                always: always('P', '#m.P.B'),
++                states: {
++                  A: {
++                    initial: 'a1',
++                    states: { a1: { always: always('a1', '#m.X') } }
++                  },
++                  B: {}
++                }
++              },
++              X: {}
++            }
++          },
++          taken
++        );
++
++        expect(result).toEqual({
++          active: ['m', 'm.X'],
++          taken: ['a1'],
++          tracked: [...exitP, 'enter: X']
++        });
++      });
++
++      it('keeps all regions active when the parallel state is reentered', () => {
++        const taken: Taken = [];
++        const result = send(
++          {
++            id: 'm',
++            initial: 'Q',
++            states: {
++              Q: {
++                type: 'parallel',
++                states: {
++                  P: {
++                    type: 'parallel',
++                    on: { E: take(taken, 'P', '#m.Q.P.a') },
++                    states: {
++                      a: {},
++                      b: { on: { E: take(taken, 'b', '#m.Q') } }
++                    }
++                  }
++                }
++              }
++            }
++          },
++          taken
++        );
++
++        expect(result.active).toEqual([
++          'm',
++          'm.Q',
++          'm.Q.P',
++          'm.Q.P.a',
++          'm.Q.P.b'
++        ]);
++        expect(result.taken).toEqual(['b']);
++      });
++
++      describe('when neither source contains the other', () => {
++        const createConfig = (taken: Taken, order: string[]) => {
++          const regions: Record<string, unknown> = {
++            P: {
++              type: 'parallel',
++              on: { E: take(taken, 'P', '#m.Q.P.a') },
++              states: { a: {}, b: {} }
++            },
++            leaves: { on: { E: take(taken, 'leaves', '#m.X') } },
++            local: {
++              initial: 'one',
++              states: {
++                one: { on: { E: take(taken, 'local', 'two') } },
++                two: {}
++              }
++            }
++          };
++          return {
++            id: 'm',
++            initial: 'Q',
++            states: {
++              Q: {
++                type: 'parallel',
++                states: Object.fromEntries(order.map((k) => [k, regions[k]]))
++              },
++              X: {}
++            }
++          };
++        };
++
++        it('takes the transition that exits the region if it is selected first', () => {
++          const taken: Taken = [];
++          const result = send(
++            createConfig(taken, ['leaves', 'P', 'local']),
++            taken
++          );
++
++          expect(result.active).toEqual(['m', 'm.X']);
++          expect(result.taken).toEqual(['leaves']);
++        });
++
++        it('takes the transition that targets the region if it is selected first, with the transitions that only conflict with the dropped one', () => {
++          const taken: Taken = [];
++          const result = send(
++            createConfig(taken, ['P', 'leaves', 'local']),
++            taken
++          );
++
++          expect(result.taken).toEqual(['P', 'local']);
++          expect(result.tracked).toEqual([
++            'exit: Q.local.one',
++            'enter: Q.local.two'
++          ]);
++        });
++      });
++
++      it('is not dropped because of a transition that is dropped itself', () => {
++        const taken: Taken = [];
++        const result = send(
++          {
++            id: 'm',
++            initial: 'P',
++            states: {
++              P: {
++                type: 'parallel',
++                on: { E: take(taken, 'P', '#m.P.B') },
++                states: {
++                  B: {},
++                  R: {
++                    type: 'parallel',
++                    on: { E: take(taken, 'R', '#m.X') },
++                    states: {
++                      r1: {},
++                      r2: {
++                        initial: 'one',
++                        states: {
++                          one: { on: { E: take(taken, 'r2', 'two') } },
++                          two: {}
++                        }
++                      }
++                    }
++                  }
++                }
++              },
++              X: {}
++            }
++          },
++          taken
++        );
++
++        expect(result.taken).toEqual(['P', 'r2']);
++        expect(result.tracked).toEqual([
++          'exit: P.R.r2.one',
++          'enter: P.R.r2.two'
++        ]);
++      });
++
++      it('still takes several transitions that target the same region', () => {
++        const taken: Taken = [];
++        const result = send(
++          {
++            id: 'm',
++            type: 'parallel',
++            on: { E: take(taken, 'root', '#m.P.B') },
++            states: {
++              P: {
++                type: 'parallel',
++                on: { E: take(taken, 'P', '#m.P.B') },
++                states: { A: {}, B: {} }
++              },
++              C: {}
++            }
++          },
++          taken
++        );
++
++        expect(result.taken).toEqual(['P', 'root']);
++        expect(result.tracked).toEqual([]);
++      });
++
++      it('still takes the self-transition of a region that another transition exits', () => {
++        const taken: Taken = [];
++        const result = send(
++          {
++            id: 'm',
++            initial: 'P',
++            states: {
++              P: {
++                type: 'parallel',
++                states: {
++                  A: {
++                    initial: 'a1',
++                    states: { a1: { on: { E: take(taken, 'a1', '#m.X') } } }
++                  },
++                  B: { on: { E: take(taken, 'B', '#m.P.B') } }
++                }
++              },
++              X: {}
++            }
++          },
++          taken
++        );
++
++        expect(result).toEqual({
++          active: ['m', 'm.X'],
++          taken: ['a1', 'B'],
++          tracked: [...exitP, 'enter: X']
++        });
++      });
++
++      it('drops a transition that targets its own region through history', () => {
++        const taken: Taken = [];
++        const result = send(
++          {
++            id: 'm',
++            initial: 'P',
++            states: {
++              P: {
++                type: 'parallel',
++                states: {
++                  A: {
++                    initial: 'a1',
++                    states: { a1: { on: { E: take(taken, 'a1', '#m.X') } } }
++                  },
++                  B: { on: { E: take(taken, 'B', '#m.hist') } }
++                }
++              },
++              X: {},
++              hist: { type: 'history', target: '#m.P.B' }
++            }
++          },
++          taken
++        );
++
++        expect(result).toEqual({
++          active: ['m', 'm.X'],
++          taken: ['a1'],
++          tracked: [...exitP, 'enter: X']
++        });
++      });
++    });
+   });
+ 
+   // https://github.com/statelyai/xstate/issues/191

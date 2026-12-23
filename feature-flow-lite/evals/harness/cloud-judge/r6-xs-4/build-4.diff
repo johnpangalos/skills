@@ -1,0 +1,412 @@
+diff --git a/.changeset/calm-regions-leave.md b/.changeset/calm-regions-leave.md
+new file mode 100644
+index 0000000..5323c56
+--- /dev/null
++++ b/.changeset/calm-regions-leave.md
+@@ -0,0 +1,27 @@
++---
++'xstate': patch
++---
++
++Fix parallel states ending up with a region active without its parent, or with regions missing, when a transition from a parent state, or through a history state, targets an active region without child states and another transition taken at the same time exits that region. These transitions now conflict, so only one is taken: the one from the descendant state or, if neither source is inside the other, the one selected first. The actions of the other transition do not run.
++
++```ts
++const machine = createMachine({
++  initial: 'active',
++  states: {
++    active: {
++      type: 'parallel',
++      on: { GO: { target: '.log' } },
++      states: {
++        work: {
++          initial: 'running',
++          states: { running: { on: { GO: { target: '#done' } } } }
++        },
++        log: {}
++      }
++    },
++    done: { id: 'done' }
++  }
++});
++
++// `GO` now leads to 'done'. Before, `log` stayed active next to `done`.
++```
+diff --git a/docs/parallel-states.md b/docs/parallel-states.md
+index f7c6f3b..d34dfe4 100644
+--- a/docs/parallel-states.md
++++ b/docs/parallel-states.md
+@@ -75,7 +75,31 @@ active: {
+ 
+ XState checks active leaves in the order they are defined. Each leaf searches for an enabled transition on itself and then on its ancestors. This applies to both event and `always` transitions. If multiple leaves select the same ancestor transition, it runs once.
+ 
+-When a leaf selects an ancestor transition and another leaf selects a region transition, both can run if they exit no states in common. For example, a parent `CANCEL` transition can leave the parallel state while a region's targetless `CANCEL` handler runs its action. When the transitions would exit any of the same states, the descendant transition takes precedence over the ancestor transition.
++When a leaf selects an ancestor transition and another leaf selects a region transition, both can run if they do not conflict. For example, a parent `CANCEL` transition can leave the parallel state while a region's targetless `CANCEL` handler runs its action.
++
++Two transitions conflict when they would exit any of the same states, or when one would exit an active region that the other targets and keeps active. A childless region that targets itself directly without `reenter: true` changes no states, so it does not conflict. When two transitions conflict, only one of them is taken:
++
++- If one source is a descendant of the other, the descendant transition takes precedence over the ancestor transition.
++- Otherwise, the transition that is selected first, in the order the active leaves are defined, takes precedence.
++
++The other transition is dropped, and its actions do not run. In this example, `GO` moves the machine to `done`. The parent transition to `log` is dropped because `log` is exited.
++
++```ts
++states: {
++  active: {
++    type: 'parallel',
++    on: { GO: { target: '.log' } },
++    states: {
++      work: {
++        initial: 'running',
++        states: { running: { on: { GO: { target: '#done' } } } }
++      },
++      log: {}
++    }
++  },
++  done: { id: 'done' }
++}
++```
+ 
+ A region can transition between its child states while the other regions stay active.
+ 
+diff --git a/packages/core/src/stateUtils.ts b/packages/core/src/stateUtils.ts
+index a161b0e..677e61e 100644
+--- a/packages/core/src/stateUtils.ts
++++ b/packages/core/src/stateUtils.ts
+@@ -1036,7 +1036,62 @@ function removeConflictingTransitions(
+     }
+   }
+ 
+-  return Array.from(filteredTransitions);
++  // Disjoint exit sets are not enough when a transition exits nothing. It then
++  // targets a childless region that is its own domain, and expects that region
++  // to stay active. It conflicts with a transition that exits the region. A
++  // region that targets itself enters nothing, so it cannot conflict, unless it
++  // does so through a history state, which enters what it resolves to.
++  const conflicts: Array<
++    [winner: AnyTransitionDefinition, loser: AnyTransitionDefinition]
++  > = [];
++  for (const transition of filteredTransitions) {
++    // `owners` is empty while the only kept transition is still unclaimed.
++    if (!owners.size || getExitSet(transition).length) {
++      continue;
++    }
++    // Also true for a targetless transition
++    const entersNothing = (resolveTransition(transition).targets ?? []).every(
++      (target) => target === transition.source
++    );
++    if (entersNothing) {
++      continue;
++    }
++    const domain = getTransitionDomain(
++      transition,
++      snapshot.historyValue,
++      resolveTransition
++    );
++    const exiting = domain && owners.get(domain);
++    if (exiting) {
++      const [first, second] =
++        enabledTransitions.indexOf(transition) <
++        enabledTransitions.indexOf(exiting)
++          ? [transition, exiting]
++          : [exiting, transition];
++      conflicts.push(
++        isDescendant(second.source, first.source)
++          ? [second, first]
++          : [first, second]
++      );
++    }
++  }
++
++  if (!conflicts.length) {
++    return Array.from(filteredTransitions);
++  }
++
++  // Select again as if the losers were never enabled, so that they do not
++  // suppress other transitions. A loser's own victories do not count.
++  const beaten = new Set(conflicts.map(([, loser]) => loser));
++  const dropped = new Set(
++    conflicts.flatMap(([winner, loser]) => (beaten.has(winner) ? [] : loser))
++  );
++  return removeConflictingTransitions(
++    enabledTransitions.filter((transition) => !dropped.has(transition)),
++    stateNodeSet,
++    snapshot,
++    resolveTransition
++  );
+ }
+ 
+ type ResolvableTransition = Parameters<typeof getTransitionResult>[0];
+diff --git a/packages/core/test/parallel.test.ts b/packages/core/test/parallel.test.ts
+index 26c2f23..58b203e 100644
+--- a/packages/core/test/parallel.test.ts
++++ b/packages/core/test/parallel.test.ts
+@@ -1166,6 +1166,269 @@ describe('parallel states', () => {
+       });
+     });
+ 
++    describe('with an ancestor transition that targets a region without child states', () => {
++      // Runs `GO` through event or `always` transitions. Each state logs its
++      // entry and exit, and each transition logs its source.
++      const run = (trigger: 'event' | 'always', states: any) => {
++        const log: string[] = [];
++        const instrument = (config: any, key: string): any => {
++          if (config.type === 'history') return config;
++          const { go, ...rest } = config;
++          const to = (_: any, enq: any) => {
++            enq(() => log.push(`${key}: go`));
++            return go;
++          };
++          return {
++            ...rest,
++            entry: (_: any, enq: any) => enq(() => log.push(`enter ${key}`)),
++            exit: (_: any, enq: any) => enq(() => log.push(`exit ${key}`)),
++            ...(go &&
++              (trigger === 'event'
++                ? { on: { GO: to } }
++                : {
++                    always: ({ context }: any, enq: any) =>
++                      context.go
++                        ? { ...to(undefined, enq), context: { go: false } }
++                        : undefined
++                  })),
++            ...(config.states && { states: instrumentAll(config.states) })
++          };
++        };
++        const instrumentAll = (configs: any) =>
++          Object.fromEntries(
++            Object.entries(configs).map(([key, config]) => [
++              key,
++              instrument(config, key)
++            ])
++          );
++        const actor = createActor(
++          createMachine({
++            id: 'm',
++            context: { go: false },
++            initial: Object.keys(states)[0],
++            on: trigger === 'always' ? { GO: { context: { go: true } } } : {},
++            states: instrumentAll(states)
++          } as any)
++        ).start();
++        log.length = 0;
++        actor.send({ type: 'GO' });
++        return { value: actor.getSnapshot().value, log };
++      };
++
++      describe.each(['event', 'always'] as const)('%s', (trigger) => {
++        it('only takes a descendant transition that exits the region', () => {
++          const { value, log } = run(trigger, {
++            P: {
++              type: 'parallel',
++              go: { target: '#m.P.B' },
++              states: {
++                A: {
++                  initial: 'a1',
++                  states: { a1: { go: { target: '#m.X' } } }
++                },
++                B: {}
++              }
++            },
++            X: {}
++          });
++
++          expect(value).toBe('X');
++          expect(log).toEqual([
++            'exit B',
++            'exit a1',
++            'exit A',
++            'exit P',
++            'a1: go',
++            'enter X'
++          ]);
++        });
++
++        it('drops an outer transition that exits the region', () => {
++          const { value, log } = run(trigger, {
++            G: {
++              type: 'parallel',
++              go: { target: '#m.X' },
++              states: {
++                C: {},
++                P: {
++                  type: 'parallel',
++                  go: { target: '#m.G.P.B' },
++                  states: { A: {}, B: {} }
++                }
++              }
++            },
++            X: {}
++          });
++
++          expect(value).toEqual({ G: { C: {}, P: { A: {}, B: {} } } });
++          expect(log).toEqual(['P: go']);
++        });
++
++        it.each([
++          ['P', ['P: go'], { G: { P: { A: {}, B: {} }, C: 'c1' } }],
++          ['C', ['exit B', 'exit A', 'exit P', 'exit c1', 'exit C'], 'X']
++        ] as const)(
++          'takes the first transition when neither source contains the other (%s first)',
++          (first, expectedLog, expectedValue) => {
++            const P = {
++              type: 'parallel',
++              go: { target: '#m.G.P.B' },
++              states: { A: {}, B: {} }
++            };
++            const C = {
++              initial: 'c1',
++              states: { c1: { go: { target: '#m.X' } } }
++            };
++            const { value, log } = run(trigger, {
++              G: {
++                type: 'parallel',
++                states: first === 'P' ? { P, C } : { C, P }
++              },
++              X: {}
++            });
++
++            expect(value).toEqual(expectedValue);
++            expect(log).toEqual(
++              first === 'P'
++                ? expectedLog
++                : [...expectedLog, 'exit G', 'c1: go', 'enter X']
++            );
++          }
++        );
++
++        it('keeps every region active when the other transition reenters the parallel state', () => {
++          const { value, log } = run(trigger, {
++            G: {
++              type: 'parallel',
++              states: {
++                P: {
++                  type: 'parallel',
++                  go: { target: '#m.G.P.B' },
++                  states: { A: {}, B: {} }
++                },
++                C: {
++                  initial: 'c1',
++                  states: { c1: { go: { target: '#m.G' } } }
++                }
++              }
++            }
++          });
++
++          expect(value).toEqual({ G: { P: { A: {}, B: {} }, C: 'c1' } });
++          expect(log).toEqual(['P: go']);
++        });
++
++        it('still takes both when a region that targets itself is exited', () => {
++          const { value, log } = run(trigger, {
++            P: {
++              type: 'parallel',
++              states: {
++                A: {
++                  initial: 'a1',
++                  states: { a1: { go: { target: '#m.X' } } }
++                },
++                B: { go: { target: '#m.P.B' } }
++              }
++            },
++            X: {}
++          });
++
++          expect(value).toBe('X');
++          expect(log).toEqual([
++            'exit B',
++            'exit a1',
++            'exit A',
++            'exit P',
++            'a1: go',
++            'B: go',
++            'enter X'
++          ]);
++        });
++
++        it('takes only the first when an exited region targets itself through history', () => {
++          const { value, log } = run(trigger, {
++            P: {
++              type: 'parallel',
++              states: {
++                A: { go: { target: '#m.X' } },
++                B: { go: { target: '#m.P.h' } },
++                h: { type: 'history', target: '#m.P.B' }
++              }
++            },
++            X: {}
++          });
++
++          expect(value).toBe('X');
++          expect(log).toEqual([
++            'exit B',
++            'exit A',
++            'exit P',
++            'A: go',
++            'enter X'
++          ]);
++        });
++
++        it('does not let a dropped transition suppress another one', () => {
++          // `G` conflicts with both `M` and `P`, which are compatible.
++          const { value, log } = run(trigger, {
++            M: {
++              type: 'parallel',
++              go: { target: '#m.M.R.r2' },
++              states: {
++                R: { initial: 'r1', states: { r1: {}, r2: {} } },
++                G: {
++                  type: 'parallel',
++                  go: { target: '#m.X' },
++                  states: {
++                    C: {},
++                    P: {
++                      type: 'parallel',
++                      go: { target: '#m.M.G.P.B' },
++                      states: { A: {}, B: {} }
++                    }
++                  }
++                }
++              }
++            },
++            X: {}
++          });
++
++          expect(value).toEqual({
++            M: { R: 'r2', G: { C: {}, P: { A: {}, B: {} } } }
++          });
++          expect(log).toEqual(['exit r1', 'M: go', 'P: go', 'enter r2']);
++        });
++
++        it('is taken when the transition that exits the region is dropped', () => {
++          // `G` would exit `Z`, but loses to `a1`.
++          const { value, log } = run(trigger, {
++            M: {
++              type: 'parallel',
++              go: { target: '#m.M.Z' },
++              states: {
++                Z: {},
++                G: {
++                  type: 'parallel',
++                  go: { target: '#m.X' },
++                  states: {
++                    C: {},
++                    A: {
++                      initial: 'a1',
++                      states: { a1: { go: { target: '#m.M.G.A.a2' } }, a2: {} }
++                    }
++                  }
++                }
++              }
++            },
++            X: {}
++          });
++
++          expect(value).toEqual({ M: { Z: {}, G: { C: {}, A: 'a2' } } });
++          expect(log).toEqual(['exit a1', 'M: go', 'a1: go', 'enter a2']);
++        });
++      });
++    });
++
+     it('should exit and enter only active states among many inactive siblings', () => {
+       const log: string[] = [];
+       const idle = Object.fromEntries(

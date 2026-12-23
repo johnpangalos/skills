@@ -24,7 +24,7 @@ const helpers = () => {
   const shown = (el) => el.checkVisibility({ visibilityProperty: true }) && el.getClientRects().length > 0;
   const byId = (ids) => (ids || "").split(/\s+/).map((id) => document.getElementById(id)?.textContent || "").join(" ");
   const names = (el) => {
-    const labels = [...(el.labels || [])].map((l) => { const c = l.cloneNode(true); c.querySelectorAll("input, select, textarea, button").forEach((x) => x.remove()); return c.textContent; });
+    const labels = [...(el.labels || [])].map((l) => { const c = l.cloneNode(true); c.querySelectorAll("input, select, textarea, button, [aria-hidden=true]").forEach((x) => x.remove()); return c.textContent; });
     const own = el.matches("fieldset") ? el.querySelector(":scope > legend")?.textContent : el.matches("figure") ? el.querySelector("figcaption")?.textContent : el.matches("[role=radio]") ? el.textContent : "";
     return [...labels, el.getAttribute("aria-label") || "", byId(el.getAttribute("aria-labelledby")), own || ""];
   };
