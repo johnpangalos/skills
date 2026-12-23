@@ -24,7 +24,8 @@ Five builds of each version on each task, judged blind by two judges per round o
 
 ## Measures
 
-1. **Faults:** serious faults per build that a blind judge confirmed. Every fault an auditor reports is
+1. **Faults:** serious faults per build that a blind judge confirmed: ones they would want fixed
+   before merging, listed apart from small ones (`serious_defects`). Every fault an auditor reports is
    tried on all four builds of the round, since one auditor's luck decided "would merge" before.
 2. **Score:** the blind score, compared only within a round.
 3. **Cost** per build, as the mean of the task means.
@@ -40,6 +41,9 @@ Five builds of each version on each task, judged blind by two judges per round o
 If both pass, the lean one wins unless the longer one has at least 10% fewer faults. If neither does,
 0.8.1 stays. The lean one also replaces 0.8.1 if it has no more faults and costs no more, with the
 score rule above: fewer rules for the same result is better.
+
+Amended the same day, still before any 0.8.3 build: the judges now list serious and small faults
+apart. In the round before this one they were in one list, and most of what it counted was small.
 
 No version is edited after its first build here. A new idea needs new tasks. Results are reported
 per task as well, so one task can't carry the average unseen.
