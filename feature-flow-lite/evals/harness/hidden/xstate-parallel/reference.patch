@@ -1,0 +1,476 @@
+diff --git a/.changeset/parallel-atomic-region-conflict.md b/.changeset/parallel-atomic-region-conflict.md
+new file mode 100644
+index 0000000..4e0b52d
+--- /dev/null
++++ b/.changeset/parallel-atomic-region-conflict.md
+@@ -0,0 +1,5 @@
++---
++'xstate': patch
++---
++
++A parallel state that targets one of its own regions no longer leaves that region active when another region's transition leaves the parallel state in response to the same event. The two transitions now conflict, and the descendant's transition is taken. Previously both were taken, which could leave states active without their parent.
+diff --git a/docs/parallel-states.md b/docs/parallel-states.md
+index f7c6f3b..ed6c9b3 100644
+--- a/docs/parallel-states.md
++++ b/docs/parallel-states.md
+@@ -75,7 +75,7 @@ active: {
+ 
+ XState checks active leaves in the order they are defined. Each leaf searches for an enabled transition on itself and then on its ancestors. This applies to both event and `always` transitions. If multiple leaves select the same ancestor transition, it runs once.
+ 
+-When a leaf selects an ancestor transition and another leaf selects a region transition, both can run if they exit no states in common. For example, a parent `CANCEL` transition can leave the parallel state while a region's targetless `CANCEL` handler runs its action. When the transitions would exit any of the same states, the descendant transition takes precedence over the ancestor transition.
++When a leaf selects an ancestor transition and another leaf selects a region transition, both can run if they exit no states in common and neither exits a region targeted by the other. For example, a parent `CANCEL` transition can leave the parallel state while a region's targetless `CANCEL` handler runs its action. When they conflict, the descendant transition takes precedence over the ancestor transition.
+ 
+ A region can transition between its child states while the other regions stay active.
+ 
+diff --git a/packages/core/src/stateUtils.ts b/packages/core/src/stateUtils.ts
+index a161b0e..462a82a 100644
+--- a/packages/core/src/stateUtils.ts
++++ b/packages/core/src/stateUtils.ts
+@@ -987,9 +987,49 @@ function removeConflictingTransitions(
+     return exitSet;
+   };
+ 
++  // A transition can target an active leaf without exiting it: a parallel state
++  // that targets one of its atomic regions has that region as its domain. It
++  // relies on the leaf staying active, so it conflicts with a transition that
++  // exits the leaf. An atomic state that targets itself goes nowhere, so it
++  // doesn't rely on anything.
++  const getRetainedLeaf = (transition: AnyTransitionDefinition) => {
++    if (
++      getExitSet(transition).length ||
++      !resolveTransition(transition).targets?.length
++    ) {
++      return;
++    }
++    const domain = getTransitionDomain(
++      transition,
++      snapshot.historyValue,
++      resolveTransition
++    );
++    return domain === transition.source ? undefined : domain;
++  };
++
+   // The exit sets of the kept transitions are pairwise disjoint, so each state
+   // node is owned by at most one of them and a conflict is a single lookup.
+   const owners = new Map<AnyStateNode, AnyTransitionDefinition>();
++  // Any number of kept transitions can rely on the same leaf.
++  const retainers = new Map<AnyStateNode, Set<AnyTransitionDefinition>>();
++  const claim = (transition: AnyTransitionDefinition) => {
++    for (const stateNode of getExitSet(transition)) {
++      owners.set(stateNode, transition);
++    }
++    const leaf = getRetainedLeaf(transition);
++    if (leaf) {
++      retainers.set(leaf, (retainers.get(leaf) ?? new Set()).add(transition));
++    }
++  };
++  const release = (transition: AnyTransitionDefinition) => {
++    for (const stateNode of getExitSet(transition)) {
++      owners.delete(stateNode);
++    }
++    const leaf = getRetainedLeaf(transition);
++    if (leaf) {
++      retainers.get(leaf)?.delete(transition);
++    }
++  };
+   // The first kept transition has nothing to conflict with, so its exit set
+   // (which can evaluate a `to` function) is only computed once another
+   // transition needs to be compared with it.
+@@ -1001,20 +1041,28 @@ function removeConflictingTransitions(
+       unclaimed = t1;
+       continue;
+     }
+-    const exitSet1 = getExitSet(t1);
+     if (unclaimed) {
+-      for (const stateNode of getExitSet(unclaimed)) {
+-        owners.set(stateNode, unclaimed);
+-      }
++      claim(unclaimed);
+       unclaimed = undefined;
+     }
++    const conflicts = new Set<AnyTransitionDefinition>();
++    for (const stateNode of getExitSet(t1)) {
++      const owner = owners.get(stateNode);
++      if (owner) {
++        conflicts.add(owner);
++      }
++      for (const retainer of retainers.get(stateNode) ?? []) {
++        conflicts.add(retainer);
++      }
++    }
++    const leaf1 = getRetainedLeaf(t1);
++    const leafOwner = leaf1 && owners.get(leaf1);
++    if (leafOwner) {
++      conflicts.add(leafOwner);
++    }
+     let t1Preempted = false;
+     const transitionsToRemove = new Set<AnyTransitionDefinition>();
+-    for (const stateNode of exitSet1) {
+-      const t2 = owners.get(stateNode);
+-      if (!t2 || transitionsToRemove.has(t2)) {
+-        continue;
+-      }
++    for (const t2 of conflicts) {
+       if (isDescendant(t1.source, t2.source)) {
+         transitionsToRemove.add(t2);
+       } else {
+@@ -1025,14 +1073,10 @@ function removeConflictingTransitions(
+     if (!t1Preempted) {
+       for (const t3 of transitionsToRemove) {
+         filteredTransitions.delete(t3);
+-        for (const stateNode of getExitSet(t3)) {
+-          owners.delete(stateNode);
+-        }
++        release(t3);
+       }
+       filteredTransitions.add(t1);
+-      for (const stateNode of exitSet1) {
+-        owners.set(stateNode, t1);
+-      }
++      claim(t1);
+     }
+   }
+ 
+diff --git a/packages/core/test/parallel.test.ts b/packages/core/test/parallel.test.ts
+index 26c2f23..ba7dec5 100644
+--- a/packages/core/test/parallel.test.ts
++++ b/packages/core/test/parallel.test.ts
+@@ -1994,6 +1994,338 @@ describe('parallel states', () => {
+ 
+     expect(flushTracked()).toEqual([]);
+   });
++
++  it('preempts a parallel transition targeting an atomic region when a descendant exits the parallel state', () => {
++    const machine = createMachine({
++      id: 'm',
++      initial: 'P',
++      states: {
++        P: {
++          type: 'parallel',
++          on: { E: { target: '#m.P.B' } },
++          states: {
++            A: {
++              initial: 'a1',
++              states: {
++                a1: { on: { E: { target: '#m.X' } } }
++              }
++            },
++            B: {}
++          }
++        },
++        X: {}
++      }
++    });
++
++    const flushTracked = trackEntries(machine);
++    const actor = createActor(machine).start();
++    flushTracked();
++
++    actor.send({ type: 'E' });
++
++    expect(flushTracked()).toEqual([
++      'exit: P.B',
++      'exit: P.A.a1',
++      'exit: P.A',
++      'exit: P',
++      'enter: X'
++    ]);
++    expect(actor.getSnapshot().value).toBe('X');
++    expect(actor.getSnapshot().nodes.map((n) => n.id)).toEqual(['m', 'm.X']);
++  });
++
++  it('preempts a parallel transition targeting an earlier atomic region when a later region descendant exits the parallel state', () => {
++    const machine = createMachine({
++      id: 'm',
++      initial: 'P',
++      states: {
++        P: {
++          type: 'parallel',
++          on: { E: { target: '#m.P.B' } },
++          states: {
++            B: {},
++            A: {
++              initial: 'a1',
++              states: {
++                a1: { on: { E: { target: '#m.X' } } }
++              }
++            }
++          }
++        },
++        X: {}
++      }
++    });
++
++    const flushTracked = trackEntries(machine);
++    const actor = createActor(machine).start();
++    flushTracked();
++
++    actor.send({ type: 'E' });
++
++    expect(flushTracked()).toEqual([
++      'exit: P.A.a1',
++      'exit: P.A',
++      'exit: P.B',
++      'exit: P',
++      'enter: X'
++    ]);
++    expect(actor.getSnapshot().value).toBe('X');
++    expect(actor.getSnapshot().nodes.map((n) => n.id)).toEqual(['m', 'm.X']);
++  });
++
++  it('preempts a nested parallel transition targeting an atomic region when a descendant exits the outer parallel state', () => {
++    const machine = createMachine({
++      id: 'm',
++      initial: 'P1',
++      states: {
++        P1: {
++          type: 'parallel',
++          on: { E: { target: '#m.P1.P2.B' } },
++          states: {
++            P2: {
++              type: 'parallel',
++              states: {
++                B: {},
++                C: {}
++              }
++            },
++            A: {
++              initial: 'a1',
++              states: {
++                a1: { on: { E: { target: '#m.X' } } }
++              }
++            }
++          }
++        },
++        X: {}
++      }
++    });
++
++    const actor = createActor(machine).start();
++    actor.send({ type: 'E' });
++
++    expect(actor.getSnapshot().value).toBe('X');
++    expect(actor.getSnapshot().nodes.map((n) => n.id)).toEqual(['m', 'm.X']);
++  });
++
++  it('still takes a parallel transition targeting an atomic region alongside a sibling region transition', () => {
++    const parallelAction = vi.fn();
++    const machine = createMachine({
++      id: 'm',
++      initial: 'P',
++      states: {
++        P: {
++          type: 'parallel',
++          on: {
++            E: (_, enq) => {
++              enq(parallelAction);
++              return { target: '#m.P.B' };
++            }
++          },
++          states: {
++            A: {
++              initial: 'a1',
++              states: {
++                a1: { on: { E: { target: 'a2' } } },
++                a2: {}
++              }
++            },
++            B: {}
++          }
++        }
++      }
++    });
++
++    const flushTracked = trackEntries(machine);
++    const actor = createActor(machine).start();
++    flushTracked();
++
++    actor.send({ type: 'E' });
++
++    expect(parallelAction).toHaveBeenCalledTimes(1);
++    expect(flushTracked()).toEqual(['exit: P.A.a1', 'enter: P.A.a2']);
++    expect(actor.getSnapshot().value).toEqual({ P: { A: 'a2', B: {} } });
++    expect(
++      actor
++        .getSnapshot()
++        .nodes.map((n) => n.id)
++        .sort()
++    ).toEqual(['m', 'm.P', 'm.P.A', 'm.P.A.a2', 'm.P.B']);
++  });
++
++  it('does not let a non-reentering atomic leaf self-target block a later sibling transition exiting the parallel state', () => {
++    const leafAction = vi.fn();
++    const machine = createMachine({
++      id: 'm',
++      initial: 'P',
++      states: {
++        P: {
++          type: 'parallel',
++          states: {
++            A: {
++              initial: 'a1',
++              states: {
++                a1: {
++                  on: {
++                    CANCEL: (_, enq) => {
++                      enq(leafAction);
++                      return { target: 'a1' };
++                    }
++                  }
++                }
++              }
++            },
++            B: {
++              on: { CANCEL: { target: '#m.X' } }
++            }
++          }
++        },
++        X: {}
++      }
++    });
++
++    const flushTracked = trackEntries(machine);
++    const actor = createActor(machine).start();
++    flushTracked();
++
++    actor.send({ type: 'CANCEL' });
++
++    expect(leafAction).toHaveBeenCalledTimes(1);
++    expect(flushTracked()).toEqual([
++      'exit: P.B',
++      'exit: P.A.a1',
++      'exit: P.A',
++      'exit: P',
++      'enter: X'
++    ]);
++    expect(actor.getSnapshot().value).toBe('X');
++    expect(actor.getSnapshot().nodes.map((n) => n.id)).toEqual(['m', 'm.X']);
++  });
++
++  it('preempts a parallel transition targeting an atomic region when the atomic region reenters itself', () => {
++    const parallelAction = vi.fn();
++    const regionAction = vi.fn();
++    const machine = createMachine({
++      id: 'm',
++      initial: 'P',
++      states: {
++        P: {
++          type: 'parallel',
++          on: {
++            E: (_, enq) => {
++              enq(parallelAction);
++              return { target: '#m.P.B' };
++            }
++          },
++          states: {
++            C: {},
++            B: {
++              on: {
++                E: (_, enq) => {
++                  enq(regionAction);
++                  return { target: '#m.P.B', reenter: true };
++                }
++              }
++            }
++          }
++        }
++      }
++    });
++
++    const flushTracked = trackEntries(machine);
++    const actor = createActor(machine).start();
++    flushTracked();
++
++    actor.send({ type: 'E' });
++
++    expect(regionAction).toHaveBeenCalledTimes(1);
++    expect(parallelAction).not.toHaveBeenCalled();
++    expect(flushTracked()).toEqual(['exit: P.B', 'enter: P.B']);
++    expect(
++      actor
++        .getSnapshot()
++        .nodes.map((n) => n.id)
++        .sort()
++    ).toEqual(['m', 'm.P', 'm.P.B', 'm.P.C']);
++  });
++
++  it('takes both transitions when nested parallel states target the same atomic region', () => {
++    const outerAction = vi.fn();
++    const innerAction = vi.fn();
++    const machine = createMachine({
++      id: 'm',
++      initial: 'P',
++      states: {
++        P: {
++          type: 'parallel',
++          on: {
++            E: (_, enq) => {
++              enq(outerAction);
++              return { target: '#m.P.Q.B' };
++            }
++          },
++          states: {
++            A: {},
++            Q: {
++              type: 'parallel',
++              on: {
++                E: (_, enq) => {
++                  enq(innerAction);
++                  return { target: '#m.P.Q.B' };
++                }
++              },
++              states: { B: {}, C: {} }
++            }
++          }
++        }
++      }
++    });
++
++    const flushTracked = trackEntries(machine);
++    const actor = createActor(machine).start();
++    flushTracked();
++
++    actor.send({ type: 'E' });
++
++    expect(outerAction).toHaveBeenCalledTimes(1);
++    expect(innerAction).toHaveBeenCalledTimes(1);
++    expect(flushTracked()).toEqual([]);
++  });
++
++  it('keeps a targetless parallel transition alongside a descendant transition that exits the parallel state', () => {
++    const parallelAction = vi.fn();
++    const machine = createMachine({
++      id: 'm',
++      initial: 'P',
++      states: {
++        P: {
++          type: 'parallel',
++          on: {
++            E: (_, enq) => {
++              enq(parallelAction);
++            }
++          },
++          states: {
++            A: {
++              initial: 'a1',
++              states: {
++                a1: { on: { E: { target: '#m.X' } } }
++              }
++            },
++            B: {}
++          }
++        },
++        X: {}
++      }
++    });
++
++    const actor = createActor(machine).start();
++    actor.send({ type: 'E' });
++
++    expect(parallelAction).toHaveBeenCalledTimes(1);
++    expect(actor.getSnapshot().value).toBe('X');
++    expect(actor.getSnapshot().nodes.map((n) => n.id)).toEqual(['m', 'm.X']);
++  });
+ });
+ 
+ describe('parallel onDone output aggregation', () => {

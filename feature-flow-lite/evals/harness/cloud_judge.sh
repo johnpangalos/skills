@@ -7,6 +7,11 @@ cd "$(dirname "$0")"
 round=$1 judges=$2 pack=$PWD/cloud-judge/$1 out=results/judge-$1 model=claude-opus-5-6
 scenario=$(cat "$pack/scenario.txt")
 export NODE_PATH=${NODE_PATH:-/opt/node22/lib/node_modules} VITEST_MAX_WORKERS=2 ASTRO_TELEMETRY_DISABLED=1
+if [ "$scenario" = just-dotenv-attribute ]; then
+  # just's own tests need both, and a cloud session sets neither; the path must have no ".." in it
+  export USER=${USER:-$(id -un)} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-$HOME/.cache/ff-evals/run}
+  mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+fi
 if [[ "$scenario" = comp0-* ]]; then
   alias=$HOME/.cache/ff-evals/pw-browsers; mkdir -p "$alias"
   for n in chromium chromium_headless_shell; do
@@ -40,8 +45,8 @@ for diff in sorted(pack.glob("*.diff")):
     rep.mkdir(parents=True, exist_ok=True)
     if sid == "blog-redesign":
         shoot(ws, (rep / "shots").resolve())
-    if sid == "kiln-board":
-        subprocess.run(["node", "hidden/kiln-board/app.js", "shots", str(rep / "shots"), str(ws)], check=True)
+    if sid in ("kiln-board", "kipper-lane"):
+        subprocess.run(["node", f"hidden/{sid}/app.js", "shots", str(rep / "shots"), str(ws)], check=True)
         if len(list((rep / "shots").glob("*.png"))) < 9:  # 15 when the form can be opened and refuses an overlap
             raise SystemExit(f"screenshots missing for {ws}")
     shutil.copy(diff.with_suffix(".audit.json"), rep / "audit.json")

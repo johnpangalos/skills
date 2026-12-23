@@ -32,13 +32,13 @@ BUILDS (read-only; before building or running one, copy it to a fresh folder und
 Independent reviewers each audited one build (they may be calibrated differently from each other):
 {reports}
 
-1. Re-check every must-fix the reviewers claimed by reproducing it yourself, in every build it could apply to, not only the one it was reported on. List each as confirmed or refuted with a one-line reason. Also look for anything important a reviewer missed.
+1. Re-check every must-fix the reviewers claimed by reproducing it yourself, in every build it could apply to, not only the one it was reported on. List each as confirmed or refuted with a one-line reason. Also look for anything important a reviewer missed, and try that in every build too. Of the confirmed ones, put in "serious_defects" those the change adds or leaves against the request and that you would want fixed before merging, by the same bar for every build; "confirmed_defects" holds the rest.
 2. Then score every build 1-10 on one shared scale (5 = works with notable gaps, 7 = good, 8 = a maintainer would merge it with at most small edits, 10 = exemplary), weighing correctness and robustness most, then code quality and tests, then docs and fit with the codebase. Don't reward size or features beyond the spec unless they make the result better for its user.
 
 End your answer with one JSON block and nothing after it, every build once, best first:
 
 ```json
-{{"ranking": [{{"letter": "A", "score": 7.5, "confirmed_defects": ["..."], "refuted_defects": ["..."], "rationale": "..."}}], "verdict": "2-4 sentences on what separates the builds"}}
+{{"ranking": [{{"letter": "A", "score": 7.5, "serious_defects": ["..."], "confirmed_defects": ["..."], "refuted_defects": ["..."], "rationale": "..."}}], "verdict": "2-4 sentences on what separates the builds"}}
 ```"""
 
 
