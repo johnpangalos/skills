@@ -1,0 +1,878 @@
+diff --git a/docs/python-api.rst b/docs/python-api.rst
+index c7ef46f..28b76e9 100644
+--- a/docs/python-api.rst
++++ b/docs/python-api.rst
+@@ -1811,6 +1811,8 @@ To keep the original table around instead of dropping it, pass the ``keep_table=
+ 
+     table.transform(types={"age": int}, keep_table="original_table")
+ 
++To run your own code before the original table is replaced, use the ``before_swap=`` option described in :ref:`python_api_transform_before_swap`.
++
+ This method raises a ``sqlite_utils.db.TransformError`` exception if the table cannot be transformed, usually because there are existing constraints or indexes that are incompatible with modifications to the columns.
+ 
+ .. note::
+@@ -2030,6 +2032,36 @@ A view that references a column which the transform renamed or dropped will rema
+ 
+ To achieve this, the SQL produced by ``transform_sql()`` turns on ``PRAGMA legacy_alter_table`` for its ``ALTER TABLE ... RENAME TO`` statements, then restores the pragma to the value it had when the SQL was generated - without this, SQLite would attempt to rewrite references to the renamed table in every view definition, which fails when a view references the table that was just dropped.
+ 
++.. _python_api_transform_before_swap:
++
++Checking or fixing the new table before the swap
++------------------------------------------------
++
++Pass a function as ``before_swap=`` to compare the original table with its replacement, or to make changes to the replacement, before the original goes away:
++
++.. code-block:: python
++
++    def before_swap(original, replacement):
++        if db.table(original).count != db.table(replacement).count:
++            raise ValueError("Row counts do not match")
++        db.execute(
++            f'update "{replacement}" set age = null where age < 0'
++        )
++
++    db.table("dogs").transform(types={"age": int}, before_swap=before_swap)
++
++The function is called once, with the names of the two tables as strings. Its return value is ignored.
++
++It runs inside the transaction used by ``.transform()``, after every row has been copied to the replacement and before anything is done to the original. At that point the original table still has its name, columns, rows and indexes - even if you are using ``keep_table=``. The replacement has a temporary name, and the indexes from the original have not been created on it yet.
++
++Anything the function writes using the same connection is part of the operation. If ``PRAGMA foreign_keys`` is on, foreign key violations are checked for once the replacement is in place, so that check covers those writes as well. They may not be reported at the moment the write is made.
++
++If the function raises an exception, everything is rolled back - including its own writes - and the exception is passed on to the caller. If you called ``.transform()`` with a transaction already open, that transaction stays open and keeps its earlier writes.
++
++The function must not commit or roll back the transaction itself. Doing so raises a ``sqlite_utils.db.TransactionError`` and leaves the original table in place.
++
++:ref:`table.extract() <python_api_extract_before_swap>` accepts this option too.
++
+ .. _python_api_transform_sql:
+ 
+ Custom transformations with .transform_sql()
+@@ -2037,7 +2069,7 @@ Custom transformations with .transform_sql()
+ 
+ The ``.transform()`` method can handle most cases, but it does not automatically upgrade indexes, views or triggers associated with the table that is being transformed.
+ 
+-If you want to do something more advanced, you can call the ``table.transform_sql(...)`` method with the same arguments that you would have passed to ``table.transform(...)``.
++If you want to do something more advanced, you can call the ``table.transform_sql(...)`` method with the same arguments that you would have passed to ``table.transform(...)``, except for ``before_swap=``.
+ 
+ This method will return a list of SQL statements that should be executed to implement the change. You can then make modifications to that SQL - or add additional SQL statements - before executing it yourself.
+ 
+@@ -2151,6 +2183,8 @@ The resulting schema looks like this:
+         "Species" TEXT
+     )
+ 
++The foreign key column can have the same name as a column that is being extracted. If its name - including the default name - matches any other column in the table, a ``sqlite_utils.db.AlterError`` is raised and no changes are made.
++
+ You can also extract multiple columns into the same external table. Say for example you have a table like this:
+ 
+ ===  ============  ==========  =========
+@@ -2232,6 +2266,32 @@ Rows where every extracted column is ``null`` are not extracted: no record is cr
+ .. note::
+     In the CLI: :ref:`sqlite-utils extract <cli_extract>`
+ 
++.. _python_api_extract_before_swap:
++
++Checking or fixing the extracted table before the swap
++------------------------------------------------------
++
++``.extract()`` replaces the table with a new version that has the foreign key column. Like :ref:`table.transform() <python_api_transform_before_swap>`, it accepts a ``before_swap=`` function which is called once, inside the transaction, before the original table is replaced:
++
++.. code-block:: python
++
++    def before_swap(original, replacement):
++        missing = db.execute(
++            f'select count(*) from "{replacement}" where "Species_id" is null'
++        ).fetchone()[0]
++        if missing:
++            raise ValueError(f"{missing} trees have no species")
++
++    db.table("Trees").extract("Species", before_swap=before_swap)
++
++Both names refer to versions of the table that is being extracted from - here, ``Trees``. When the function is called:
++
++- The lookup table has been created and filled.
++- The original still has the extracted columns. It may also have an extra temporary column.
++- The replacement no longer has the extracted columns. Its foreign key column has its final name, its values and its foreign key constraint.
++
++Raising an exception undoes everything, including any changes made to the lookup table.
++
+ .. _python_api_hash:
+ 
+ Setting an ID based on the hash of the row contents
+diff --git a/sqlite_utils/cli.py b/sqlite_utils/cli.py
+index 4add24f..9545d67 100644
+--- a/sqlite_utils/cli.py
++++ b/sqlite_utils/cli.py
+@@ -2940,7 +2940,7 @@ def extract(
+     }
+     try:
+         db.table(table).extract(**kwargs)
+-    except (NoTable, InvalidColumns) as e:
++    except (NoTable, InvalidColumns, AlterError) as e:
+         raise click.ClickException(str(e))
+ 
+ 
+diff --git a/sqlite_utils/db.py b/sqlite_utils/db.py
+index e622bb6..2ba57a1 100644
+--- a/sqlite_utils/db.py
++++ b/sqlite_utils/db.py
+@@ -356,6 +356,23 @@ T = TypeVar("T")
+ 
+ Tracer = Callable[[str, Sequence[Any] | dict[str, Any] | None], None]
+ 
++# Called with the names of the original table and its replacement
++BeforeSwap = Callable[[str, str], object]
++
++
++@dataclass(frozen=True)
++class _TransformPlan:
++    "The SQL statements for a transform, split at the point before the swap"
++
++    replacement: str
++    # Create the replacement table and copy the rows into it
++    copy_sqls: list[str]
++    # Drop or rename the original table and put the replacement in its place
++    swap_sqls: list[str]
++    # Restore PRAGMA legacy_alter_table, which swap_sqls turns on
++    restore_legacy_alter_table_sql: str
++    autoincrement_sequence: int | None
++
+ 
+ def _iter_complete_sql_statements(sql: str) -> Generator[str, None, None]:
+     statement = []
+@@ -671,7 +688,12 @@ class Database:
+                 # "no such savepoint"
+                 if self.conn.in_transaction:
+                     self.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint};")
+-                    self.conn.execute(f"RELEASE SAVEPOINT {savepoint};")
++                    # The savepoint cannot be released while a write is still
++                    # executing, such as an INSERT ... RETURNING with unfetched
++                    # rows. Its changes are already undone and the savepoint
++                    # ends with the outer transaction, so ignore that too
++                    with contextlib.suppress(OperationalError):
++                        self.conn.execute(f"RELEASE SAVEPOINT {savepoint};")
+                 raise
+             else:
+                 self.conn.execute(f"RELEASE SAVEPOINT {savepoint};")
+@@ -2668,6 +2690,7 @@ class Table(Queryable):
+         column_order: list[str] | None = None,
+         keep_table: str | None = None,
+         strict: bool | None = None,
++        before_swap: BeforeSwap | None = None,
+     ) -> "Table":
+         """
+         Apply an advanced alter table, including operations that are not supported by
+@@ -2697,10 +2720,13 @@ class Table(Queryable):
+           dropped
+         :param strict: Set to ``True`` to make the table strict or ``False`` to make it
+           non-strict. Defaults to ``None``, which preserves the existing strict mode.
++        :param before_swap: Function called as ``before_swap(original, replacement)`` with the
++          names of the two tables, inside the transaction, once the rows have been copied and
++          before the original table is changed - see :ref:`python_api_transform_before_swap`
+         """
+         if not self.exists():
+             raise ValueError("Cannot transform a table that doesn't exist yet")
+-        sqls = self.transform_sql(
++        plan = self._transform_plan(
+             types=types,
+             rename=rename,
+             drop=drop,
+@@ -2765,7 +2791,23 @@ class Table(Queryable):
+                 if not defer_foreign_keys_was_on:
+                     self.db.execute("PRAGMA defer_foreign_keys=ON;")
+             with self.db.atomic():
+-                for sql in sqls:
++                for sql in plan.copy_sqls:
++                    self.db.execute(sql)
++                if before_swap is not None:
++                    if plan.autoincrement_sequence is not None:
++                        # Rows inserted into the replacement must not reuse IDs
++                        for sql in self._sequence_sqls(
++                            plan.replacement, plan.autoincrement_sequence
++                        ):
++                            self.db.execute(sql)
++                    before_swap(self.name, plan.replacement)
++                    if not self.db.conn.in_transaction:
++                        # Swapping now could lose the original table for good
++                        raise TransactionError(
++                            "before_swap function must not commit or roll back "
++                            f"the transaction - table {self.name} was not replaced"
++                        )
++                for sql in plan.swap_sqls:
+                     self.db.execute(sql)
+                 # Run the foreign_key_check before we commit
+                 if pragma_foreign_keys_was_on:
+@@ -2774,6 +2816,10 @@ class Table(Queryable):
+                     ).fetchall()
+                     if foreign_key_violations:
+                         raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
++        except BaseException:
++            # Rolling back does not restore this pragma
++            self.db.execute(plan.restore_legacy_alter_table_sql)
++            raise
+         finally:
+             if should_defer_foreign_keys and not defer_foreign_keys_was_on:
+                 self.db.execute("PRAGMA defer_foreign_keys=OFF;")
+@@ -2822,6 +2868,55 @@ class Table(Queryable):
+         :param strict: Set to ``True`` to make the table strict or ``False`` to make it
+           non-strict. Defaults to ``None``, which preserves the existing strict mode.
+         """
++        plan = self._transform_plan(
++            types=types,
++            rename=rename,
++            drop=drop,
++            pk=pk,
++            not_null=not_null,
++            defaults=defaults,
++            drop_foreign_keys=drop_foreign_keys,
++            add_foreign_keys=add_foreign_keys,
++            foreign_keys=foreign_keys,
++            column_order=column_order,
++            tmp_suffix=tmp_suffix,
++            keep_table=keep_table,
++            strict=strict,
++        )
++        return plan.copy_sqls + plan.swap_sqls
++
++    def _sequence_sqls(self, table_name: str, sequence: int) -> list[str]:
++        "SQL to ensure the AUTOINCREMENT sequence for a table is at least ``sequence``"
++        table_name_literal = self.db.quote(table_name)
++        return [
++            (
++                f"UPDATE sqlite_sequence SET seq = MAX(seq, {sequence}) "
++                f"WHERE name = {table_name_literal};"
++            ),
++            (
++                "INSERT INTO sqlite_sequence (name, seq) "
++                f"SELECT {table_name_literal}, {sequence} WHERE NOT EXISTS "
++                f"(SELECT 1 FROM sqlite_sequence WHERE name = {table_name_literal});"
++            ),
++        ]
++
++    def _transform_plan(
++        self,
++        *,
++        types: dict | None = None,
++        rename: dict | None = None,
++        drop: Iterable | None = None,
++        pk: Any | None = DEFAULT,
++        not_null: Iterable[str] | None = None,
++        defaults: dict[str, Any] | None = None,
++        drop_foreign_keys: Iterable | None = None,
++        add_foreign_keys: ForeignKeysType | None = None,
++        foreign_keys: ForeignKeysType | None = None,
++        column_order: list[str] | None = None,
++        tmp_suffix: str | None = None,
++        keep_table: str | None = None,
++        strict: bool | None = None,
++    ) -> _TransformPlan:
+         if strict is True and not self.db.supports_strict:
+             raise TransformError("SQLite does not support STRICT tables")
+         types = types or {}
+@@ -3093,8 +3188,8 @@ class Table(Queryable):
+         if column_order is not None:
+             column_order = [rename.get(col) or col for col in column_order]
+ 
+-        sqls = []
+-        sqls.append(
++        copy_sqls = []
++        copy_sqls.append(
+             self.db.create_table_sql(
+                 new_table_name,
+                 dict(new_column_pairs),
+@@ -3147,7 +3242,7 @@ class Table(Queryable):
+             old_cols=", ".join(_copy_expr(col) for col in old_cols),
+             new_cols=", ".join(quote_identifier(col) for col in new_cols),
+         )
+-        sqls.append(copy_sql)
++        copy_sqls.append(copy_sql)
+         # Capture indexes before the old table is changed. Simple indexes that
+         # reference renamed columns are recreated from structured PRAGMA
+         # metadata instead of editing their stored CREATE INDEX SQL.
+@@ -3224,7 +3319,7 @@ class Table(Queryable):
+                     f"DROP INDEX IF EXISTS {quote_identifier(index.name)};"
+                 )
+             index_create_sqls.append(index_sql)
+-        sqls.extend(index_drop_sqls)
++        swap_sqls = list(index_drop_sqls)
+         # Drop (or keep) the old table, then rename the new one into place.
+         # Since SQLite 3.25 ALTER TABLE ... RENAME TO rewrites references to
+         # the renamed table in every view definition, which fails if a view
+@@ -3238,41 +3333,31 @@ class Table(Queryable):
+             legacy_alter_table_row and legacy_alter_table_row[0]
+         )
+         if keep_table:
+-            sqls.append("PRAGMA legacy_alter_table=ON;")
+-            sqls.append(
++            swap_sqls.append("PRAGMA legacy_alter_table=ON;")
++            swap_sqls.append(
+                 f"ALTER TABLE {quote_identifier(self.name)} RENAME TO {quote_identifier(keep_table)};"
+             )
+         else:
+-            sqls.append(f"DROP TABLE {quote_identifier(self.name)};")
+-            sqls.append("PRAGMA legacy_alter_table=ON;")
+-        sqls.append(
++            swap_sqls.append(f"DROP TABLE {quote_identifier(self.name)};")
++            swap_sqls.append("PRAGMA legacy_alter_table=ON;")
++        swap_sqls.append(
+             f"ALTER TABLE {quote_identifier(new_table_name)} RENAME TO {quote_identifier(self.name)};"
+         )
+-        sqls.append(
+-            "PRAGMA legacy_alter_table={};".format(
+-                "ON" if legacy_alter_table_was_on else "OFF"
+-            )
++        restore_legacy_alter_table_sql = "PRAGMA legacy_alter_table={};".format(
++            "ON" if legacy_alter_table_was_on else "OFF"
+         )
++        swap_sqls.append(restore_legacy_alter_table_sql)
+         if autoincrement_sequence is not None:
+-            table_name_literal = self.db.quote(self.name)
+-            sqls.extend(
+-                (
+-                    "UPDATE sqlite_sequence SET seq = MAX(seq, {sequence}) "
+-                    "WHERE name = {table_name};".format(
+-                        sequence=autoincrement_sequence,
+-                        table_name=table_name_literal,
+-                    ),
+-                    "INSERT INTO sqlite_sequence (name, seq) "
+-                    "SELECT {table_name}, {sequence} WHERE NOT EXISTS "
+-                    "(SELECT 1 FROM sqlite_sequence WHERE name = {table_name});".format(
+-                        sequence=autoincrement_sequence,
+-                        table_name=table_name_literal,
+-                    ),
+-                )
+-            )
++            swap_sqls.extend(self._sequence_sqls(self.name, autoincrement_sequence))
+         # Re-add existing indexes
+-        sqls.extend(index_create_sqls)
+-        return sqls
++        swap_sqls.extend(index_create_sqls)
++        return _TransformPlan(
++            replacement=new_table_name,
++            copy_sqls=copy_sqls,
++            swap_sqls=swap_sqls,
++            restore_legacy_alter_table_sql=restore_legacy_alter_table_sql,
++            autoincrement_sequence=autoincrement_sequence,
++        )
+ 
+     def extract(
+         self,
+@@ -3280,6 +3365,7 @@ class Table(Queryable):
+         table: str | None = None,
+         fk_column: str | None = None,
+         rename: dict[str, str] | None = None,
++        before_swap: BeforeSwap | None = None,
+     ) -> "Table":
+         """
+         Extract specified columns into a separate table.
+@@ -3290,6 +3376,12 @@ class Table(Queryable):
+         :param table: Name of table in which the new records should be created
+         :param fk_column: Name of the foreign key column to populate in the original table
+         :param rename: Dictionary of columns that should be renamed when populating the new table
++        :param before_swap: Function called as ``before_swap(original, replacement)`` with the
++          names of this table and its replacement, inside the transaction, before the original
++          is replaced - see :ref:`python_api_extract_before_swap`
++
++        Raises :py:class:`sqlite_utils.db.AlterError` if the foreign key column has the same
++        name as an existing column that is not being extracted.
+         """
+         rename = rename or {}
+         if isinstance(columns, str):
+@@ -3300,10 +3392,16 @@ class Table(Queryable):
+             raise InvalidColumns(
+                 f"Invalid columns {columns} for table with columns {list(self.columns_dict.keys())}"
+             )
++        table = table or "_".join(columns)
++        fk_column = fk_column or f"{table}_id"
++        remaining_columns = [c for c in self.columns_dict if c not in columns]
++        if resolve_casing(fk_column, remaining_columns) in remaining_columns:
++            raise AlterError(
++                f"Cannot add foreign key column {fk_column} to table {self.name}: "
++                "it already has a column with that name which is not being extracted"
++            )
+         with self.db.atomic():
+-            table = table or "_".join(columns)
+             lookup_table = self.db.table(table)
+-            fk_column = fk_column or f"{table}_id"
+             magic_lookup_column = f"{fk_column}_{os.urandom(6).hex()}"
+ 
+             # Populate the lookup table with all of the extracted unique values
+@@ -3396,15 +3494,15 @@ class Table(Queryable):
+                 else:
+                     column_order.append(c.name)
+ 
+-            # Drop the unnecessary columns and rename lookup column
++            # Drop the unnecessary columns, rename the lookup column and add
++            # the foreign key constraint
+             self.transform(
+                 drop=set(columns),
+                 rename={magic_lookup_column: fk_column},
++                add_foreign_keys=[(magic_lookup_column, table, "id")],
+                 column_order=column_order,
++                before_swap=before_swap,
+             )
+-
+-            # And add the foreign key constraint
+-            self.add_foreign_key(fk_column, table, "id")
+         return self
+ 
+     def create_index(
+diff --git a/tests/test_atomic.py b/tests/test_atomic.py
+index 89a318a..2add46e 100644
+--- a/tests/test_atomic.py
++++ b/tests/test_atomic.py
+@@ -381,3 +381,24 @@ def test_atomic_preserves_error_from_insert_or_rollback(fresh_db):
+     with pytest.raises(sqlite3.IntegrityError), fresh_db.atomic():
+         fresh_db.execute("insert or rollback into t (id) values (1)")
+     assert not fresh_db.conn.in_transaction
++
++
++@pytest.mark.skipif(
++    sqlite3.sqlite_version_info < (3, 35, 0),
++    reason="RETURNING requires SQLite 3.35.0 or higher",
++)
++def test_nested_atomic_preserves_error_with_unfinished_write(fresh_db):
++    # The savepoint cannot be released until the INSERT ... RETURNING has been
++    # fetched, which previously masked the original exception with
++    # "cannot release savepoint - SQL statements in progress"
++    fresh_db.table("t").insert({"id": 1}, pk="id")
++    fresh_db.begin()
++    fresh_db.table("t").insert({"id": 2})
++    cursor = fresh_db.conn.cursor()
++    with pytest.raises(ValueError, match="stop"), fresh_db.atomic():
++        cursor.execute("insert into t (id) values (3), (4) returning id")
++        raise ValueError("stop")
++    cursor.close()
++    assert fresh_db.conn.in_transaction
++    fresh_db.commit()
++    assert [row["id"] for row in fresh_db.table("t").rows] == [1, 2]
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 742359d..2d4316e 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -2987,6 +2987,20 @@ def test_extract_bad_column_clean_error(db_path):
+     assert result.output.startswith("Error: Invalid columns")
+ 
+ 
++@pytest.mark.parametrize("extra_args", ([], ["--fk-column", "ID"]))
++def test_extract_existing_column_clean_error(db_path, extra_args):
++    db = Database(db_path)
++    db.table("trees").insert({"id": 1, "species": "Palm", "species_id": 5}, pk="id")
++    before = list(db.iterdump())
++    result = CliRunner().invoke(
++        cli.cli, ["extract", db_path, "trees", "species"] + extra_args
++    )
++    assert result.exit_code == 1
++    assert isinstance(result.exception, SystemExit)
++    assert result.output.startswith("Error: Cannot add foreign key column")
++    assert list(db.iterdump()) == before
++
++
+ def test_extract_view_clean_error(db_path):
+     db = Database(db_path)
+     db.table("trees").insert({"id": 1, "species": "Palm"}, pk="id")
+diff --git a/tests/test_extract.py b/tests/test_extract.py
+index f855041..81f1866 100644
+--- a/tests/test_extract.py
++++ b/tests/test_extract.py
+@@ -3,7 +3,8 @@ import itertools
+ import pytest
+ 
+ from sqlite_utils import ANY
+-from sqlite_utils.db import InvalidColumns
++from sqlite_utils.db import AlterError, InvalidColumns
++from sqlite_utils.utils import sqlite3
+ 
+ 
+ @pytest.mark.parametrize("table", [None, "Species"])
+@@ -341,3 +342,162 @@ def test_extract_strict_any_rejects_non_strict_lookup(fresh_db):
+         "text",
+         "000123",
+     )
++
++
++@pytest.fixture
++def trees_db(fresh_db):
++    fresh_db.table("trees").insert_all(
++        [
++            {"id": 1, "address": "52 Vine St", "species": "Palm", "end": 1},
++            {"id": 2, "address": "12 Draft St", "species": "Oak", "end": 1},
++            {"id": 3, "address": "51 Dark Ave", "species": None, "end": 1},
++            {"id": 4, "address": "1252 Left St", "species": "Palm", "end": 1},
++        ],
++        pk="id",
++    )
++    fresh_db.table("trees").create_index(["address"])
++    return fresh_db
++
++
++def _snapshot(db):
++    "Everything a failed operation should leave unchanged"
++    return (
++        list(db.iterdump()),
++        [
++            db.execute(f"PRAGMA {pragma}").fetchone()[0]
++            for pragma in ("foreign_keys", "defer_foreign_keys", "legacy_alter_table")
++        ],
++        db.conn.in_transaction,
++    )
++
++
++@pytest.mark.parametrize("in_transaction", (False, True))
++@pytest.mark.parametrize("foreign_keys", (False, True))
++@pytest.mark.parametrize("fk_column", (None, "species"))
++def test_extract_before_swap(trees_db, fk_column, foreign_keys, in_transaction):
++    trees = trees_db.table("trees")
++    expected_fk = fk_column or "species_id"
++    rows = list(trees.rows)
++    indexes = trees.indexes
++    if foreign_keys:
++        trees_db.execute("PRAGMA foreign_keys=ON")
++    if in_transaction:
++        trees_db.begin()
++    calls = []
++
++    def before_swap(original, replacement):
++        original_table = trees_db.table(original)
++        replacement_table = trees_db.table(replacement)
++        calls.append((original, replacement, replacement_table.schema))
++        assert trees_db.conn.in_transaction
++        assert list(trees_db.table("species").rows) == [
++            {"id": 1, "species": "Palm"},
++            {"id": 2, "species": "Oak"},
++        ]
++        # The original may have an extra temporary column
++        assert [
++            {key: row[key] for key in ("id", "address", "species", "end")}
++            for row in original_table.rows
++        ] == rows
++        assert original_table.indexes == indexes
++        assert [
++            (fk.column, fk.other_table, fk.other_column)
++            for fk in replacement_table.foreign_keys
++        ] == [(expected_fk, "species", "id")]
++        assert list(replacement_table.rows) == [
++            {"id": 1, "address": "52 Vine St", expected_fk: 1, "end": 1},
++            {"id": 2, "address": "12 Draft St", expected_fk: 2, "end": 1},
++            {"id": 3, "address": "51 Dark Ave", expected_fk: None, "end": 1},
++            {"id": 4, "address": "1252 Left St", expected_fk: 1, "end": 1},
++        ]
++        species_id = trees_db.table("species").insert({"species": "Unknown"}).last_pk
++        replacement_table.update(3, {expected_fk: species_id})
++
++    trees.extract("species", fk_column=fk_column, before_swap=before_swap)
++    assert trees_db.conn.in_transaction is in_transaction
++    assert len(calls) == 1
++    original, replacement, replacement_schema = calls[0]
++    assert original == "trees"
++    assert type(replacement) is str
++    # The replacement should already have been in its final state
++    assert trees.schema == replacement_schema.replace(replacement, original)
++    assert set(trees_db.table_names()) == {"trees", "species"}
++    assert [row[expected_fk] for row in trees.rows] == [1, 2, 3, 1]
++    assert [index.columns for index in trees.indexes] == [["address"]]
++
++
++@pytest.mark.parametrize("existing_lookup", (False, True))
++@pytest.mark.parametrize("in_transaction", (False, True))
++@pytest.mark.parametrize("foreign_keys", (False, True))
++def test_extract_before_swap_exception(
++    trees_db, foreign_keys, in_transaction, existing_lookup
++):
++    if existing_lookup:
++        trees_db.table("species").insert({"id": 5, "species": "Oak"}, pk="id")
++    if foreign_keys:
++        trees_db.execute("PRAGMA foreign_keys=ON")
++    if in_transaction:
++        trees_db.begin()
++        trees_db.table("trees").insert({"id": 5, "address": "Earlier write"})
++    before = _snapshot(trees_db)
++
++    def before_swap(original, replacement):
++        assert trees_db.table("species").count == 2
++        trees_db.table("log").insert({"message": "discard me"})
++        raise ZeroDivisionError("stop")
++
++    with pytest.raises(ZeroDivisionError, match="stop"):
++        trees_db.table("trees").extract("species", before_swap=before_swap)
++    assert _snapshot(trees_db) == before
++
++
++def test_extract_before_swap_foreign_key_check(trees_db):
++    trees_db.execute("PRAGMA foreign_keys=ON")
++    before = _snapshot(trees_db)
++    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
++        trees_db.table("trees").extract(
++            "species",
++            before_swap=lambda original, replacement: trees_db.table(
++                replacement
++            ).update(1, {"species_id": 999}),
++        )
++    assert _snapshot(trees_db) == before
++
++
++@pytest.mark.parametrize("use_before_swap", (False, True))
++@pytest.mark.parametrize(
++    "kwargs",
++    (
++        # Default name, based on the column and on table=
++        {"columns": "species"},
++        {"columns": "address", "table": "Species"},
++        {"columns": "species", "fk_column": "address"},
++        # SQLite column names are case-insensitive
++        {"columns": "species", "fk_column": "ADDRESS"},
++        {"columns": ["species", "address"], "fk_column": "id"},
++    ),
++)
++def test_extract_refuses_to_overwrite_column(fresh_db, kwargs, use_before_swap):
++    fresh_db.table("trees").insert(
++        {"id": 1, "address": "52 Vine St", "species": "Palm", "species_id": "p1"},
++        pk="id",
++    )
++    before = _snapshot(fresh_db)
++    calls = []
++    if use_before_swap:
++        kwargs = {**kwargs, "before_swap": lambda *args: calls.append(args)}
++    with pytest.raises(AlterError, match="already has a column with that name"):
++        fresh_db.table("trees").extract(**kwargs)
++    assert _snapshot(fresh_db) == before
++    assert calls == []
++
++
++@pytest.mark.parametrize("fk_column", ("species", "SPECIES", "address"))
++def test_extract_can_reuse_name_of_extracted_column(trees_db, fk_column):
++    trees_db["trees"].drop_index("idx_trees_address")
++    trees_db.table("trees").extract(
++        ["address", "species"], table="details", fk_column=fk_column
++    )
++    assert list(trees_db.table("trees").rows) == [
++        {"id": i, fk_column: i, "end": 1} for i in (1, 2, 3, 4)
++    ]
+diff --git a/tests/test_transform.py b/tests/test_transform.py
+index 186e477..dff8f1b 100644
+--- a/tests/test_transform.py
++++ b/tests/test_transform.py
+@@ -1526,3 +1526,223 @@ def test_transform_refuses_to_drop_column_used_by_remaining_check(fresh_db):
+     ):
+         ranges.transform(drop={"maximum"})
+     assert ranges.schema == schema_before
++
++
++def _snapshot(db):
++    "Everything a failed operation should leave unchanged"
++    return (
++        list(db.iterdump()),
++        [
++            db.execute(f"PRAGMA {pragma}").fetchone()[0]
++            for pragma in ("foreign_keys", "defer_foreign_keys", "legacy_alter_table")
++        ],
++        db.conn.in_transaction,
++    )
++
++
++@pytest.mark.parametrize("in_transaction", (False, True))
++@pytest.mark.parametrize("foreign_keys", (False, True))
++@pytest.mark.parametrize("keep_table", (None, "dogs_backup"))
++def test_transform_before_swap(fresh_db, keep_table, foreign_keys, in_transaction):
++    dogs = fresh_db.table("dogs")
++    dogs.insert_all(
++        [{"id": 1, "name": "Cleo", "age": "5"}, {"id": 2, "name": "Pancakes"}],
++        pk="id",
++    )
++    dogs.create_index(["age"])
++    dogs.create_index(["name"], unique=True)
++    if foreign_keys:
++        fresh_db.execute("PRAGMA foreign_keys=ON")
++    if in_transaction:
++        fresh_db.begin()
++    schema = dogs.schema
++    rows = list(dogs.rows)
++    indexes = dogs.indexes
++    calls = []
++
++    def before_swap(original, replacement):
++        calls.append((original, replacement))
++        assert fresh_db.conn.in_transaction
++        assert fresh_db.table(original).schema == schema
++        assert list(fresh_db.table(original).rows) == rows
++        assert fresh_db.table(original).indexes == indexes
++        assert list(fresh_db.table(replacement).rows) == [
++            {"id": 1, "name": "Cleo", "dog_age": 5},
++            {"id": 2, "name": "Pancakes", "dog_age": None},
++        ]
++        assert set(fresh_db.table_names()) == {original, replacement}
++        # Writes should be kept, the return value should be ignored
++        fresh_db.table(replacement).update(2, {"dog_age": 4})
++        fresh_db.table("log").insert({"message": "swapping"})
++        return False
++
++    dogs.transform(
++        types={"age": int},
++        rename={"age": "dog_age"},
++        keep_table=keep_table,
++        before_swap=before_swap,
++    )
++    assert fresh_db.conn.in_transaction is in_transaction
++    assert len(calls) == 1
++    original, replacement = calls[0]
++    assert original == "dogs"
++    assert type(replacement) is str
++    assert not fresh_db.table(replacement).exists()
++    assert list(dogs.rows) == [
++        {"id": 1, "name": "Cleo", "dog_age": 5},
++        {"id": 2, "name": "Pancakes", "dog_age": 4},
++    ]
++    assert {tuple(index.columns) for index in dogs.indexes} == {("dog_age",), ("name",)}
++    assert list(fresh_db.table("log").rows) == [{"message": "swapping"}]
++    if keep_table:
++        assert list(fresh_db.table(keep_table).rows) == rows
++
++
++def test_transform_before_swap_quoted_table_name(fresh_db):
++    name = 'my "dogs" [x]'
++    fresh_db.table(name).insert({"id": 1}, pk="id")
++    counts = []
++    fresh_db.table(name).transform(
++        before_swap=lambda *names: counts.extend(
++            (name, fresh_db.table(name).count) for name in names
++        )
++    )
++    assert counts[0] == (name, 1)
++    assert counts[1][1] == 1
++
++
++@pytest.mark.parametrize("legacy_alter_table", (False, True))
++@pytest.mark.parametrize("in_transaction", (False, True))
++@pytest.mark.parametrize("foreign_keys", (False, True))
++@pytest.mark.parametrize("keep_table", (None, "authors_backup"))
++def test_transform_before_swap_exception(
++    authors_db, keep_table, foreign_keys, in_transaction, legacy_alter_table
++):
++    authors_db.table("books").create_index(["title"])
++    if foreign_keys:
++        authors_db.execute("PRAGMA foreign_keys=ON")
++    if legacy_alter_table:
++        authors_db.execute("PRAGMA legacy_alter_table=ON")
++    if in_transaction:
++        authors_db.begin()
++        authors_db.table("authors").insert({"id": 100, "name": "Earlier write"})
++    before = _snapshot(authors_db)
++
++    class CustomError(Exception):
++        pass
++
++    error = CustomError("stop")
++
++    def before_swap(original, replacement):
++        authors_db.table(original).delete_where()
++        authors_db.table(replacement).insert({"id": 101, "name": "Discard me"})
++        authors_db.table("log").insert({"message": "discard me"})
++        authors_db.table("books").drop_index("idx_books_title")
++        raise error
++
++    with pytest.raises(CustomError) as ex:
++        authors_db.table("authors").transform(
++            types={"id": str}, keep_table=keep_table, before_swap=before_swap
++        )
++    assert ex.value is error
++    assert _snapshot(authors_db) == before
++    if in_transaction:
++        authors_db.commit()
++        assert authors_db.table("authors").get(100)["name"] == "Earlier write"
++
++
++@pytest.mark.parametrize("in_transaction", (False, True))
++def test_transform_before_swap_foreign_key_check(authors_db, in_transaction):
++    # Violations in any table should be detected, not just the transformed one
++    authors_db.execute("PRAGMA foreign_keys=ON")
++    if in_transaction:
++        authors_db.begin()
++    before = _snapshot(authors_db)
++
++    def before_swap(original, replacement):
++        authors_db.table("books").insert({"id": 100, "author_id": 999})
++
++    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
++        authors_db.table("authors").transform(before_swap=before_swap)
++    assert _snapshot(authors_db) == before
++
++    # A write that is only valid once the replacement is in place is fine
++    def add_author_and_book(original, replacement):
++        authors_db.table("books").insert({"id": 100, "author_id": 999})
++        authors_db.table(replacement).insert({"id": 999, "name": "New"})
++
++    authors_db.table("authors").transform(before_swap=add_author_and_book)
++    if in_transaction:
++        authors_db.commit()
++    assert authors_db.table("books").get(100)["author_id"] == 999
++    assert authors_db.execute("PRAGMA foreign_key_check").fetchall() == []
++
++
++@pytest.mark.parametrize("method", ("commit", "rollback"))
++@pytest.mark.parametrize("in_transaction", (False, True))
++def test_transform_before_swap_must_not_end_transaction(
++    fresh_db, in_transaction, method
++):
++    # Carrying on after a rollback would drop the only copy of the table
++    fresh_db.table("dogs").insert({"id": 1, "name": "Cleo"}, pk="id")
++    fresh_db.execute("PRAGMA foreign_keys=ON")
++    if in_transaction:
++        fresh_db.begin()
++    with pytest.raises(TransactionError, match="must not commit or roll back"):
++        fresh_db.table("dogs").transform(
++            rename={"name": "dog_name"},
++            before_swap=lambda original, replacement: getattr(fresh_db, method)(),
++        )
++    assert list(fresh_db.table("dogs").rows) == [{"id": 1, "name": "Cleo"}]
++    assert fresh_db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
++
++
++def test_transform_before_swap_does_not_reuse_autoincrement_ids(fresh_db):
++    fresh_db.execute("create table dogs (id integer primary key autoincrement, name)")
++    dogs = fresh_db.table("dogs")
++    dogs.insert_all({"name": name} for name in ("Cleo", "Pancakes", "Marnie"))
++    dogs.delete(2)
++    dogs.delete(3)
++    dogs.transform(
++        before_swap=lambda original, replacement: fresh_db.table(replacement).insert(
++            {"name": "Fido"}
++        )
++    )
++    dogs.insert({"name": "Rex"})
++    assert [(row["id"], row["name"]) for row in dogs.rows] == [
++        (1, "Cleo"),
++        (4, "Fido"),
++        (5, "Rex"),
++    ]
++
++
++def test_transform_before_swap_nested_transform(fresh_db):
++    fresh_db.table("dogs").insert({"id": 1, "name": "Cleo", "age": "5"}, pk="id")
++    fresh_db.table("cats").insert({"id": 1, "name": "Tabby"}, pk="id")
++
++    # The replacement can itself be transformed
++    fresh_db.table("dogs").transform(
++        before_swap=lambda original, replacement: fresh_db.table(replacement).transform(
++            types={"age": int}
++        )
++    )
++    assert list(fresh_db.table("dogs").rows) == [{"id": 1, "name": "Cleo", "age": 5}]
++
++    # An error part way through a nested transform should not change any pragmas
++    before = _snapshot(fresh_db)
++    with pytest.raises(OperationalError):
++        fresh_db.table("dogs").transform(
++            before_swap=lambda original, replacement: fresh_db.table("cats").transform(
++                keep_table="dogs"
++            )
++        )
++    assert _snapshot(fresh_db) == before
++
++
++def test_transform_failed_swap_restores_legacy_alter_table(fresh_db):
++    fresh_db.table("dogs").insert({"id": 1}, pk="id")
++    fresh_db.table("cats").insert({"id": 1}, pk="id")
++    before = _snapshot(fresh_db)
++    with pytest.raises(OperationalError):
++        fresh_db.table("dogs").transform(keep_table="cats")
++    assert _snapshot(fresh_db) == before
