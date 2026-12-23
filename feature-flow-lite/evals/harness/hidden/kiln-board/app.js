@@ -134,9 +134,9 @@ const checks = {
     await page.reload();
     await book(page, { starts: day(5, 8), name: "   " });
     await expectBooked(page, "the same slot after a booking without a name", { starts: day(5, 8), name: "Allow Four" });
-    const nasty = '<img src=x onerror="window.pwned=1"> O\'Hara & "Co"';
+    const nasty = `<img src=x onerror=pwned=1>Jo & "O'R"`; // under 40 characters: a limit on the length of a name is fine
     await book(page, { kiln: "Pip", starts: day(3, 8), name: nasty });
-    if ((await find(page, "O'Hara & \"Co\"")) < 0) bad("a name with quotes, & and < isn't shown as typed");
+    if ((await find(page, `Jo & "O'R"`)) < 0) bad("a name with quotes, & and < isn't shown as typed");
     if (await page.evaluate(() => window.pwned)) bad("a name runs as HTML");
   },
   async fit(b) {
