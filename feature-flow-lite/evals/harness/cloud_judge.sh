@@ -40,8 +40,8 @@ for diff in sorted(pack.glob("*.diff")):
     rep.mkdir(parents=True, exist_ok=True)
     if sid == "blog-redesign":
         shoot(ws, (rep / "shots").resolve())
-    if sid == "kiln-board":
-        subprocess.run(["node", "hidden/kiln-board/app.js", "shots", str(rep / "shots"), str(ws)], check=True)
+    if sid in ("kiln-board", "kipper-lane"):
+        subprocess.run(["node", f"hidden/{sid}/app.js", "shots", str(rep / "shots"), str(ws)], check=True)
         if len(list((rep / "shots").glob("*.png"))) < 9:  # 15 when the form can be opened and refuses an overlap
             raise SystemExit(f"screenshots missing for {ws}")
     shutil.copy(diff.with_suffix(".audit.json"), rep / "audit.json")

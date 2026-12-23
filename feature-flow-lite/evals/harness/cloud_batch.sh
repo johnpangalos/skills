@@ -35,7 +35,7 @@ if [[ "$scenario" = comp0-* ]]; then
   ls -l "$alias"; export PLAYWRIGHT_BROWSERS_PATH=$alias
 fi
 
-if [ "$scenario" = blog-redesign ] || [ "$scenario" = kiln-board ]; then
+if [ "$scenario" = blog-redesign ] || [ "$scenario" = kiln-board ] || [ "$scenario" = kipper-lane ]; then
   export NODE_PATH=${NODE_PATH:-/opt/node22/lib/node_modules}
   node -e 'require("playwright").chromium.launch().then((b) => b.close()).then(() => console.log("playwright: ok"))' || { echo "smoke: FAILED playwright can't start Chromium"; exit 3; }
 fi
