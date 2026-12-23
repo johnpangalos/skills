@@ -1,0 +1,281 @@
+diff --git a/tree.go b/tree.go
+index 74ff43d..ba6128c 100644
+--- a/tree.go
++++ b/tree.go
+@@ -133,6 +133,10 @@ type endpoint struct {
+ 
+ 	// parameter keys recorded on handler nodes
+ 	paramKeys []string
++
++	// stub is true when the handler was set by Mount() to connect a subrouter,
++	// and false once a route is registered over it.
++	stub bool
+ }
+ 
+ func (s endpoints) Value(method methodTyp) *endpoint {
+@@ -357,25 +361,32 @@ func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern strin
+ 
+ 	paramKeys := patParamKeys(pattern)
+ 
+-	if method&mSTUB == mSTUB {
+-		n.endpoints.Value(mSTUB).handler = handler
++	stub := method&mSTUB == mSTUB
++	if stub {
++		h := n.endpoints.Value(mSTUB)
++		h.handler = handler
++		h.pattern = pattern
++		h.stub = true
+ 	}
+ 	if method&mALL == mALL {
+ 		h := n.endpoints.Value(mALL)
+ 		h.handler = handler
+ 		h.pattern = pattern
+ 		h.paramKeys = paramKeys
++		h.stub = stub
+ 		for _, m := range methodMap {
+ 			h := n.endpoints.Value(m)
+ 			h.handler = handler
+ 			h.pattern = pattern
+ 			h.paramKeys = paramKeys
++			h.stub = stub
+ 		}
+ 	} else {
+ 		h := n.endpoints.Value(method)
+ 		h.handler = handler
+ 		h.pattern = pattern
+ 		h.paramKeys = paramKeys
++		h.stub = stub
+ 	}
+ }
+ 
+@@ -629,29 +640,38 @@ func (n *node) routes() []Route {
+ 	rts := []Route{}
+ 
+ 	n.walk(func(eps endpoints, subroutes Routes) bool {
+-		if eps[mSTUB] != nil && eps[mSTUB].handler != nil && subroutes == nil {
+-			return false
++		// Group methodHandlers by unique patterns, keeping the handlers of a mount
++		// apart from the routes registered on the same pattern.
++		type group struct {
++			pattern string
++			stub    bool
+ 		}
+-
+-		// Group methodHandlers by unique patterns
+-		pats := make(map[string]endpoints)
++		groups := make(map[group]endpoints)
+ 
+ 		for mt, h := range eps {
+ 			if h.pattern == "" {
+ 				continue
+ 			}
+-			p, ok := pats[h.pattern]
+-			if !ok {
+-				p = endpoints{}
+-				pats[h.pattern] = p
++			if h.stub && subroutes == nil {
++				// The mount is reported by its wildcard node.
++				continue
+ 			}
+-			p[mt] = h
++			g := group{h.pattern, h.stub}
++			if groups[g] == nil {
++				groups[g] = endpoints{}
++			}
++			groups[g][mt] = h
+ 		}
+ 
+-		for p, mh := range pats {
++		var mounts []Route
++		for g, mh := range groups {
+ 			hs := make(map[string]http.Handler)
+ 			if mh[mALL] != nil && mh[mALL].handler != nil {
+ 				hs["*"] = mh[mALL].handler
++			} else if g.stub && eps[mALL] != nil {
++				// A route for all methods was registered over the mount. Walk still
++				// needs the mount handler for its inline middlewares.
++				hs["*"] = mh[mSTUB].handler
+ 			}
+ 
+ 			for mt, h := range mh {
+@@ -663,10 +683,16 @@ func (n *node) routes() []Route {
+ 				}
+ 			}
+ 
+-			rt := Route{subroutes, hs, p}
+-			rts = append(rts, rt)
++			if g.stub {
++				mounts = append(mounts, Route{subroutes, hs, g.pattern})
++			} else {
++				rts = append(rts, Route{nil, hs, g.pattern})
++			}
+ 		}
+ 
++		// List the mount after the routes registered over it, so the order is stable.
++		rts = append(rts, mounts...)
++
+ 		return false
+ 	})
+ 
+diff --git a/tree_test.go b/tree_test.go
+index c07e830..076919f 100644
+--- a/tree_test.go
++++ b/tree_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"log"
+ 	"net/http"
++	"sort"
+ 	"testing"
+ )
+ 
+@@ -577,3 +578,149 @@ func TestWalkInlineMiddlewaresAcrossSubrouter(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestWalkRouteOnMountPattern(t *testing.T) {
++	mw := func(next http.Handler) http.Handler { return next }
++	handler := func(w http.ResponseWriter, r *http.Request) {}
++	sub := func(r Router) { r.Get("/{id}", handler) }
++
++	// every method registered by Handle() on the pattern
++	all := func(pattern string, routes ...string) []string {
++		for m := range methodMap {
++			routes = append(routes, m+" "+pattern+" 0")
++		}
++		return routes
++	}
++
++	// expected routes are listed as "METHOD pattern middlewareCount"
++	tests := []struct {
++		name     string
++		setup    func(r Router)
++		expected []string
++	}{
++		{
++			name: "nested Route then Get",
++			setup: func(r Router) {
++				r.Route("/foo", func(r Router) {
++					r.Route("/bar", sub)
++					r.Get("/bar", handler)
++				})
++			},
++			expected: []string{"GET /foo/bar 0", "GET /foo/bar/{id} 0"},
++		},
++		{
++			name: "several methods, trailing slash and middlewares",
++			setup: func(r Router) {
++				r.With(mw).Route("/bar", sub)
++				r.With(mw, mw).Get("/bar", handler)
++				r.Post("/bar", handler)
++				r.Put("/bar/", handler)
++			},
++			expected: []string{"GET /bar 2", "POST /bar 0", "PUT /bar/ 0", "GET /bar/{id} 1"},
++		},
++		{
++			name: "Handle",
++			setup: func(r Router) {
++				r.Route("/bar", sub)
++				r.HandleFunc("/bar", handler)
++			},
++			expected: all("/bar", "GET /bar/{id} 0"),
++		},
++		{
++			name: "Mount of a plain http.Handler",
++			setup: func(r Router) {
++				r.Mount("/bar", http.HandlerFunc(handler))
++				r.Get("/bar", handler)
++			},
++			expected: all("/bar/*", "GET /bar 0"),
++		},
++		{
++			name: "different param name",
++			setup: func(r Router) {
++				r.Route("/{a}", sub)
++				r.Get("/{b}", handler)
++				r.Get("/{b}/*", handler)
++			},
++			expected: []string{"GET /{b} 0", "GET /{b}/* 0", "GET /{a}/{id} 0"},
++		},
++		{
++			name: "wildcard",
++			setup: func(r Router) {
++				r.With(mw).Route("/bar", sub)
++				r.With(mw, mw).Get("/bar/*", handler)
++			},
++			expected: []string{"GET /bar/* 2", "GET /bar/{id} 1"},
++		},
++		{
++			name: "wildcard Handle",
++			setup: func(r Router) {
++				r.With(mw).Route("/bar", sub)
++				r.HandleFunc("/bar/*", handler)
++			},
++			expected: all("/bar/*", "GET /bar/{id} 1"),
++		},
++		{
++			name: "Get replaced by a later Route",
++			setup: func(r Router) {
++				r.Get("/bar", handler)
++				r.Route("/bar", sub)
++			},
++			expected: []string{"GET /bar/{id} 0"},
++		},
++		{
++			name: "no route on the mount pattern",
++			setup: func(r Router) {
++				r.Route("/bar", sub)
++			},
++			expected: []string{"GET /bar/{id} 0"},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			r := NewRouter()
++			tt.setup(r)
++
++			var routes []string
++			err := Walk(r, func(method, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
++				routes = append(routes, fmt.Sprintf("%s %s %d", method, route, len(middlewares)))
++				return nil
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			sort.Strings(routes)
++			sort.Strings(tt.expected)
++			if !stringSliceEqual(routes, tt.expected) {
++				t.Fatalf("expected routes %q, got %q", tt.expected, routes)
++			}
++		})
++	}
++}
++
++func TestRoutesOnMountPattern(t *testing.T) {
++	handler := func(w http.ResponseWriter, r *http.Request) {}
++
++	r := NewRouter()
++	sub := r.Route("/bar", func(r Router) {
++		r.Get("/{id}", handler)
++	})
++	r.Get("/bar", handler)
++
++	routes := r.Routes()
++	if len(routes) != 2 {
++		t.Fatalf("expected 2 routes, got %v", routes)
++	}
++
++	route, mount := routes[0], routes[1]
++	if route.Pattern != "/bar" || route.SubRoutes != nil {
++		t.Fatalf("expected an endpoint on /bar, got %v", route)
++	}
++	if len(route.Handlers) != 1 || route.Handlers["GET"] == nil {
++		t.Fatalf("expected only a GET handler on /bar, got %v", route.Handlers)
++	}
++	if mount.Pattern != "/bar/*" || mount.SubRoutes != sub {
++		t.Fatalf("expected the subrouter on /bar/*, got %v", mount)
++	}
++}
