@@ -23,8 +23,10 @@ case "$name" in
   # pnpm 12 stops on build scripts it was not told about; the blog runs without them
   blog.pangalos.dev) pnpm install -s --frozen-lockfile --prefer-offline >/dev/null 2>&1 || [ -x node_modules/.bin/astro ] ;;
   click) uv sync -q --frozen ;;
-  fd)
-    # seed target/ from a cached build so each run only recompiles fd itself
+  hono) pnpm install -s --frozen-lockfile --prefer-offline >/dev/null && pnpm run -s build >/dev/null ;;  # its build tests read dist/
+  datasette) uv sync -q ;;  # the repo ships no lockfile
+  fd|ripgrep)
+    # seed target/ from a cached build so each run only recompiles the repo's own crates
     [ -d "$cache.target" ] && cp -r "$cache.target" target
     cargo build -q --tests 2>/dev/null
     if [ ! -d "$cache.target" ]; then

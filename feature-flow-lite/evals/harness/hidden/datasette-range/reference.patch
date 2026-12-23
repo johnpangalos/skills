@@ -1,0 +1,357 @@
+diff --git a/datasette/utils/asgi.py b/datasette/utils/asgi.py
+index 6a8da11758..bbb1117e74 100644
+--- a/datasette/utils/asgi.py
++++ b/datasette/utils/asgi.py
+@@ -446,33 +446,111 @@ async def asgi_start(send, status, *, headers=None, content_type="text/plain"):
+     )
+ 
+ 
++class RangeNotSatisfiable(Exception):
++    pass
++
++
++_BYTE_RANGE_RE = re.compile(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*", re.IGNORECASE)
++
++
++def parse_byte_range(range_header: str | None, size: int) -> tuple[int, int] | None:
++    """
++    Parse a Range request header for a file that is ``size`` bytes long.
++
++    Returns an inclusive ``(start, end)`` tuple, or ``None`` if the header
++    should be ignored and the whole file served: it is missing or malformed,
++    uses a unit other than bytes, or asks for more than one range (a server
++    may answer any of those with a normal 200 response). Raises
++    ``RangeNotSatisfiable`` if the range starts beyond the end of the file.
++    """
++    if not range_header:
++        return None
++    match = _BYTE_RANGE_RE.fullmatch(range_header)
++    if not match:
++        return None
++    first, last = match.groups()
++    if not first and not last:
++        return None
++    if not first:
++        # bytes=-N means the final N bytes
++        suffix_length = int(last)
++        if suffix_length == 0 or size == 0:
++            raise RangeNotSatisfiable()
++        return max(0, size - suffix_length), size - 1
++    start = int(first)
++    if last and int(last) < start:
++        return None
++    if start >= size:
++        raise RangeNotSatisfiable()
++    end = min(int(last), size - 1) if last else size - 1
++    return start, end
++
++
++def if_range_matches(if_range: str | None, etag: str | None) -> bool:
++    """
++    Should a Range header be honored, given the request's If-Range header?
++
++    If-Range holds an ETag or a date. Only an exact match against a strong
++    ETag counts; Datasette sends no Last-Modified header, so a date never
++    matches and the whole file is served instead.
++    """
++    if not if_range:
++        return True
++    if not etag or etag.startswith("W/"):
++        return False
++    return if_range.strip() == etag
++
++
+ async def asgi_send_file(
+-    send, filepath, filename=None, *, content_type=None, chunk_size=4096, headers=None
++    send,
++    filepath,
++    filename=None,
++    *,
++    content_type=None,
++    chunk_size=4096,
++    headers=None,
++    range_header=None,
+ ):
+     headers = headers or {}
+     if filename:
+         headers["content-disposition"] = f'attachment; filename="{filename}"'
+ 
+-    first = True
+-    headers["content-length"] = str((await aiofiles.os.stat(str(filepath))).st_size)
++    size = (await aiofiles.os.stat(str(filepath))).st_size
++    status = 200
++    start, length = 0, size
++    try:
++        byte_range = parse_byte_range(range_header, size)
++    except RangeNotSatisfiable:
++        headers["content-range"] = f"bytes */{size}"
++        await asgi_send(send, "416: Range not satisfiable", 416, headers=headers)
++        return
++    if byte_range:
++        start, end = byte_range
++        length = end - start + 1
++        status = 206
++        headers["content-range"] = f"bytes {start}-{end}/{size}"
++    headers["content-length"] = str(length)
++
+     async with aiofiles.open(str(filepath), mode="rb") as fp:
+-        if first:
+-            await asgi_start(
+-                send,
+-                200,
+-                headers=headers,
+-                content_type=content_type
+-                or guess_type(str(filepath))[0]
+-                or "text/plain",
+-            )
+-            first = False
+-        more_body = True
+-        while more_body:
+-            chunk = await fp.read(chunk_size)
+-            more_body = len(chunk) == chunk_size
++        await asgi_start(
++            send,
++            status,
++            headers=headers,
++            content_type=content_type or guess_type(str(filepath))[0] or "text/plain",
++        )
++        if start:
++            await fp.seek(start)
++        remaining = length
++        while True:
++            chunk = await fp.read(min(chunk_size, remaining)) if remaining else b""
++            remaining -= len(chunk)
++            # Stop early if the file shrank after it was measured
++            more_body = bool(chunk) and remaining > 0
+             await send(
+                 {"type": "http.response.body", "body": chunk, "more_body": more_body}
+             )
++            if not more_body:
++                break
+ 
+ 
+ HASHED_STATIC_CACHE_CONTROL = "max-age=31536000, immutable, public"
+@@ -535,8 +613,16 @@ async def inner_static(request, send):
+             headers["ETag"] = etag
+             if etag_matches(request.headers.get("if-none-match"), etag):
+                 return await asgi_send(send, "", 304, headers=headers)
++            headers["Accept-Ranges"] = "bytes"
++            range_header = request.headers.get("range")
++            if not if_range_matches(request.headers.get("if-range"), etag):
++                range_header = None
+             await asgi_send_file(
+-                send, full_path, chunk_size=chunk_size, headers=headers
++                send,
++                full_path,
++                chunk_size=chunk_size,
++                headers=headers,
++                range_header=range_header,
+             )
+         except FileNotFoundError:
+             await asgi_send_html(send, "404: File not found", 404)
+@@ -716,11 +802,13 @@ def __init__(
+         *,
+         content_type="application/octet-stream",
+         headers=None,
++        range_header=None,
+     ):
+         self.headers = headers or {}
+         self.filepath = filepath
+         self.filename = filename
+         self.content_type = content_type
++        self.range_header = range_header
+ 
+     async def asgi_send(self, send):
+         return await asgi_send_file(
+@@ -729,6 +817,7 @@ async def asgi_send(self, send):
+             filename=self.filename,
+             content_type=self.content_type,
+             headers=self.headers,
++            range_header=self.range_header,
+         )
+ 
+ 
+diff --git a/datasette/views/database.py b/datasette/views/database.py
+index 8a7a57bc16..25abe4e256 100644
+--- a/datasette/views/database.py
++++ b/datasette/views/database.py
+@@ -36,6 +36,7 @@
+     NotFound,
+     Response,
+     etag_matches,
++    if_range_matches,
+ )
+ from datasette.write_sql import QueryWriteRejected
+ 
+@@ -579,17 +580,25 @@ async def database_download(request, datasette):
+     filepath = db.path
+     headers = {}
+     datasette.add_cors_headers(request, headers)
++    etag = None
+     if db.hash:
+         etag = f'"{db.hash}"'
+         headers["Etag"] = etag
+         # Has user seen this already?
+         if etag_matches(request.headers.get("if-none-match"), etag):
+             return Response("", status=304, headers=headers)
++    # Only immutable databases can be downloaded, so a client can safely
++    # resume an interrupted download with a Range request
++    headers["Accept-Ranges"] = "bytes"
++    range_header = request.headers.get("range")
++    if not if_range_matches(request.headers.get("if-range"), etag):
++        range_header = None
+     return AsgiFileDownload(
+         filepath,
+         filename=os.path.basename(filepath),
+         content_type="application/octet-stream",
+         headers=headers,
++        range_header=range_header,
+     )
+ 
+ 
+diff --git a/docs/changelog.rst b/docs/changelog.rst
+index 676342adde..8ef7ad724c 100644
+--- a/docs/changelog.rst
++++ b/docs/changelog.rst
+@@ -20,6 +20,13 @@ API explorer
+ - New ``/-/api.json`` endpoint returning the same endpoints as JSON, with the same query string arguments. Adding one or more ``?action=`` arguments returns whether the actor making the request is allowed each of those actions instead.
+ - The ``example_links`` template variable has been replaced by ``target``, ``target_error``, ``groups`` and ``databases``, and there is a new ``actions`` variable.
+ 
++Range requests
++~~~~~~~~~~~~~~
++
++- Static files now support HTTP ``Range`` requests, so a browser can seek within a video or audio file served from a ``--static`` directory, and Safari and iOS will play MP4 files from one. This applies to Datasette's own static files and those bundled with plugins as well. A request for a single byte range gets a ``206 Partial Content`` response, and a range that starts beyond the end of the file gets a ``416``. Requests for several ranges at once are answered with the whole file. (:pr:`3200`)
++- Database downloads support ``Range`` requests too, so an interrupted download of a large database can be resumed.
++- An ``If-Range`` header is checked against the ``ETag`` of the file or database, and the whole file is returned if it no longer matches.
++
+ .. _v1_0_a48:
+ 
+ 1.0a48 (2026-12-08)
+diff --git a/tests/test_html.py b/tests/test_html.py
+index 135a795b81..ddaa79aad2 100644
+--- a/tests/test_html.py
++++ b/tests/test_html.py
+@@ -243,6 +243,123 @@ async def test_static_mounts_hash_cache_control():
+     assert "cache-control" not in response.headers
+ 
+ 
++RANGE_CONTENT = b"0123456789"
++
++
++@pytest.mark.parametrize(
++    "range_header,expected_status,expected_body,expected_content_range",
++    (
++        ("bytes=0-3", 206, b"0123", "bytes 0-3/10"),
++        ("bytes=4-", 206, b"456789", "bytes 4-9/10"),
++        ("bytes=-3", 206, b"789", "bytes 7-9/10"),
++        ("bytes=9-9", 206, b"9", "bytes 9-9/10"),
++        # An end beyond the file, or a suffix longer than it, is clamped
++        ("bytes=8-100", 206, b"89", "bytes 8-9/10"),
++        ("bytes=-100", 206, RANGE_CONTENT, "bytes 0-9/10"),
++        ("Bytes = 2 - 3", 206, b"23", "bytes 2-3/10"),
++        ("bytes=10-", 416, None, "bytes */10"),
++        ("bytes=-0", 416, None, "bytes */10"),
++        # Ranges the server ignores, serving the whole file instead
++        ("bytes=5-2", 200, RANGE_CONTENT, None),
++        ("bytes=0-1,4-5", 200, RANGE_CONTENT, None),
++        ("items=0-3", 200, RANGE_CONTENT, None),
++        ("bytes=abc", 200, RANGE_CONTENT, None),
++        ("bytes=-", 200, RANGE_CONTENT, None),
++    ),
++)
++async def test_static_range_requests(
++    tmp_path, range_header, expected_status, expected_body, expected_content_range
++):
++    (tmp_path / "digits.txt").write_bytes(RANGE_CONTENT)
++    ds = await make_ds(static_mounts=[("custom-static", str(tmp_path))])
++    response = await ds.client.get(
++        "/custom-static/digits.txt", headers={"range": range_header}
++    )
++    assert response.status_code == expected_status
++    assert response.headers.get("content-range") == expected_content_range
++    if expected_body is not None:
++        assert response.content == expected_body
++        assert response.headers["content-length"] == str(len(expected_body))
++        assert response.headers["accept-ranges"] == "bytes"
++        assert response.headers["content-type"] == "text/plain"
++
++
++async def test_static_range_spanning_chunks(tmp_path):
++    content = bytes(range(256)) * 40
++    (tmp_path / "data.bin").write_bytes(content)
++    ds = await make_ds(static_mounts=[("custom-static", str(tmp_path))])
++    # Datasette reads static files in 4096 byte chunks
++    response = await ds.client.get(
++        "/custom-static/data.bin", headers={"range": "bytes=4000-8200"}
++    )
++    assert response.status_code == 206
++    assert response.content == content[4000:8201]
++    assert response.headers["content-range"] == f"bytes 4000-8200/{len(content)}"
++
++
++@pytest.mark.parametrize("range_header", ("bytes=0-", "bytes=-5"))
++async def test_static_range_empty_file(tmp_path, range_header):
++    (tmp_path / "empty.txt").write_bytes(b"")
++    ds = await make_ds(static_mounts=[("custom-static", str(tmp_path))])
++    response = await ds.client.get(
++        "/custom-static/empty.txt", headers={"range": range_header}
++    )
++    assert response.status_code == 416
++    assert response.headers["content-range"] == "bytes */0"
++
++
++@pytest.mark.parametrize(
++    "if_range,expected_status",
++    (
++        ("{etag}", 206),
++        ('"something-else"', 200),
++        ("W/{etag}", 200),
++        ("Wed, 21 Oct 2015 07:28:00 GMT", 200),
++    ),
++)
++async def test_static_range_if_range(tmp_path, if_range, expected_status):
++    (tmp_path / "digits.txt").write_bytes(RANGE_CONTENT)
++    ds = await make_ds(static_mounts=[("custom-static", str(tmp_path))])
++    etag = (await ds.client.get("/custom-static/digits.txt")).headers["etag"]
++    response = await ds.client.get(
++        "/custom-static/digits.txt",
++        headers={"range": "bytes=0-3", "if-range": if_range.format(etag=etag)},
++    )
++    assert response.status_code == expected_status
++    expected = b"0123" if expected_status == 206 else RANGE_CONTENT
++    assert response.content == expected
++
++
++async def test_static_if_none_match_wins_over_range(ds_client):
++    etag = (await ds_client.get("/-/static/app.css")).headers["etag"]
++    response = await ds_client.get(
++        "/-/static/app.css", headers={"if-none-match": etag, "range": "bytes=0-9"}
++    )
++    assert response.status_code == 304
++
++
++async def test_database_download_range(tmp_path):
++    path = str(tmp_path / "data.db")
++    conn = sqlite3.connect(path)
++    conn.execute("create table t (id integer primary key)")
++    conn.close()
++    datasette = Datasette([], immutables=[path])
++    full = await datasette.client.get("/data.db")
++    assert full.status_code == 200
++    assert full.headers["accept-ranges"] == "bytes"
++    response = await datasette.client.get("/data.db", headers={"range": "bytes=0-15"})
++    assert response.status_code == 206
++    assert response.content == b"SQLite format 3\x00"
++    assert response.headers["content-range"] == f"bytes 0-15/{len(full.content)}"
++    assert response.headers["content-disposition"] == 'attachment; filename="data.db"'
++    # A resumed download whose ETag no longer matches gets the whole file
++    response = await datasette.client.get(
++        "/data.db", headers={"range": "bytes=16-", "if-range": '"stale"'}
++    )
++    assert response.status_code == 200
++    assert response.content == full.content
++
++
+ async def test_memory_database_page():
+     ds = await make_ds(memory=True)
+     response = await ds.client.get("/_memory")
