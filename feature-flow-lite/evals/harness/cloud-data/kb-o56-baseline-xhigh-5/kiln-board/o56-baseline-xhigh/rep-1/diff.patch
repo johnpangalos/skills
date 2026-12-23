@@ -1,0 +1,2662 @@
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..834266d
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,13 @@
++# Kiln Board
++
++Low Fire's kiln bookings on one page: what is firing now, when each kiln is free, and a form to book it.
++
++Open `index.html`. There is nothing to build or install, and it makes no network requests. Bookings are kept in the browser's `localStorage`, so each device has its own board.
++
++| File | What is in it |
++| --- | --- |
++| `rules.js` | Firing times, cooling, clashes, free time, storage and the sample week |
++| `drawings.js` | The painted parts, as SVG: kiln tiles, lettering, heat curves |
++| `app.js` | The page: the board, the two dialogs and their events |
++| `styles.css` | Colours for light and dark, then the phone, three-column and wide layouts |
++| `tests/` | End-to-end tests. Run `NODE_PATH=$(npm root -g) node --test` with Playwright installed globally |
+diff --git a/app.js b/app.js
+new file mode 100644
+index 0000000..1282d8a
+--- /dev/null
++++ b/app.js
+@@ -0,0 +1,688 @@
++/*
++ * The page: draws the board from the bookings and handles the two dialogs.
++ * Every change goes through storage and then render(), which redraws the lot.
++ */
++'use strict';
++
++const $ = (id) => document.getElementById(id);
++
++/* ---------- Markup ---------- */
++
++class Markup {
++  constructor(text) {
++    this.text = text;
++  }
++}
++
++/** Marks a string as markup we wrote ourselves, such as a drawing. */
++const trusted = (text) => new Markup(text);
++
++/** Template tag for HTML. Everything put into it is escaped unless it is Markup. */
++function html(parts, ...values) {
++  const toText = (value) => {
++    if (value instanceof Markup) return value.text;
++    if (Array.isArray(value)) return value.map(toText).join('');
++    if (value === null || value === undefined || value === false) return '';
++    return String(value).replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
++  };
++  return trusted(parts.reduce((text, part, i) => text + toText(values[i - 1]) + part));
++}
++
++const painted = new WeakMap();
++
++/** Replaces an element's contents if they changed, keeping focus on the same data-key. */
++function paint(element, markup) {
++  if (painted.get(element) === markup.text) return;
++  painted.set(element, markup.text);
++  const key = element.contains(document.activeElement) && document.activeElement.dataset.key;
++  element.innerHTML = markup.text;
++  if (key) focusKey(key);
++}
++
++function focusKey(key) {
++  const target = document.querySelector(`[data-key="${CSS.escape(key)}"]`);
++  if (target) target.focus();
++  return target;
++}
++
++const icon = (name) => trusted(`<svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-${name}"/></svg>`);
++const hidden = (text) => html`<span class="visually-hidden">${text}</span>`;
++
++/* ---------- Words for times ---------- */
++
++// 12 or 24 hours as the reader's device has it, so the board agrees with the date picker.
++const { hour12 } = new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions();
++const clock = new Intl.DateTimeFormat('en-US', {
++  hour: hour12 ? 'numeric' : '2-digit',
++  minute: '2-digit',
++  hourCycle: hour12 ? 'h12' : 'h23',
++});
++const weekday = new Intl.DateTimeFormat('en-US', { weekday: 'short' });
++const dayOfMonth = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
++const fullDay = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
++
++/** 9 am, 9:30 am or 09:00, held together by a no-break space. */
++function timeText(time) {
++  const text = clock.format(time);
++  return hour12 ? text.replace(':00', '').replace(/\s/g, '\u00a0').toLowerCase() : text;
++}
++
++/** "9 am Thu, Dec 24": for messages that have to be exact. */
++const exactText = (time) => `${timeText(time)} ${fullDay.format(time)}`;
++
++/** "9 pm today", "9 am tomorrow", "9 am Sat", and a date once a weekday would be unclear. */
++function soonText(time, now) {
++  if (time < shift(now, 1)) return `${timeText(time)} today`;
++  if (time < shift(now, 2)) return `${timeText(time)} tomorrow`;
++  if (time < shift(now, 7)) return `${timeText(time)} ${weekday.format(time)}`;
++  return exactText(time);
++}
++
++/** The value a datetime-local input wants. */
++function inputValue(time) {
++  const date = new Date(time);
++  const pad = (number) => String(number).padStart(2, '0');
++  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
++}
++
++const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
++const firingOf = (booking) => `${bookedBy(booking)}'s ${booking.kind.toLowerCase()}`;
++
++/** A start worth offering in a kiln that is free from `free`: not "now" to the second, but on the hour. */
++function tidyStart(free, now) {
++  if (free > now) return free;
++  return shift(now, 0, new Date(now).getHours() + 1);
++}
++
++/* ---------- The board ---------- */
++
++let thisWeek = startOfWeek(Date.now());
++let weekStart = thisWeek;
++
++function render() {
++  const now = Date.now();
++  // A board left open over Sunday night moves on with the week, unless it was showing another one.
++  const isCurrent = weekStart === thisWeek;
++  thisWeek = startOfWeek(now);
++  if (isCurrent) weekStart = thisWeek;
++
++  const bookings = loadBookings();
++  renderKilns(bookings, now);
++  renderWeek(bookings, now);
++  drawCurves(bookings, now);
++}
++
++function renderKilns(bookings, now) {
++  const statuses = KILNS.map((kiln) => ({ kiln, ...kilnStatus(bookings, kiln, now) }));
++  paint($('kilns'), html`${statuses.map((status) => kilnCard(status, now))}`);
++
++  const firing = statuses.filter(({ state }) => state === 'firing').map(({ kiln }) => kiln);
++  document.title = `${firing.length ? `${firing.join(' and ')} firing` : 'Nothing firing'} · Kiln Board`;
++}
++
++function kilnCard({ kiln, state, booking, freeFrom, next }, now) {
++  const doing = {
++    firing: () => html`<strong>Firing</strong> ${firingOf(booking)} until ${soonText(endOf(booking), now).replace(' today', '')}`,
++    cooling: () => html`<strong>Cooling</strong> after ${firingOf(booking)}`,
++    idle: () => (next ? `${firingOf(next)} goes in at ${soonText(next.start, now)}` : 'Nothing booked'),
++  };
++  return html`
++    <li class="kiln is-${state}">
++      ${trusted(kilnTile(kiln, state, booking ? shelvesTaken(booking) : 0))}
++      <h3>${trusted(lettering(kiln))}${hidden(kiln)}</h3>
++      <p class="free">${freeFrom === now ? 'Free now' : `Free ${soonText(freeFrom, now)}`}</p>
++      <p class="doing">${doing[state]()}</p>
++      <button type="button" class="button quiet" data-key="book-${kiln}" data-book="${kiln}" data-start="${tidyStart(freeFrom, now)}">
++        Book<span class="visually-hidden"> ${kiln}</span>
++      </button>
++    </li>`;
++}
++
++function renderWeek(bookings, now) {
++  const weekEnd = shift(weekStart, 7);
++  const lastDay = shift(weekStart, 6);
++  const isThisWeek = weekStart === thisWeek;
++  const lastYear = new Date(lastDay).getFullYear();
++  const sameMonth = new Date(weekStart).getMonth() === new Date(lastDay).getMonth();
++  const lastText = sameMonth ? new Date(lastDay).getDate() : dayOfMonth.format(lastDay);
++  const yearText = lastYear === new Date(now).getFullYear() ? '' : `, ${lastYear}`;
++
++  $('week-title').textContent = `${dayOfMonth.format(weekStart)} \u2013 ${lastText}${yearText}`;
++  $('is-this-week').hidden = !isThisWeek;
++  $('this-week').hidden = isThisWeek;
++
++  paint($('days'), html`${[0, 1, 2, 3, 4, 5, 6].map((i) => {
++    const day = shift(weekStart, i);
++    return html`<span class="${day === shift(now, 0) ? 'is-today' : ''}">${weekday.format(day)} <b>${new Date(day).getDate()}</b></span>`;
++  })}`);
++
++  const lanes = KILNS.map((kiln) => ({ kiln, slots: laneSlots(bookings, kiln, weekEnd, now) }));
++  // A label that starts late on Sunday needs room to run past the end of the wide board.
++  const spills = lanes.some(({ slots }) => slots.some((slot) => slot.start > shift(lastDay, 0, 6)));
++  document.querySelector('.week').classList.toggle('spills', spills);
++
++  paint($('lanes'), html`${lanes.map(({ kiln, slots }) => html`
++    <section class="lane">
++      <h3>${trusted(lettering(kiln))}${hidden(kiln)}</h3>
++      <div class="track">
++        <svg class="chart" data-chart="${kiln}" aria-hidden="true"></svg>
++        <div class="letters" aria-hidden="true">${[...'MTWTFSS'].map((letter) => html`<span>${letter}</span>`)}</div>
++        <ol class="slots">${slots.length ? slots.map((slot) => slot.markup) : html`<li class="slot empty">No firings this week</li>`}</ol>
++      </div>
++    </section>`)}`);
++}
++
++/** A kiln's week as a list, in order: its firings and the stretches when it could take another. */
++function laneSlots(bookings, kiln, weekEnd, now) {
++  const slots = [];
++  for (const booking of inKiln(bookings, kiln)) {
++    if (booking.start >= weekEnd || freeAfter(booking) <= weekStart) continue;
++    // Last week's firing can be over while the kiln is still too hot to use.
++    const markup = endOf(booking) > weekStart ? firingSlot(booking, now) : coolingSlot(booking);
++    slots.push({ start: booking.start, markup });
++  }
++  for (const opening of openings(bookings, kiln, Math.max(weekStart, now), weekEnd)) {
++    slots.push({ start: opening.from, markup: openingSlot(kiln, opening, weekEnd, now) });
++  }
++  return slots.sort((a, b) => a.start - b.start);
++}
++
++/** How far through the week shown a time falls: 0 is Monday 00:00 and 1 is the end of Sunday. */
++function weekFraction(time) {
++  const date = new Date(time);
++  const dayNumber = (value) => Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()) / (24 * HOUR);
++  const days = dayNumber(date) - dayNumber(new Date(weekStart));
++  return (days + (date.getHours() + date.getMinutes() / 60) / 24) / 7;
++}
++
++/** Where a slot sits on the wide board. The narrow layouts ignore it. */
++function placed(from, until) {
++  const left = Math.max(0, weekFraction(from));
++  return trusted(`style="--at:${left.toFixed(4)};--span:${(weekFraction(until) - left).toFixed(4)}"`);
++}
++
++function stateOf(booking, now) {
++  if (now < booking.start) return 'coming';
++  if (now < endOf(booking)) return 'firing';
++  return now < freeAfter(booking) ? 'cooling' : 'past';
++}
++
++/** A weekday. The wide board has the days along its top, so there it leaves out those it shows. */
++function dayText(time) {
++  const onBoard = time >= weekStart && time < shift(weekStart, 7);
++  return html`<span class="${onBoard ? 'day' : ''}">${weekday.format(time)} </span>`;
++}
++
++/** "Wed 7 am – 9 pm", or with both days when it runs past midnight. */
++function spanText(from, until) {
++  const pastMidnight = until > shift(from, 1);
++  return html`${dayText(from)}${timeText(from)}<span aria-hidden="true"> – </span>${hidden(' to ')}${pastMidnight && dayText(until)}<span class="nowrap">${timeText(until)}</span>`;
++}
++
++function firingSlot(booking, now) {
++  const state = stateOf(booking, now);
++  const taken = shelvesTaken(booking);
++  const others = booking.loads.length - 1;
++  const swatch = state === 'firing' ? 'hot' : booking.kind.toLowerCase();
++  return html`
++    <li class="slot is-${state}" ${placed(booking.start, freeAfter(booking))}>
++      <button type="button" class="firing" data-key="${booking.id}" data-firing="${booking.id}">
++        <svg class="swatch" aria-hidden="true"><rect class="${swatch}" width="100%" height="100%"/></svg>
++        <span class="kind">${booking.kind}${state === 'firing' && html` <em>${hidden('firing ')}now</em>`}</span>
++        <span class="when">${spanText(booking.start, endOf(booking))}</span>
++        <span class="who">${bookedBy(booking)}${others > 0 && html` <span class="others">+ ${others}<span class="visually-hidden"> more</span></span>`}</span>
++        <span class="taken">${trusted(shelfGlyph(taken))}${taken} of ${SHELVES}${hidden(' shelves taken')}</span>
++      </button>
++    </li>`;
++}
++
++function coolingSlot(booking) {
++  const free = freeAfter(booking);
++  return html`
++    <li class="slot still-cooling" ${placed(weekStart, free)}>
++      <p>Cooling until ${dayText(free)}${timeText(free)}</p>
++    </li>`;
++}
++
++function openingSlot(kiln, { from, until }, weekEnd, now) {
++  const sinceBefore = from === weekStart;
++  const wholeWeek = sinceBefore && (until === null || until >= weekEnd);
++  const latest = until === null ? Infinity : until - (SHORTEST_FIRING + COOLING_HOURS) * HOUR;
++  // Nobody wants a kiln at midnight on Monday just because that is where the week begins.
++  const start = sinceBefore ? Math.min(shift(weekStart, 0, 8), latest) : tidyStart(from, now);
++
++  // Placing "now" by the hour saves redrawing the lane, and losing a reader's place, every tick.
++  const placedFrom = from === now ? shift(now, 0, new Date(now).getHours()) : from;
++
++  const untilText = until !== null && html`until ${dayText(until)}${timeText(until)}`;
++  let when = html`${from === now ? 'now' : html`from ${dayText(from)}${timeText(from)}`} <span class="until">${untilText}</span>`;
++  if (sinceBefore) when = wholeWeek ? 'all week' : untilText;
++  return html`
++    <li class="slot opening" ${placed(placedFrom, Math.min(until ?? weekEnd, weekEnd))}>
++      <button type="button" data-key="free-${kiln}-${until}" data-book="${kiln}" data-start="${start}" data-earliest="${placedFrom}" data-latest="${latest}">
++        <span class="open-text"><b>Free</b> ${when}</span>
++        <span class="open-action">Book<span class="visually-hidden"> ${kiln}</span></span>
++      </button>
++    </li>`;
++}
++
++/** Draws each kiln's heat curve to fit its lane. The lists beside them say the same in words. */
++function drawCurves(bookings, now) {
++  const todayIndex = Math.floor(weekFraction(now) * 7);
++  const inWeek = todayIndex >= 0 && todayIndex < 7;
++  for (const chart of document.querySelectorAll('[data-chart]')) {
++    const { width, height } = chart.getBoundingClientRect();
++    const style = getComputedStyle(chart);
++    const size = (name) => parseFloat(style.getPropertyValue(name));
++    const week = width - size('--spill');
++    const at = (time) => weekFraction(time) * week;
++    const humps = inKiln(bookings, chart.dataset.chart)
++      .map((booking) => ({
++        kind: booking.kind,
++        state: stateOf(booking, now),
++        start: at(booking.start),
++        end: at(endOf(booking)),
++        cool: at(freeAfter(booking)),
++      }))
++      .filter((hump) => hump.cool > 0 && hump.start < week);
++    chart.innerHTML = heatChart({
++      width,
++      height,
++      week,
++      base: size('--base'),
++      rise: size('--rise'),
++      humps,
++      today: inWeek ? todayIndex : null,
++      now: inWeek ? at(now) : null,
++    });
++  }
++}
++
++/* ---------- Moving between weeks ---------- */
++
++function showWeek(start) {
++  weekStart = start;
++  render();
++}
++
++$('previous-week').addEventListener('click', () => showWeek(shift(weekStart, -7)));
++$('next-week').addEventListener('click', () => showWeek(shift(weekStart, 7)));
++$('this-week').addEventListener('click', () => {
++  showWeek(thisWeek);
++  $('week-title').focus();
++});
++
++/* ---------- Notices ---------- */
++
++let undo = null;
++
++function notify(text, undoAction = null) {
++  undo = undoAction;
++  $('notice').hidden = false;
++  $('notice-text').textContent = text;
++  $('notice-undo').hidden = !undoAction;
++}
++
++function hideNotice() {
++  undo = null;
++  $('notice').hidden = true;
++  $('notice-text').textContent = '';
++}
++
++$('notice-close').addEventListener('click', hideNotice);
++$('notice-undo').addEventListener('click', () => undo());
++
++/** Saves, redraws and says what happened. */
++function commit(bookings, message, undoAction) {
++  const saved = saveBookings(bookings);
++  render();
++  notify(saved ? message : `${message} This browser won't keep it after you close the page.`, undoAction);
++}
++
++/* ---------- Booking a firing ---------- */
++
++const bookingDialog = $('booking');
++const form = $('booking-form');
++const fields = form.elements;
++
++/** What the form says so far. Missing answers come out as '', NaN or 0. */
++function readForm() {
++  return {
++    kiln: fields.kiln.value,
++    kind: fields.kind.value,
++    start: new Date(fields.starts.value).getTime(),
++    name: fields.name.value.trim(),
++    shelves: fields.shelves.validity.valid ? Number(fields.shelves.value) : 0,
++  };
++}
++
++/** Works out the end time, or the clash, as the form is filled in. Returns the clashes. */
++function updatePlan() {
++  const draft = readForm();
++  const bookings = loadBookings();
++  const now = Date.now();
++  const hasTime = Number.isFinite(draft.start);
++  const ready = draft.kiln && draft.kind && hasTime;
++  const clashes = ready ? clashesWith(bookings, draft) : [];
++
++  paint($('booking-tile'), trusted(draft.kiln ? kilnTile(draft.kiln, 'idle', draft.shelves) : blankTile()));
++
++  let plan = '';
++  if (ready && !clashes.length) {
++    plan = `Fired by ${exactText(endOf(draft))}. Cool and free by ${exactText(freeAfter(draft))}.`;
++    if (draft.start < now - HOUR) plan += ' This start is in the past.';
++  } else if (draft.kind && !clashes.length) {
++    plan = `${FIRING_HOURS[draft.kind]} hours to fire, then ${COOLING_HOURS} to cool.`;
++  }
++  paint($('plan'), html`${plan}`);
++  showClash(draft, clashes, bookings);
++
++  // Offer the first time that works: after the clash, or from now when no time is given yet.
++  const suggestion = $('suggestion');
++  suggestion.hidden = !(draft.kiln && draft.kind && (clashes.length || !hasTime));
++  if (!suggestion.hidden) {
++    const from = clashes.length ? draft.start : tidyStart(now, now);
++    const free = nextFree(bookings, draft.kiln, from, FIRING_HOURS[draft.kind]);
++    suggestion.textContent = `Use ${exactText(free)}`;
++    suggestion.dataset.time = inputValue(free);
++  }
++  return clashes;
++}
++
++function showClash(draft, clashes, bookings) {
++  const stillMissing = !fields.starts.value && $('starts-error').textContent === FIELD_ERRORS.starts;
++  if (stillMissing) return;
++
++  let message = html``;
++  if (clashes.length) {
++    const [first] = clashes;
++    const free = nextFree(bookings, draft.kiln, draft.start, FIRING_HOURS[draft.kind]);
++    const whose = clashes.map(firingOf).join(' and ');
++    const reason = first.start > draft.start
++      ? `It starts at ${exactText(first.start)}, before yours would be cool.`
++      : `It needs the kiln until ${exactText(freeAfter(first))}, cooling included.`;
++    message = html`
++      <p><strong>${whose} ${clashes.length > 1 ? 'firings are' : 'firing is'} in the way.</strong> ${clashes.length === 1 && reason}</p>
++      <p>${draft.kiln} is free for a ${draft.kind.toLowerCase()} firing from <strong>${exactText(free)}</strong>.</p>`;
++  }
++  paint($('starts-error'), message);
++  if (clashes.length) fields.starts.setAttribute('aria-invalid', 'true');
++  else fields.starts.removeAttribute('aria-invalid');
++}
++
++const FIELD_ERRORS = {
++  kiln: 'Choose a kiln.',
++  kind: 'Choose a firing.',
++  starts: 'Enter a start date and time.',
++  name: 'Enter your name.',
++  shelves: `Enter 1 to ${SHELVES}.`,
++};
++
++/** Writes or clears one field's error and returns whether the field is all right. */
++function checkField(name) {
++  const field = fields[name];
++  const ok = field.validity.valid && field.value.trim() !== '';
++  if (ok) field.removeAttribute('aria-invalid');
++  else field.setAttribute('aria-invalid', 'true');
++  paint($(`${name}-error`), html`${ok ? '' : FIELD_ERRORS[name]}`);
++  return ok;
++}
++
++function clearErrors() {
++  for (const name of Object.keys(FIELD_ERRORS)) {
++    fields[name].removeAttribute('aria-invalid');
++    paint($(`${name}-error`), html``);
++  }
++}
++
++function openBooking(kiln, start) {
++  hideNotice();
++  clearErrors();
++  if (kiln) {
++    fields.kiln.value = kiln;
++    fields.starts.value = inputValue(start);
++  }
++  updatePlan();
++  bookingDialog.showModal();
++  (kiln ? fields.kind : fields.kiln).focus();
++}
++
++$('new-firing').addEventListener('click', () => openBooking());
++
++form.addEventListener('input', (event) => {
++  const { name } = event.target;
++  if (event.target.getAttribute('aria-invalid') && name !== 'starts') checkField(name);
++  updatePlan();
++});
++
++$('suggestion').addEventListener('click', (event) => {
++  fields.starts.value = event.currentTarget.dataset.time;
++  updatePlan();
++  fields.starts.focus();
++});
++
++form.addEventListener('submit', (event) => {
++  event.preventDefault();
++  const clashes = updatePlan();
++  // A clash already has its own message, so leave the Starts field's alone.
++  const wrong = Object.keys(FIELD_ERRORS).filter((name) =>
++    name === 'starts' && clashes.length ? true : !checkField(name));
++  if (wrong.length) {
++    fields[wrong[0]].focus();
++    return;
++  }
++
++  const { kiln, kind, start, name, shelves } = readForm();
++  const booking = { id: newId(), kiln, kind, start, loads: [{ name, shelves }] };
++  form.reset();
++  bookingDialog.close();
++  weekStart = startOfWeek(start);
++  commit([...loadBookings(), booking], `Booked. ${kiln} is yours from ${exactText(start)}, and free again ${exactText(freeAfter(booking))}.`);
++  focusKey(booking.id)?.scrollIntoView({ block: wideBoard.matches ? 'nearest' : 'center' });
++});
++
++/* ---------- Opening a firing: add shelves, or cancel ---------- */
++
++const detailDialog = $('detail');
++
++function openDetail(id) {
++  const booking = loadBookings().find((item) => item.id === id);
++  if (!booking) return;
++  hideNotice();
++  renderDetail(booking);
++  detailDialog.showModal();
++}
++
++function renderDetail(booking) {
++  const now = Date.now();
++  const state = stateOf(booking, now);
++  const left = shelvesLeft(booking);
++  const others = booking.loads.slice(1).map((load) => load.name);
++  detailDialog.dataset.id = booking.id;
++  paint(detailDialog, html`<div class="sheet">
++    <div class="sheet-head">
++      <h2 id="detail-title">${booking.kind} firing in ${booking.kiln}</h2>
++      <button type="button" class="close" data-close>${icon('close')}${hidden('Close')}</button>
++    </div>
++    <div class="with-tile">
++      ${trusted(kilnTile(booking.kiln, state === 'firing' || state === 'cooling' ? state : 'idle', shelvesTaken(booking)))}
++      <dl>
++        <div><dt>Starts</dt><dd>${exactText(booking.start)}</dd></div>
++        <div><dt>Ends</dt><dd>${exactText(endOf(booking))}</dd></div>
++        <div><dt>Cool and free</dt><dd>${exactText(freeAfter(booking))}</dd></div>
++      </dl>
++    </div>
++    <h3>${shelvesTaken(booking)} of ${SHELVES} shelves taken</h3>
++    <ul class="loads">
++      ${booking.loads.map((load, i) => html`
++        <li>
++          <span><b>${load.name}</b> ${i === 0 && 'booked this, '}${plural(load.shelves, 'shelf', 'shelves')}</span>
++          ${i > 0 && html`<button type="button" class="text-button" data-key="take-off-${i}" data-take-off="${i}">Take off<span class="visually-hidden"> ${load.name}'s shelves</span></button>`}
++        </li>`)}
++    </ul>
++    ${left > 0 ? html`
++      <form id="add-form" class="add" novalidate>
++        <h3>Add yours</h3>
++        ${state !== 'coming' && html`<p class="hint">This firing has already started. Only add shelves that are in the kiln.</p>`}
++        <div class="pair">
++          <div class="field">
++            <label for="add-name">Your name</label>
++            <input id="add-name" type="text" autocomplete="name" maxlength="40" required aria-describedby="add-error">
++          </div>
++          <div class="field">
++            <label for="add-shelves">Shelves, ${left} left</label>
++            <div class="stepper">
++              <button type="button" data-step="-1">${icon('fewer')}${hidden('One shelf fewer')}</button>
++              <input id="add-shelves" type="number" min="1" max="${left}" step="1" value="1" inputmode="numeric" required aria-describedby="add-error">
++              <button type="button" data-step="1">${icon('more')}${hidden('One shelf more')}</button>
++            </div>
++          </div>
++        </div>
++        <p class="error" id="add-error" role="alert"></p>
++        <button type="submit" class="button wide">Add shelves</button>
++      </form>` : html`<p class="hint">This firing is full.</p>`}
++    <div class="cancel">
++      ${others.length > 0 && html`<p class="hint">Cancelling also takes ${others.join(' and ')} off.</p>`}
++      <button type="button" class="button quiet wide" data-cancel>Cancel booking</button>
++    </div>
++  </div>`);
++}
++
++/** Applies a change to the open booking. Someone may have cancelled it in another tab. */
++function changeOpenBooking(change) {
++  const { id } = detailDialog.dataset;
++  const bookings = loadBookings();
++  const booking = bookings.find((item) => item.id === id);
++  if (booking) {
++    change(booking, bookings);
++    return;
++  }
++  detailDialog.close();
++  render();
++  notify('That booking has already been cancelled.');
++}
++
++detailDialog.addEventListener('submit', (event) => {
++  event.preventDefault();
++  changeOpenBooking((booking, bookings) => {
++    const nameField = $('add-name');
++    const shelvesField = $('add-shelves');
++    const name = nameField.value.trim();
++    const shelves = Number(shelvesField.value);
++    const left = shelvesLeft(booking);
++    const nameOk = name !== '';
++    const shelvesOk = Number.isInteger(shelves) && shelves >= 1 && shelves <= left;
++
++    nameField.setAttribute('aria-invalid', String(!nameOk));
++    shelvesField.setAttribute('aria-invalid', String(!shelvesOk));
++    if (!nameOk || !shelvesOk) {
++      const room = left === 1 ? 'There is room for 1 shelf.' : `Enter 1 to ${left} shelves.`;
++      $('add-error').textContent = [!nameOk && 'Enter your name.', !shelvesOk && (left ? room : 'This firing is full now.')].filter(Boolean).join(' ');
++      (nameOk ? shelvesField : nameField).focus();
++      return;
++    }
++
++    const same = booking.loads.find((load) => load.name.toLowerCase() === name.toLowerCase());
++    if (same) same.shelves += shelves;
++    else booking.loads.push({ name, shelves });
++    detailDialog.close();
++    commit(bookings, `${plural(shelves, 'shelf', 'shelves')} added for ${name}. ${bookedBy(booking)}'s firing now has ${shelvesTaken(booking)} of ${SHELVES} taken.`);
++    focusKey(booking.id);
++  });
++});
++
++detailDialog.addEventListener('click', (event) => {
++  const takeOff = event.target.closest('[data-take-off]');
++  if (takeOff) {
++    changeOpenBooking((booking, bookings) => {
++      const [load] = booking.loads.splice(Number(takeOff.dataset.takeOff), 1);
++      detailDialog.close();
++      commit(bookings, `${load.name}'s shelves are off ${bookedBy(booking)}'s firing.`);
++      focusKey(booking.id);
++    });
++  }
++  if (event.target.closest('[data-cancel]')) {
++    changeOpenBooking((booking, bookings) => {
++      detailDialog.close();
++      commit(bookings.filter((item) => item !== booking), `Cancelled ${firingOf(booking)} firing in ${booking.kiln}.`, () => restore(booking));
++      $('notice-undo').focus();
++    });
++  }
++});
++
++detailDialog.addEventListener('close', () => paint(detailDialog, html``));
++
++function restore(booking) {
++  const bookings = loadBookings();
++  const [clash] = clashesWith(bookings, booking);
++  if (clash) {
++    notify(`Can't undo: ${firingOf(clash)} firing has taken that time.`);
++    return;
++  }
++  commit([...bookings, booking], `${firingOf(booking)} firing is back on.`);
++  focusKey(booking.id);
++}
++
++/* ---------- Both dialogs ---------- */
++
++function stepShelves(button) {
++  const input = button.parentElement.querySelector('input');
++  const next = (Number(input.value) || 0) + Number(button.dataset.step);
++  input.value = Math.min(Number(input.max), Math.max(Number(input.min), next));
++  input.dispatchEvent(new Event('input', { bubbles: true }));
++}
++
++for (const dialog of [bookingDialog, detailDialog]) {
++  // The dialog's contents fill it, so a press on the dialog itself is on the backdrop. Checking
++  // where the press began keeps the dialog open when a text selection is dragged off its edge.
++  let pressedBackdrop = false;
++  dialog.addEventListener('pointerdown', (event) => {
++    pressedBackdrop = event.target === dialog;
++  });
++  dialog.addEventListener('click', (event) => {
++    const onBackdrop = pressedBackdrop && event.target === dialog;
++    if (onBackdrop || event.target.closest('[data-close]')) dialog.close();
++    const step = event.target.closest('[data-step]');
++    if (step) stepShelves(step);
++  });
++}
++
++/* ---------- Taps on the board ---------- */
++
++// Matches the breakpoint in styles.css where the lists become a week-long timeline.
++const wideBoard = matchMedia('(min-width: 1240px)');
++
++/** The start to offer. In a free stretch of the wide board, that is the hour that was clicked. */
++function startFor(event, button) {
++  const start = Number(button.dataset.start);
++  const track = button.closest('.track');
++  const onTimeline = track && wideBoard.matches && event.target === button && event.detail > 0;
++  if (!onTimeline) return start;
++  const spill = parseFloat(getComputedStyle(track).getPropertyValue('--spill'));
++  const box = track.getBoundingClientRect();
++  const hours = Math.floor(((event.clientX - box.left) / (box.width - spill)) * 7 * 24);
++  const earliest = tidyStart(Number(button.dataset.earliest), Date.now());
++  const latest = Number(button.dataset.latest);
++  return Math.max(earliest, Math.min(shift(weekStart, 0, hours), latest));
++}
++
++document.querySelector('main').addEventListener('click', (event) => {
++  const firing = event.target.closest('[data-firing]');
++  if (firing) openDetail(firing.dataset.firing);
++  const book = event.target.closest('[data-book]');
++  if (book) openBooking(book.dataset.book, startFor(event, book));
++});
++
++/* ---------- Start ---------- */
++
++for (const element of document.querySelectorAll('[data-lettering]')) {
++  element.innerHTML = lettering(element.dataset.lettering);
++}
++
++render();
++new ResizeObserver(() => drawCurves(loadBookings(), Date.now())).observe($('lanes'));
++setInterval(render, 30 * 1000);
++window.addEventListener('storage', render);
++document.addEventListener('visibilitychange', () => {
++  if (!document.hidden) render();
++});
+diff --git a/drawings.js b/drawings.js
+new file mode 100644
+index 0000000..c43b8a9
+--- /dev/null
++++ b/drawings.js
+@@ -0,0 +1,220 @@
++/*
++ * Everything that is painted rather than typeset: the kiln tiles, the brush
++ * lettering, the shelf glyph and the heat curves. Each function returns SVG
++ * markup and knows nothing about bookings or the page. Colours come from the
++ * CSS custom properties, so light and dark need no extra work here.
++ */
++'use strict';
++
++/* ---------- Brush lettering ---------- */
++
++// One stroke path per letter: baseline at 0, x-height 10, capitals 16.
++const LETTERS = {
++  a: [11, 'M8-8.4C6.4-10.4 1-10.5 1-4.8 1 .7 5.8.8 8-2.8M8-10V-2.2C8-.1 9.2.2 10.4-.8'],
++  d: [11, 'M8-8.4C6.4-10.4 1-10.5 1-4.8 1 .7 5.8.8 8-2.8M8-16V-2.2C8-.1 9.2.2 10.4-.8'],
++  e: [9.4, 'M1.3-5C5-4.6 7.8-5.8 7.6-7.8 7.2-10.6 1-10.8 1-4.8 1 .8 6.2.8 8.6-2'],
++  h: [11, 'M1-16V0M1-6.4C3-10.6 8-11 8-7V-2.2C8-.1 9.2.2 10.4-.8'],
++  i: [4.4, 'M1-10V-2.2C1-.1 2.2.2 3.4-.8M1-14V-13.7'],
++  k: [9.4, 'M1-16V0M8-10C6-7.4 3.6-6 1.2-5.4 4.4-5.6 5.6-.6 9 0'],
++  l: [4.4, 'M1-16V-2.2C1-.1 2.2.2 3.4-.8'],
++  m: [16.4, 'M1-10V0M1-6.4C2.6-10.6 7-11 7-7V0M7-6.4C8.6-10.6 13-11 13-7V-2.2C13-.1 14.2.2 15.4-.8'],
++  n: [11, 'M1-10V0M1-6.4C3-10.6 8-11 8-7V-2.2C8-.1 9.2.2 10.4-.8'],
++  o: [10.6, 'M5-10C-.6-10-.6 0 5 0 10.4 0 10.4-10 5-10Z'],
++  p: [10.6, 'M1-10V5.6M1-7C3-10.6 9-11 9-5 9 .8 3.6.8 1-1.6'],
++  r: [7.4, 'M1-10V0M1-6C2.4-9.6 4.8-10.6 7-9.4'],
++  t: [7, 'M2.6-14V-2.6C2.6-.1 4.4.4 6.6-.8M-.2-10H6'],
++  w: [14, 'M.4-10C.8-6 1.6-2.8 3.4 0 5.2-2.8 6.4-6 6.8-9.4 7.4-6 8.4-2.8 10 0 12-3 13-6 13.2-10'],
++  y: [10.4, 'M1-10C1-3 2-.4 4.6-.4 7-.4 8.6-3 8.8-10 9-2 8.8 5.6 3.8 5.6 2.2 5.6 1 5 .4 4.2'],
++  B: [13, 'M1.4-16V0M-.4-15.4C4-17 10-16.4 10-12.4 10-9.4 6.6-8.6 3-8.6 8-8.8 11.6-7.6 11.6-4.2 11.6 0 5.6.4-.2 0'],
++  F: [11.4, 'M1.8-15.8V0M-.4-15.4C3-16.6 7-15.6 11-16.2M1.8-8.6C4-8.9 6-8.7 8.6-8.9'],
++  K: [12, 'M1.4-16V0M10.4-16C8.4-12 5-9 1.8-7.8 5.6-7.8 7-1 11.6 0'],
++  L: [11.4, 'M1.4-16V-.4C4-.9 7.4-.5 10.2.2 10.6-1 10.8-2 10.8-3.4'],
++  O: [17, 'M8-16C-1.6-16-1.6 0 8 0 17.4 0 17.4-16 8-16Z'],
++  P: [11.4, 'M1.6-16V0M-.4-15.2C4-17 10.8-16.6 10.8-11.8 10.8-7.6 6-6.8 2.8-7.4'],
++  S: [12, 'M10-13.6C8-16.8 1-16.8 1-12.2 1-7.4 10.8-9 10.8-4.2 10.8.8 2.6.8 0-2.6'],
++};
++
++/** Text in the board's painted hand. Decorative: pair it with real text. */
++function lettering(text) {
++  let x = 1;
++  let strokes = '';
++  for (const char of text) {
++    if (char === ' ') {
++      x += 6;
++      continue;
++    }
++    const [width, path] = LETTERS[char];
++    // Repeating the stroke along a slant gives it the thick and thin of a flat brush.
++    for (const step of [0, 0.45, 0.9, 1.35]) {
++      strokes += `<path transform="translate(${(x + step).toFixed(2)} ${(-step * 0.7).toFixed(2)})" d="${path}"/>`;
++    }
++    x += width + 1.2;
++  }
++  return `<svg class="lettering" viewBox="0 -18.5 ${(x + 1).toFixed(1)} 25" aria-hidden="true">${strokes}</svg>`;
++}
++
++/* ---------- Kiln tiles ---------- */
++
++// Pots stand on y = 0 and are about 8 wide and 10 tall.
++const POTS = [
++  'M-4.6-6H4.6C4.4-2.6 2 0 2 0H-2C-2 0-4.4-2.6-4.6-6Z', // bowl
++  'M-1.8-10H1.8L1.4-7.8C4.8-6.2 4-1.6 2.2 0H-2.2C-4-1.6-4.8-6.2-1.4-7.8Z', // vase
++  'M-3.4-7.4H2.6V-6C5.4-6.4 5.4-1.6 2.6-2V0H-3.4ZM2.6-4.9V-3.1C3.9-3 3.9-5 2.6-4.9Z', // mug
++  'M-1-9.6H1V-8.4C3.4-8 3.8-6.6 3.8-6.2 4-2 3 0 3 0H-3C-3 0-4-2-3.8-6.2-3.8-6.6-3.4-8-1-8.4Z', // jar
++];
++
++/*
++ * A tile is 120 x 120. `chamber` is the cut-away the shelves sit in, `wash` the
++ * pale brushwork laid down first and slightly out of register with the lines,
++ * and `lines` the outline painted over it.
++ */
++const PORTRAITS = {
++  // The big front loader: broad shoulders, stout feet, a control panel.
++  Bertha: {
++    chamber: { x: 31, y: 34, w: 46, h: 54, pots: 4, d: 'M31 34H77V88H31Z' },
++    wash: 'M23 28H99V97H23ZM36 20H88L92 28H32Z',
++    lines: `<path d="M21 26.5C46 25.5 74 26 98 26V95.5C74 96 44 95.5 21.5 96Z"/>
++      <path d="M31 26 34.5 19H85L88.5 26"/>
++      <path d="M27 96V103H36V96M83 96V103H92V96"/>
++      <path class="thin" d="M82 26.5V95.5M50 19V16H69V19"/>
++      <circle cx="90" cy="41" r="4"/><path class="thin" d="M90 41 92 38.6M86 54H94M86 59H94M86 64H94"/>
++      <path class="thick" d="M95.6 30V92"/>`,
++    heat: 'M48 12C46 9.5 50 8 48 5M59.5 12C57.5 9.5 61.5 8 59.5 4M71 12C69 9.5 73 8 71 5',
++  },
++  // The little round top loader, with a plug and a lid.
++  Pip: {
++    chamber: { x: 45, y: 53, w: 30, h: 38, pots: 3, d: 'M45 53C52 55 68 55 75 53V91C68 93 52 93 45 91Z' },
++    wash: 'M41 46H85V97C74 101 50 101 41 97Z',
++    lines: `<path d="M38.5 47C38.5 41 81.5 41 81.5 47V95C75 99.5 45 99.5 38.5 95Z"/>
++      <path d="M38.5 47C45 51 75 51 81.5 47"/>
++      <path d="M40 42.500C41 35 79 35 80 42.5"/>
++      <path class="thin" d="M56 36.600C56 32.5 64 32.5 64 36.6"/>
++      <path d="M44 98 42.5 104M76 98 77.5 104"/>
++      <path class="thin" d="M81.5 88C90 88 87 101 94 101 99 101 99 94 95.5 94"/>
++      <path class="thick" d="M79 52V92"/>`,
++    heat: 'M52 29C50 26.5 54 25 52 21M60 28C58 25.5 62 24 60 19M68 29C66 26.5 70 25 68 21',
++  },
++  // The old brick beehive with the leaning chimney.
++  'Old Smoky': {
++    chamber: { x: 34, y: 45, w: 38, h: 49, pots: 3, d: 'M34 94V60C34 50 43 44.5 53 44.5 63 44.5 72 50 72 60V94Z' },
++    wash: 'M26 99V62C27 44 38 34 55 34 62 34 68 35 73 38L76 22H91L92 99Z',
++    lines: `<path d="M22.5 98V62C22.5 44 36 32.5 53.5 32.5 60 32.5 66 34 71 37"/>
++      <path d="M70.5 37.5 74.5 15.500H88L89.5 98"/>
++      <path d="M72.5 15.5 72.8 11.500H90L89.8 15.500Z"/>
++      <path d="M18 98.500C42 97.5 70 98 96 98.5"/>
++      <path class="thin" d="M29.5 94V60C29.5 47 41 39.5 53 39.5 65 39.5 76.5 47 76.5 60V94M41 41 44 46M53 39.500V44.500M65 41.5 62.5 46M31.5 50.5 36 53M74.5 50.5 70 53M23 68H29.500M22.5 80H29.500M76.5 66H89M76.5 74H89M76.5 82H89M76.5 90H89M83 58V66M80 66V74M85 74V82M80 82V90M73.5 23H88.500M72.5 30H88.500M80 15.500V23M83 23V30M78 30V38M84 38V46M72 38H88.800M76 46H88.800M79 46V54M78 54H89"/>`,
++    heat: 'M78 15C75.5 12.5 80.5 11 78 7M85 15C82.5 12.5 87.5 10 85 5',
++  },
++};
++
++const SHELF_GAPS = 4;
++
++function shelfStack({ x, y, w, h, pots }, taken) {
++  const top = y + 1;
++  const gap = (h - 2) / SHELF_GAPS;
++  const scale = Math.min(1, (gap - 2.6) / 10);
++  let shelves = '';
++  let ware = '';
++  for (let level = 0; level < SHELF_GAPS; level += 1) {
++    const floor = top + h - 2 - level * gap; // fill from the bottom up
++    if (level > 0) shelves += `<path d="M${x + 2} ${floor}H${x + w - 2}"/>`;
++    if (level >= taken) continue;
++    for (let i = 0; i < pots; i += 1) {
++      const px = x + (w * (i + 0.5)) / pots;
++      const pot = POTS[(i + level * 3) % POTS.length];
++      ware += `<path transform="translate(${px.toFixed(1)} ${(floor - 0.8).toFixed(1)}) scale(${scale.toFixed(2)})" d="${pot}"/>`;
++    }
++  }
++  return `<g class="shelves">${shelves}</g><g class="ware">${ware}</g>`;
++}
++
++// The corner flourish that joins one Delft tile to the next.
++const CORNER = `<path class="leaf" d="M4 4C9 5 14 9 16 16 9 14 5 9 4 4Z"/>
++  <path d="M8.5 4C14 3 19.5 3.5 20.5 7 21 10 17 10.5 16.8 7.800M4 8.500C3 14 3.5 19.5 7 20.5 10 21 10.5 17 7.8 16.8"/>`;
++
++const corners = () => [0, 90, 180, 270]
++  .map((turn) => `<g transform="rotate(${turn} 60 60)">${CORNER}</g>`)
++  .join('');
++
++/** A tile waiting for its picture. */
++const blankTile = () => `<svg class="tile" viewBox="0 0 120 120" aria-hidden="true">
++    <rect class="glaze" width="120" height="120" rx="3"/><g class="corners">${corners()}</g>
++  </svg>`;
++
++/** A kiln's portrait. `state` is firing, cooling or idle; `taken` is shelves in use. */
++function kilnTile(kiln, state, taken) {
++  const { chamber, wash, lines, heat } = PORTRAITS[kiln];
++  return `<svg class="tile is-${state}" viewBox="0 0 120 120" aria-hidden="true">
++    <rect class="glaze" width="120" height="120" rx="3"/>
++    <g class="corners">${corners()}</g>
++    <path class="wash" d="${wash}"/>
++    <path class="ground" d="M14 105.500C40 103.5 78 106 107 104.500M24 109C36 108 48 109.5 58 108.800M70 109.500C80 108.5 90 109.5 97 108.8"/>
++    <path class="chamber" d="${chamber.d}"/>
++    ${shelfStack(chamber, taken)}
++    <g class="lines"><path d="${chamber.d}"/>${lines}</g>
++    ${state === 'firing' ? `<path class="heat" d="${heat}"/>` : ''}
++  </svg>`;
++}
++
++/** The little stack of four shelves that sits beside "3 of 4". */
++function shelfGlyph(taken) {
++  let bars = '';
++  for (let level = 0; level < SHELF_GAPS; level += 1) {
++    const full = level < taken;
++    bars += `<rect class="${full ? 'full' : 'open'}" x="1" y="${16.5 - level * 5}" width="20" height="${full ? 3.5 : 1.5}" transform="translate(0 ${full ? 0 : 2})"/>`;
++  }
++  return `<svg class="glyph" viewBox="0 0 22 21" aria-hidden="true">${bars}</svg>`;
++}
++
++/* ---------- Heat curves ---------- */
++
++// How high each kind climbs. At low fire the bisque is the hottest and luster by far the coolest.
++const PEAKS = { Bisque: 1, Glaze: 0.84, Luster: 0.58 };
++const CURVE_STEPS = 20;
++
++const climb = (t) => t * t * (3 - 2 * t);
++const fall = (t) => (Math.exp(-3 * t) - Math.exp(-3)) / (1 - Math.exp(-3));
++
++function curvePoints(from, to, peak, base, shape) {
++  const points = [];
++  for (let i = 0; i <= CURVE_STEPS; i += 1) {
++    const t = i / CURVE_STEPS;
++    points.push(`${(from + (to - from) * t).toFixed(1)} ${(base - peak * shape(t)).toFixed(1)}`);
++  }
++  return points;
++}
++
++/**
++ * One kiln's week as heat over time. All positions are in pixels.
++ *   humps  { kind, state, start, end, cool } where state is past, firing, cooling or coming
++ *   width  the whole drawing; `week` is where Sunday ends, anything after it fades out
++ *   base   the y of the baseline, `rise` the height of the hottest curve
++ */
++function heatChart({ width, height, week, base, rise, humps, today, now }) {
++  const day = week / 7;
++  let markup = '';
++  if (today !== null) {
++    markup += `<rect class="today" x="${(today * day).toFixed(1)}" width="${day.toFixed(1)}" height="${height}"/>`;
++  }
++  for (let i = 0; i <= 7; i += 1) {
++    markup += `<path class="day-line" d="M${(i * day).toFixed(1)} 0V${base}"/>`;
++  }
++  for (const { kind, state, start, end, cool } of humps) {
++    const peak = rise * PEAKS[kind];
++    const up = curvePoints(start, end, peak, base, climb);
++    const down = curvePoints(end, cool, peak, base, fall);
++    markup += `<g class="hump is-${state}">
++      <path class="cool" d="M${end} ${base}L${down.join('L')}Z"/>
++      <path class="heat ${kind.toLowerCase()}" d="M${up.join('L')}L${end} ${base}Z"/>
++      <path class="edge" d="M${up.join('L')}L${down.join('L')}"/>
++    </g>`;
++  }
++  markup += `<path class="base" d="M0 ${base}H${week}"/>`;
++  if (width > week) {
++    markup += `<rect class="fade" x="${week + 1}" width="${width - week}" height="${height}"/>`;
++  }
++  if (now !== null) {
++    markup += `<path class="now-line" d="M${now.toFixed(1)} 0V${base}"/><circle class="now-dot" cx="${now.toFixed(1)}" cy="${base}" r="4.5"/>`;
++  }
++  return markup;
++}
+diff --git a/index.html b/index.html
+new file mode 100644
+index 0000000..a58fa8b
+--- /dev/null
++++ b/index.html
+@@ -0,0 +1,175 @@
++<!doctype html>
++<html lang="en">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
++  <title>Kiln Board, Low Fire</title>
++  <meta name="description" content="See what is firing at Low Fire and book Bertha, Pip or Old Smoky.">
++  <meta name="color-scheme" content="light dark">
++  <meta name="theme-color" content="#223a86" media="(prefers-color-scheme: light)">
++  <meta name="theme-color" content="#14225c" media="(prefers-color-scheme: dark)">
++  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23223a86'/%3E%3Cg fill='%23fff'%3E%3Cpath d='M20 25 23 6 27 25Z'/%3E%3Cpath d='M12 25C13 17 13 12 10 7 17 11 18 18 18.5 25Z'/%3E%3C/g%3E%3Cpath d='M5 25C5 17 7 12 2.5 14 8 7 12 15 11 25Z' fill='%23ffa02e'/%3E%3Cpath d='M3 26H29' stroke='%23fff' stroke-width='3'/%3E%3C/svg%3E">
++  <link rel="stylesheet" href="styles.css">
++</head>
++<body>
++  <!-- Paint and icons shared by every drawing on the page. -->
++  <svg class="paints" width="0" height="0" aria-hidden="true">
++    <radialGradient id="glow" cy=".75" r=".85">
++      <stop offset="0" stop-color="#ffe685"/><stop offset=".45" stop-color="#ffa02e"/><stop offset="1" stop-color="#e2470c"/>
++    </radialGradient>
++    <linearGradient id="flame" x1="0" y1="0" x2="0" y2="1">
++      <stop offset="0" stop-color="#ffc13d"/><stop offset=".55" stop-color="#ff8a1f"/><stop offset="1" stop-color="#e2470c"/>
++    </linearGradient>
++    <linearGradient id="fade-out">
++      <stop class="fade-from" offset="0"/><stop class="fade-to" offset=".9"/>
++    </linearGradient>
++    <pattern id="bisque" width="7" height="7" patternUnits="userSpaceOnUse">
++      <rect class="pale" width="7" height="7"/><circle cx="1.8" cy="1.8" r="1.35"/><circle cx="5.3" cy="5.3" r="1.35"/>
++    </pattern>
++    <pattern id="luster" width="6" height="5" patternUnits="userSpaceOnUse">
++      <rect class="pale" width="6" height="5"/><rect y="1" width="6" height="2"/>
++    </pattern>
++    <pattern id="border" width="36" height="13" patternUnits="userSpaceOnUse">
++      <path d="M0 1.500H36M0 12C5 12 5 5 11 5 16 5 15.5 10.5 11.5 10 8.5 9.5 10 7 11.5 7.800M36 12C31 12 31 5 25 5 20 5 20.5 10.5 24.5 10 27.5 9.5 26 7 24.5 7.8"/>
++      <path class="leaf" d="M18 3.5 20.2 7.5 18 12 15.8 7.500Z"/>
++    </pattern>
++    <path id="icon-close" d="M6 6 18 18M18 6 6 18"/>
++    <path id="icon-fewer" d="M5 12H19"/>
++    <path id="icon-more" d="M5 12H19M12 5V19"/>
++    <path id="icon-back" d="M20 12H5M11 5.5 4.5 12 11 18.5"/>
++    <path id="icon-on" d="M4 12H19M13 5.5 19.5 12 13 18.5"/>
++  </svg>
++
++  <header class="masthead">
++    <div class="masthead-inner">
++      <h1>
++        <svg class="cones" viewBox="0 0 40 30" aria-hidden="true">
++          <path class="spent" d="M7 27C7.5 17 9 9 1 12.5 7 2 15.5 12 14.5 27Z"/>
++          <path d="M16.5 27C17.5 17 17 9 13.5 3 22.5 8.5 24.5 17 25 27ZM27 27 31 3 35.5 27Z"/>
++          <path class="pad" d="M3 28H39"/>
++        </svg>
++        <span class="wordmark" data-lettering="Low Fire"></span>
++        <span class="visually-hidden">Low Fire</span>
++        <span class="wordmark board-name" data-lettering="Kiln Board"></span>
++        <span class="visually-hidden">Kiln Board</span>
++      </h1>
++      <button type="button" class="button new-firing" id="new-firing">New firing</button>
++    </div>
++    <svg class="border" width="100%" height="13" aria-hidden="true"><rect width="100%" height="13" fill="url(#border)"/></svg>
++  </header>
++
++  <main>
++    <section class="now" aria-labelledby="now-title">
++      <h2 id="now-title">Right now</h2>
++      <ul class="kilns" id="kilns"></ul>
++    </section>
++
++    <section class="week" aria-labelledby="week-title">
++      <div class="week-nav">
++        <button type="button" class="step" id="previous-week">
++          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-back"/></svg>
++          <span class="step-name">Previous week</span>
++        </button>
++        <div class="week-name">
++          <h2 id="week-title" tabindex="-1" aria-live="polite"></h2>
++          <p id="is-this-week">This week</p>
++          <button type="button" class="text-button" id="this-week" hidden>Back to this week</button>
++        </div>
++        <button type="button" class="step" id="next-week">
++          <span class="step-name">Next week</span>
++          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-on"/></svg>
++        </button>
++      </div>
++      <div class="days" id="days" aria-hidden="true"></div>
++      <div class="lanes" id="lanes"></div>
++    </section>
++
++    <aside class="key">
++      <p>Each hump is a firing: the heat climbs, then the kiln cools for 12 hours before it's free.</p>
++      <ul>
++        <li><svg aria-hidden="true"><rect class="hot" width="100%" height="100%"/></svg>Hot now</li>
++        <li><svg aria-hidden="true"><rect class="bisque" width="100%" height="100%"/></svg>Bisque, 10 hours</li>
++        <li><svg aria-hidden="true"><rect class="glaze" width="100%" height="100%"/></svg>Glaze, 14 hours</li>
++        <li><svg aria-hidden="true"><rect class="luster" width="100%" height="100%"/></svg>Luster, 8 hours</li>
++        <li><svg aria-hidden="true"><rect class="cool" width="100%" height="100%"/></svg>Cooling</li>
++      </ul>
++    </aside>
++    <noscript><p>The kiln board needs JavaScript to show and book firings.</p></noscript>
++  </main>
++
++  <div class="notice" id="notice" hidden>
++    <p role="status" id="notice-text"></p>
++    <button type="button" class="text-button" id="notice-undo">Undo</button>
++    <button type="button" class="close" id="notice-close"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg><span class="visually-hidden">Dismiss</span></button>
++  </div>
++
++  <dialog id="booking" aria-labelledby="booking-title">
++    <form id="booking-form" class="sheet" novalidate>
++      <div class="sheet-head">
++        <h2 id="booking-title">New booking</h2>
++        <button type="button" class="close" data-close><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg><span class="visually-hidden">Close</span></button>
++      </div>
++
++      <div class="with-tile">
++        <div class="booking-tile" id="booking-tile"></div>
++        <div class="fields">
++          <div class="field">
++            <label for="kiln">Kiln</label>
++            <select id="kiln" name="kiln" required aria-describedby="kiln-error">
++              <option value="">Choose</option>
++              <option>Bertha</option>
++              <option>Pip</option>
++              <option>Old Smoky</option>
++            </select>
++            <p class="error" id="kiln-error"></p>
++          </div>
++          <div class="field">
++            <label for="kind">Firing</label>
++            <select id="kind" name="kind" required aria-describedby="kind-error">
++              <option value="">Choose</option>
++              <option>Bisque</option>
++              <option>Glaze</option>
++              <option>Luster</option>
++            </select>
++            <p class="error" id="kind-error"></p>
++          </div>
++        </div>
++      </div>
++
++      <div class="field">
++        <label for="starts">Starts</label>
++        <input id="starts" name="starts" type="datetime-local" required aria-describedby="starts-error plan">
++        <div class="error clash" id="starts-error" role="alert"></div>
++        <p class="plan" id="plan" role="status"></p>
++        <button type="button" class="button quiet suggestion" id="suggestion" hidden></button>
++      </div>
++
++      <div class="pair">
++        <div class="field">
++          <label for="name">Name</label>
++          <input id="name" name="name" type="text" autocomplete="name" maxlength="40" required aria-describedby="name-error">
++          <p class="error" id="name-error"></p>
++        </div>
++        <div class="field">
++          <label for="shelves">Shelves</label>
++          <div class="stepper">
++            <button type="button" data-step="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-fewer"/></svg><span class="visually-hidden">One shelf fewer</span></button>
++            <input id="shelves" name="shelves" type="number" min="1" max="4" step="1" inputmode="numeric" required aria-describedby="shelves-error">
++            <button type="button" data-step="1"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-more"/></svg><span class="visually-hidden">One shelf more</span></button>
++          </div>
++          <p class="error" id="shelves-error"></p>
++        </div>
++      </div>
++
++      <button type="submit" class="button wide">Book firing</button>
++    </form>
++  </dialog>
++
++  <!-- Filled in when a firing is opened, emptied when it closes. -->
++  <dialog id="detail" aria-labelledby="detail-title"></dialog>
++
++  <script src="rules.js"></script>
++  <script src="drawings.js"></script>
++  <script src="app.js"></script>
++</body>
++</html>
+diff --git a/rules.js b/rules.js
+new file mode 100644
+index 0000000..bbf8a60
+--- /dev/null
++++ b/rules.js
+@@ -0,0 +1,174 @@
++/*
++ * The studio's rules and its bookings: how long firings take, when a kiln is
++ * free, what clashes with what, and where it is all kept. No page code here.
++ *
++ * A booking is { id, kiln, kind, start, loads }. `start` is a timestamp and
++ * `loads` is [{ name, shelves }], the first being whoever booked the firing.
++ */
++'use strict';
++
++const HOUR = 60 * 60 * 1000;
++const COOLING_HOURS = 12;
++const SHELVES = 4;
++const KILNS = ['Bertha', 'Pip', 'Old Smoky'];
++const FIRING_HOURS = { Bisque: 10, Glaze: 14, Luster: 8 };
++const SHORTEST_FIRING = Math.min(...Object.values(FIRING_HOURS));
++
++/* ---------- Times ---------- */
++
++const endOf = (booking) => booking.start + FIRING_HOURS[booking.kind] * HOUR;
++const freeAfter = (booking) => endOf(booking) + COOLING_HOURS * HOUR;
++
++/** Midnight at the start of the Monday of that week. */
++function startOfWeek(time) {
++  const date = new Date(time);
++  const sinceMonday = (date.getDay() + 6) % 7;
++  return new Date(date.getFullYear(), date.getMonth(), date.getDate() - sinceMonday).getTime();
++}
++
++/** Local time some days and hours on. Goes through the calendar, so clock changes are safe. */
++function shift(time, days, hours = 0) {
++  const date = new Date(time);
++  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days, hours).getTime();
++}
++
++/* ---------- Kilns ---------- */
++
++const inKiln = (bookings, kiln) =>
++  bookings.filter((booking) => booking.kiln === kiln).sort((a, b) => a.start - b.start);
++
++/** Bookings that need the kiln while `wanted` would be firing or cooling in it. */
++function clashesWith(bookings, wanted) {
++  return inKiln(bookings, wanted.kiln).filter(
++    (booking) => booking.start < freeAfter(wanted) && wanted.start < freeAfter(booking),
++  );
++}
++
++/** The earliest time from `from` that the kiln can take a firing of `hours`, cooling included. */
++function nextFree(bookings, kiln, from, hours = SHORTEST_FIRING) {
++  const needed = (hours + COOLING_HOURS) * HOUR;
++  let free = from;
++  for (const booking of inKiln(bookings, kiln)) {
++    if (booking.start - free >= needed) break;
++    free = Math.max(free, freeAfter(booking));
++  }
++  return free;
++}
++
++/** Stretches between `from` and `to` in which at least a luster could start. `until` may be null. */
++function openings(bookings, kiln, from, to) {
++  const queue = inKiln(bookings, kiln);
++  const found = [];
++  let free = nextFree(bookings, kiln, from);
++  while (free < to) {
++    const next = queue.find((booking) => booking.start >= free);
++    found.push({ from: free, until: next ? next.start : null });
++    if (!next) break;
++    free = nextFree(bookings, kiln, freeAfter(next));
++  }
++  return found;
++}
++
++/** What the kiln is doing at `now`: { state, booking, freeFrom, next }. */
++function kilnStatus(bookings, kiln, now) {
++  const queue = inKiln(bookings, kiln);
++  const booking = queue.find((item) => item.start <= now && now < freeAfter(item));
++  let state = 'idle';
++  if (booking) state = now < endOf(booking) ? 'firing' : 'cooling';
++  return {
++    state,
++    booking,
++    freeFrom: nextFree(bookings, kiln, now),
++    next: queue.find((item) => item.start > now),
++  };
++}
++
++/* ---------- Shelves ---------- */
++
++const shelvesTaken = (booking) => booking.loads.reduce((sum, load) => sum + load.shelves, 0);
++const shelvesLeft = (booking) => SHELVES - shelvesTaken(booking);
++const bookedBy = (booking) => booking.loads[0].name;
++
++/* ---------- Storage ---------- */
++
++const STORAGE_KEY = 'low-fire-kiln-board';
++
++const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
++
++const isBooking = (item) =>
++  Boolean(item) &&
++  KILNS.includes(item.kiln) &&
++  item.kind in FIRING_HOURS &&
++  Number.isFinite(item.start) &&
++  Array.isArray(item.loads) &&
++  item.loads.length > 0;
++
++// Kept as well as localStorage, so the board still works for a visit when storage is blocked.
++let memory = null;
++
++function loadBookings() {
++  try {
++    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
++    if (Array.isArray(saved)) {
++      memory = saved.filter(isBooking);
++      return memory;
++    }
++  } catch {
++    // Blocked or unreadable: fall through to what this page already knows.
++  }
++  if (!memory) saveBookings(sampleBookings(Date.now()));
++  return memory;
++}
++
++/** Returns false when the browser would not keep the bookings. */
++function saveBookings(bookings) {
++  memory = bookings;
++  try {
++    localStorage.setItem(STORAGE_KEY, JSON.stringify(bookings));
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++/**
++ * A first week to look at. It is built around `now`, so that whenever the board
++ * is first opened Bertha is firing, and it never leaves the current week.
++ */
++function sampleBookings(now) {
++  const monday = startOfWeek(now);
++  const nextMonday = shift(monday, 7);
++  const hour = new Date(now).getHours();
++  const overnight = hour < 8 || hour >= 20;
++  const today = shift(now, hour < 8 ? -1 : 0);
++
++  const make = (kiln, kind, day, startHour, ...people) => ({
++    id: newId(),
++    kiln,
++    kind,
++    start: shift(today, day, startHour),
++    loads: people.map(([name, shelves]) => ({ name, shelves })),
++  });
++
++  const firingNow = make('Bertha', 'Glaze', 0, overnight ? 19 : 7, ['Priya', 2], ['Tomasz', 1]);
++  const latestStart = nextMonday - FIRING_HOURS.Glaze * HOUR;
++  firingNow.start = Math.min(Math.max(firingNow.start, monday), latestStart);
++
++  const others = [
++    make('Bertha', 'Bisque', -4, 9, ['Hana', 4]),
++    make('Bertha', 'Bisque', -2, 8, ['Dele', 3]),
++    make('Bertha', 'Bisque', 2, 9, ['Marguerite', 2]),
++    make('Bertha', 'Glaze', 4, 7, ['Hana', 3]),
++    make('Pip', 'Luster', -3, 10, ['June', 1]),
++    overnight
++      ? make('Pip', 'Bisque', 0, 8, ['Rosa', 3], ['June', 1])
++      : make('Pip', 'Glaze', -1, 17, ['Rosa', 3], ['June', 1]),
++    make('Pip', 'Luster', 2, 10, ['Wen', 2]),
++    make('Old Smoky', 'Bisque', -4, 8, ['Tomasz', 4]),
++    make('Old Smoky', 'Glaze', -2, 18, ['Wen', 2], ['Dele', 1]),
++    make('Old Smoky', 'Glaze', 1, 18, ['June', 2]),
++    make('Old Smoky', 'Luster', 3, 9, ['Priya', 1]),
++  ].filter((booking) => booking.start >= monday && freeAfter(booking) <= nextMonday);
++
++  return [firingNow, ...others];
++}
+diff --git a/styles.css b/styles.css
+new file mode 100644
+index 0000000..0394dec
+--- /dev/null
++++ b/styles.css
+@@ -0,0 +1,1065 @@
++/*
++ * Delftware is low-fired and tin-glazed, so the board is painted like a Delft
++ * tile: cobalt on white by day, white on cobalt at night. Orange is kept for
++ * one thing only, a kiln that is hot right now.
++ */
++
++:root {
++  color-scheme: light dark;
++
++  --page: #f3f5f2;
++  --tile: #fdfdfb;
++  --band: #223a86;
++  --on-band: #ffffff;
++  --ink: #1a2c69;
++  --ink-soft: #475890;
++  --line: #27418f;
++  --rule: #c9d2e6;
++  --control: #6c7cae;
++  --wash: #c4d2ee;
++  --wash-pale: #e2e9f6;
++  --chamber: #eef2f8;
++  --cobalt: #4564b4;
++  --today: #e8edf7;
++
++  --fire: #b43a00;
++  --flame: #d9480f;
++  --ember: #f5bd97;
++  --soot: #3a1206;
++
++  --hand: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
++  --gutter: 16px;
++  --corner: 4px;
++}
++
++@media (prefers-color-scheme: dark) {
++  :root {
++    --page: #0b1230;
++    --tile: #1a2c6e;
++    --band: #14225c;
++    --on-band: #f2f5ff;
++    --ink: #eaf0ff;
++    --ink-soft: #b3c1ea;
++    --line: #dfe8ff;
++    --rule: #2a3a7a;
++    --control: #8496d4;
++    --wash: #3c57ab;
++    --wash-pale: #26397f;
++    --chamber: #111d4f;
++    --cobalt: #8fa8ee;
++    --today: #131d49;
++
++    --fire: #ffa764;
++    --flame: #ff9a4d;
++    --ember: #a5522c;
++    --soot: #2b0d04;
++  }
++}
++
++/* ---------- Ground ---------- */
++
++*,
++*::before,
++*::after {
++  box-sizing: border-box;
++}
++
++html {
++  /* Keeps focused things clear of the button fixed to the bottom on a phone. */
++  scroll-padding: 16px 0 96px;
++  -webkit-text-size-adjust: 100%;
++  text-size-adjust: 100%;
++}
++
++body {
++  margin: 0;
++  padding-bottom: 96px;
++  background: var(--page);
++  color: var(--ink);
++  font: 1rem/1.4 var(--hand);
++}
++
++h1, h2, h3, p, ul, ol, dl, dd {
++  margin: 0;
++  padding: 0;
++}
++
++ul, ol {
++  list-style: none;
++}
++
++button, input, select {
++  font: inherit;
++  color: inherit;
++}
++
++button {
++  cursor: pointer;
++  touch-action: manipulation;
++}
++
++[hidden] {
++  display: none !important;
++}
++
++:focus-visible {
++  outline: 3px solid var(--ink);
++  outline-offset: 2px;
++}
++
++.nowrap {
++  white-space: nowrap;
++}
++
++.visually-hidden {
++  position: absolute;
++  width: 1px;
++  height: 1px;
++  overflow: hidden;
++  clip-path: inset(50%);
++  white-space: nowrap;
++}
++
++/* ---------- Paint ---------- */
++
++.paints {
++  position: absolute;
++}
++
++#bisque, #luster {
++  fill: var(--cobalt);
++}
++
++#bisque .pale, #luster .pale {
++  fill: var(--wash-pale);
++}
++
++#border {
++  fill: none;
++  stroke: var(--line);
++  stroke-width: 1.5;
++  stroke-linecap: round;
++}
++
++#border .leaf {
++  fill: var(--line);
++  stroke: none;
++}
++
++.fade-from { stop-color: var(--page); stop-opacity: 0; }
++.fade-to { stop-color: var(--page); }
++
++.bisque { fill: url(#bisque); }
++.luster { fill: url(#luster); }
++.glaze { fill: var(--cobalt); }
++.cool { fill: var(--wash-pale); }
++.hot { fill: url(#flame); }
++
++.lettering {
++  display: block;
++  height: 1em;
++  overflow: visible;
++  fill: none;
++  stroke: currentColor;
++  stroke-width: 1.5;
++  stroke-linecap: round;
++  stroke-linejoin: round;
++}
++
++.tile {
++  display: block;
++  width: 100%;
++}
++
++.tile .glaze { fill: var(--tile); }
++.tile .wash { fill: var(--wash); }
++.tile .chamber { fill: var(--chamber); }
++.tile .shelves { stroke: var(--line); stroke-width: 1.4; }
++.tile .ware { fill: var(--line); }
++
++.tile .corners,
++.tile .ground,
++.tile .lines,
++.tile .heat {
++  fill: none;
++  stroke: var(--line);
++  stroke-width: 1.5;
++  stroke-linecap: round;
++  stroke-linejoin: round;
++}
++
++.tile .leaf { fill: var(--line); stroke: none; }
++.tile .lines { stroke-width: 2.2; }
++.tile .thin { stroke-width: 1.2; }
++.tile .thick { stroke-width: 3.4; opacity: 0.5; }
++.tile .heat { stroke: var(--flame); stroke-width: 2.2; }
++
++.tile.is-firing .chamber { fill: url(#glow); }
++.tile.is-cooling .chamber { fill: var(--ember); }
++.tile.is-firing .ware, .tile.is-cooling .ware { fill: var(--soot); }
++.tile.is-firing .shelves, .tile.is-cooling .shelves { stroke: var(--soot); }
++
++/* ---------- Buttons ---------- */
++
++.button {
++  min-height: 48px;
++  padding: 0 20px;
++  border: 2px solid var(--band);
++  border-radius: var(--corner);
++  background: var(--band);
++  color: var(--on-band);
++  font-weight: 650;
++}
++
++.button.quiet {
++  border-color: var(--control);
++  background: transparent;
++  color: var(--ink);
++}
++
++.button.wide {
++  width: 100%;
++}
++
++.text-button {
++  min-height: 32px;
++  padding: 0 4px;
++  border: 0;
++  background: none;
++  font-weight: 650;
++  text-decoration: underline;
++  text-underline-offset: 3px;
++}
++
++.close {
++  display: grid;
++  flex: none;
++  place-items: center;
++  width: 48px;
++  height: 48px;
++  margin: -8px -8px -8px 0;
++  padding: 0;
++  border: 0;
++  background: none;
++}
++
++.close svg,
++.step svg,
++.stepper svg {
++  width: 24px;
++  height: 24px;
++  fill: none;
++  stroke: currentColor;
++  stroke-width: 2.4;
++  stroke-linecap: round;
++  stroke-linejoin: round;
++}
++
++@media (prefers-color-scheme: dark) {
++  .button:not(.quiet) {
++    border-color: var(--ink);
++    background: var(--ink);
++    color: var(--page);
++  }
++}
++
++@media (hover: hover) {
++  .button:not(.quiet):hover { filter: brightness(1.15); }
++  .button.quiet:hover, .step:hover, .close:hover, .stepper button:hover { background: var(--wash-pale); }
++  .firing:hover, .opening button:hover { background: var(--wash-pale); }
++}
++
++/* ---------- Masthead ---------- */
++
++.masthead {
++  background: var(--band);
++  color: var(--on-band);
++}
++
++.masthead-inner {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  max-width: 1760px;
++  min-height: 60px;
++  margin: 0 auto;
++  padding: 8px var(--gutter);
++}
++
++h1 {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 4px 14px;
++  font-size: 1.75rem;
++  line-height: 1;
++}
++
++.cones {
++  width: 40px;
++  height: 30px;
++  fill: currentColor;
++}
++
++.cones .spent { fill: #ffae4a; }
++.cones .pad { fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; }
++
++.board-name {
++  opacity: 0.8;
++}
++
++.masthead .border {
++  display: block;
++  background: var(--page);
++}
++
++/* On a phone the main button sits where a thumb is. */
++.new-firing {
++  position: fixed;
++  right: var(--gutter);
++  bottom: calc(14px + env(safe-area-inset-bottom));
++  left: var(--gutter);
++  z-index: 2;
++  min-height: 56px;
++  font-size: 1.125rem;
++  /* Hides the list sliding past underneath. */
++  box-shadow: 0 24px 0 32px var(--page);
++}
++
++/* ---------- Layout ---------- */
++
++main {
++  max-width: 1760px;
++  margin: 0 auto;
++  padding: 16px var(--gutter) 0;
++}
++
++h2 {
++  font-size: 1.125rem;
++  font-weight: 700;
++  line-height: 1.25;
++}
++
++/* ---------- Right now ---------- */
++
++.kilns {
++  margin-top: 10px;
++}
++
++.kiln {
++  display: grid;
++  grid-template: "tile name book" auto "tile free free" auto "tile doing doing" 1fr / 92px 1fr auto;
++  column-gap: 14px;
++  padding: 8px 0;
++}
++
++.kiln + .kiln {
++  border-top: 1px solid var(--rule);
++}
++
++.kiln .tile { grid-area: tile; }
++.kiln h3 { grid-area: name; align-self: center; font-size: 1.75rem; }
++.kiln .free { grid-area: free; font-size: 1.1875rem; font-weight: 700; line-height: 1.25; }
++.kiln .doing { grid-area: doing; color: var(--ink-soft); font-size: 0.9375rem; line-height: 1.3; }
++.kiln .button { grid-area: book; min-height: 44px; padding: 0 16px; }
++
++.kiln.is-firing strong,
++.kiln.is-cooling strong {
++  color: var(--fire);
++}
++
++/* ---------- Week ---------- */
++
++.week {
++  margin-top: 20px;
++}
++
++.week-nav {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++}
++
++/* On a phone the arrows either side of the dates say it; the names stay for screen readers. */
++@media (max-width: 599px) {
++  .step-name {
++    position: absolute;
++    width: 1px;
++    height: 1px;
++    overflow: hidden;
++    clip-path: inset(50%);
++  }
++}
++
++.week-name {
++  text-align: center;
++}
++
++/* The same height as the button that replaces it, so the arrows stay put. */
++.week-name p {
++  color: var(--ink-soft);
++  line-height: 32px;
++}
++
++.step {
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  gap: 8px;
++  min-width: 56px;
++  min-height: 48px;
++  padding: 0 12px;
++  border: 2px solid var(--control);
++  border-radius: var(--corner);
++  background: none;
++  font-weight: 650;
++}
++
++.days {
++  display: none;
++}
++
++.lane {
++  margin-top: 24px;
++}
++
++.lane h3 {
++  font-size: 1.5rem;
++}
++
++.week {
++  --spill: 0px;
++}
++
++.track {
++  --base: 58px;
++  --rise: 50px;
++}
++
++.chart {
++  display: block;
++  width: 100%;
++  height: 64px;
++}
++
++.today { fill: var(--today); }
++.day-line { stroke: var(--rule); }
++.base { stroke: var(--line); stroke-width: 2; }
++.now-line { stroke: var(--ink); stroke-width: 2; }
++.now-dot { fill: var(--ink); stroke: var(--page); stroke-width: 2; }
++.edge { fill: none; stroke: var(--line); stroke-width: 2; stroke-linejoin: round; }
++.fade { fill: url(#fade-out); }
++
++.hump.is-firing .heat { fill: url(#flame); }
++.hump.is-cooling .cool { fill: var(--ember); }
++.hump.is-firing .edge { stroke: var(--flame); }
++
++.letters {
++  display: grid;
++  grid-template-columns: repeat(7, 1fr);
++  color: var(--ink-soft);
++  font-size: 0.8125rem;
++  text-align: center;
++}
++
++.slots {
++  margin-top: 4px;
++}
++
++.slot {
++  border-top: 1px solid var(--rule);
++}
++
++.slot > p,
++.slot.empty {
++  padding: 12px 0;
++  color: var(--ink-soft);
++}
++
++.firing {
++  display: grid;
++  grid-template: "swatch kind who taken" auto "swatch when when when" auto / 20px auto 1fr auto;
++  align-items: center;
++  column-gap: 12px;
++  width: 100%;
++  min-height: 64px;
++  padding: 8px 0;
++  border: 0;
++  background: none;
++  text-align: left;
++}
++
++.swatch {
++  grid-area: swatch;
++  width: 20px;
++  height: 36px;
++}
++
++.firing .kind { grid-area: kind; font-weight: 700; }
++.firing .kind em { color: var(--fire); font-style: normal; }
++.firing .when { grid-area: when; }
++.firing .who { grid-area: who; overflow: hidden; margin-left: -4px; text-overflow: ellipsis; white-space: nowrap; }
++
++.taken {
++  grid-area: taken;
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  white-space: nowrap;
++}
++
++.glyph {
++  width: 22px;
++  height: 21px;
++  fill: var(--line);
++}
++
++.glyph .open { opacity: 0.55; }
++
++.opening button {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 12px;
++  width: 100%;
++  min-height: 52px;
++  padding: 6px 0;
++  border: 0;
++  background: none;
++  text-align: left;
++}
++
++.open-action {
++  font-weight: 650;
++  text-decoration: underline;
++  text-underline-offset: 3px;
++}
++
++/* ---------- Key ---------- */
++
++.key {
++  margin-top: 32px;
++  padding-top: 16px;
++  border-top: 1px solid var(--rule);
++  color: var(--ink-soft);
++  font-size: 0.9375rem;
++}
++
++.key ul {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px 20px;
++  margin-top: 10px;
++}
++
++.key li {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++}
++
++.key svg {
++  width: 24px;
++  height: 18px;
++}
++
++/* ---------- Dialogs ---------- */
++
++dialog {
++  width: 100%;
++  max-width: none;
++  max-height: 94vh;
++  max-height: 94dvh;
++  margin: auto 0 0;
++  padding: 0;
++  overflow: auto;
++  overscroll-behavior: contain;
++  border: 0;
++  border-top: 3px solid var(--line);
++  background: var(--page);
++  color: var(--ink);
++}
++
++dialog::backdrop {
++  background: rgb(10 18 50 / 55%);
++}
++
++.sheet {
++  display: grid;
++  gap: 16px;
++  padding: 18px var(--gutter) calc(18px + env(safe-area-inset-bottom));
++}
++
++.sheet-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++}
++
++.sheet h2 {
++  font-size: 1.375rem;
++}
++
++.with-tile {
++  display: grid;
++  grid-template-columns: 124px 1fr;
++  align-items: center;
++  gap: 16px;
++}
++
++.fields,
++.field {
++  display: grid;
++  gap: 4px;
++  min-width: 0;
++}
++
++.fields {
++  gap: 10px;
++}
++
++.pair {
++  display: grid;
++  grid-template-columns: 1fr 164px;
++  gap: 16px;
++}
++
++label {
++  font-weight: 650;
++}
++
++input,
++select {
++  width: 100%;
++  min-width: 0;
++  height: 48px;
++  margin: 0;
++  padding: 0 12px;
++  border: 2px solid var(--control);
++  border-radius: var(--corner);
++  background: var(--tile);
++  font-size: 1rem;
++}
++
++[aria-invalid="true"] {
++  border-color: var(--fire);
++}
++
++.stepper {
++  display: grid;
++  grid-template-columns: 48px 1fr 48px;
++}
++
++.stepper input {
++  padding: 0;
++  border-radius: 0;
++  text-align: center;
++  appearance: textfield;
++}
++
++.stepper input::-webkit-inner-spin-button {
++  appearance: none;
++}
++
++.stepper button {
++  display: grid;
++  place-items: center;
++  padding: 0;
++  border: 2px solid var(--control);
++  background: none;
++}
++
++.stepper button:first-child { border-right: 0; border-radius: var(--corner) 0 0 var(--corner); }
++.stepper button:last-child { border-left: 0; border-radius: 0 var(--corner) var(--corner) 0; }
++.stepper button:focus-visible, .stepper input:focus-visible { z-index: 1; }
++
++.error:empty,
++.plan:empty {
++  display: none;
++}
++
++.error {
++  color: var(--fire);
++  font-weight: 650;
++}
++
++.clash {
++  margin-top: 4px;
++  padding: 10px 12px;
++  border: 2px solid var(--fire);
++  border-radius: var(--corner);
++  color: var(--ink);
++  font-weight: 400;
++}
++
++.clash:not(:has(p)) {
++  padding: 0;
++  border: 0;
++  color: var(--fire);
++  font-weight: 650;
++}
++
++.clash p + p {
++  margin-top: 4px;
++}
++
++.plan,
++.hint {
++  color: var(--ink-soft);
++}
++
++.suggestion {
++  justify-self: start;
++  margin-top: 4px;
++}
++
++.sheet h3 {
++  font-size: 1rem;
++}
++
++.sheet dl {
++  display: grid;
++  gap: 6px;
++}
++
++.sheet dt {
++  color: var(--ink-soft);
++  font-size: 0.9375rem;
++  line-height: 1.2;
++}
++
++.sheet dd {
++  font-weight: 650;
++}
++
++.loads {
++  margin-top: -8px;
++}
++
++.loads li {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  min-height: 44px;
++  border-bottom: 1px solid var(--rule);
++}
++
++.loads span,
++.firing .who {
++  overflow-wrap: anywhere;
++}
++
++.add,
++.cancel {
++  display: grid;
++  gap: 10px;
++}
++
++/* ---------- Notice ---------- */
++
++.notice {
++  position: fixed;
++  right: var(--gutter);
++  bottom: calc(84px + env(safe-area-inset-bottom));
++  left: var(--gutter);
++  z-index: 3;
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  padding: 12px 16px;
++  border-radius: var(--corner);
++  background: var(--ink);
++  color: var(--page);
++}
++
++.notice p {
++  flex: 1;
++}
++
++.notice .close {
++  margin: -8px -8px -8px -8px;
++}
++
++.notice :focus-visible {
++  outline-color: var(--page);
++  outline-offset: -2px;
++}
++
++.notice .close:hover {
++  background: none;
++}
++
++/* ---------- Movement ---------- */
++
++@media (prefers-reduced-motion: no-preference) {
++  .tile.is-firing .heat {
++    animation: rise 1.5s ease-out 2;
++  }
++
++  dialog[open] {
++    animation: arrive 0.18s ease-out;
++  }
++
++  @keyframes rise {
++    from { opacity: 0; transform: translateY(5px); }
++  }
++
++  @keyframes arrive {
++    from { opacity: 0; transform: translateY(24px); }
++  }
++}
++
++/* ---------- Three across: tablets and small windows ---------- */
++
++@media (min-width: 720px) {
++  :root {
++    --gutter: 24px;
++  }
++
++  html {
++    scroll-padding: 16px 0;
++  }
++
++  body {
++    padding-bottom: 32px;
++  }
++
++  .new-firing {
++    position: static;
++    min-height: 48px;
++    border-color: var(--on-band);
++    background: var(--on-band);
++    box-shadow: none;
++    color: var(--band);
++    font-size: 1rem;
++  }
++
++  .masthead :focus-visible {
++    outline-color: var(--on-band);
++  }
++
++  .kilns,
++  .lanes {
++    display: grid;
++    grid-template-columns: repeat(3, minmax(0, 1fr));
++    column-gap: 28px;
++  }
++
++  .kiln {
++    grid-template: "tile tile" auto "name book" auto "free free" auto "doing doing" 1fr / 1fr auto;
++    row-gap: 6px;
++  }
++
++  .kiln + .kiln {
++    border-top: 0;
++  }
++
++  .kiln .tile {
++    max-width: 180px;
++  }
++
++  dialog {
++    width: 480px;
++    margin: auto;
++    border: 3px solid var(--line);
++    border-radius: var(--corner);
++  }
++
++  .notice {
++    right: auto;
++    bottom: 24px;
++    max-width: 560px;
++  }
++}
++
++/* Three narrow columns: the shelves take a line of their own, so names have room. */
++@media (min-width: 720px) and (max-width: 1023px) {
++  .firing {
++    grid-template: "swatch kind who" auto "swatch when when" auto "swatch taken taken" auto / 20px auto 1fr;
++    row-gap: 2px;
++  }
++
++  .swatch {
++    height: 60px;
++  }
++}
++
++/* ---------- The whole board: each kiln is a row, the week runs across ---------- */
++
++@media (min-width: 1240px) {
++  :root {
++    --gutter: 32px;
++  }
++
++  main {
++    display: grid;
++    grid-template-columns: 356px minmax(0, 1fr);
++    grid-template-rows: auto auto repeat(3, minmax(200px, auto)) auto;
++    column-gap: 28px;
++    padding-top: 14px;
++  }
++
++  .now,
++  .week,
++  .kilns,
++  .lanes {
++    display: grid;
++    grid-template-columns: minmax(0, 1fr);
++    grid-template-rows: subgrid;
++    margin: 0;
++  }
++
++  .now { grid-area: 1 / 1 / 6 / 2; }
++  .week { grid-area: 1 / 2 / 6 / 3; }
++  .week.spills { --spill: 88px; }
++  .kilns, .lanes { grid-row: 3 / 6; }
++  .key { grid-column: 1 / -1; margin-top: 20px; padding-top: 12px; }
++
++  .now h2 {
++    grid-row: 2;
++    align-self: end;
++    padding-bottom: 8px;
++  }
++
++  .kiln {
++    grid-template: "tile name" auto "tile free" auto "tile doing" 1fr "tile book" auto / 144px 1fr;
++    align-items: start;
++    gap: 4px 18px;
++    padding: 14px 0;
++    border-top: 1px solid var(--rule);
++  }
++
++  .kiln + .kiln {
++    border-top: 1px solid var(--rule);
++  }
++
++  .kiln h3 { font-size: 2rem; }
++  .kiln .tile { align-self: center; }
++  .kiln .button { justify-self: start; min-height: 40px; }
++
++  .week h2 {
++    font-size: 1.375rem;
++  }
++
++  .days {
++    display: grid;
++    grid-template-columns: repeat(7, 1fr);
++    margin: 8px var(--spill) 0 0;
++  }
++
++  .days span {
++    padding: 6px 8px;
++    color: var(--ink-soft);
++  }
++
++  .days b {
++    color: var(--ink);
++  }
++
++  .days .is-today {
++    background: var(--today);
++    color: var(--ink);
++  }
++
++  .lane {
++    margin: 0;
++    border-top: 1px solid var(--rule);
++  }
++
++  .letters,
++  .swatch {
++    display: none;
++  }
++
++  /* The row is already named on its left, so here the name is for screen readers. */
++  .lane h3 {
++    position: absolute;
++    width: 1px;
++    height: 1px;
++    overflow: hidden;
++    clip-path: inset(50%);
++  }
++
++  .track {
++    --base: 90px;
++    --rise: 74px;
++    position: relative;
++    height: 100%;
++  }
++
++  .chart {
++    position: absolute;
++    inset: 0;
++    height: 100%;
++  }
++
++  .slots {
++    position: static;
++    margin: 0;
++  }
++
++  .slot {
++    position: absolute;
++    top: 0;
++    bottom: 0;
++    left: calc((100% - var(--spill)) * var(--at));
++    width: calc((100% - var(--spill)) * var(--span));
++    max-width: calc(100% - (100% - var(--spill)) * var(--at));
++    border: 0;
++    font-size: 0.9375rem;
++  }
++
++  .spills .slot:last-child {
++    min-width: 88px;
++  }
++
++  .slot.empty {
++    left: 0;
++    padding: 97px 3px 0;
++    white-space: nowrap;
++  }
++
++  .firing,
++  .opening button {
++    display: flex;
++    flex-direction: column;
++    align-items: flex-start;
++    justify-content: flex-start;
++    gap: 0;
++    height: 100%;
++    padding: 97px 4px 8px 3px;
++    line-height: 1.3;
++  }
++
++  .firing > * {
++    flex: none;
++  }
++
++  /* Keeps the lane below from painting over the focus ring. */
++  .lane:focus-within {
++    position: relative;
++    z-index: 1;
++  }
++
++  .firing .who {
++    max-width: 100%;
++    margin: 0;
++  }
++
++  /* The curve shows the cooling left over from last week, and "Free from" says when it ends. */
++  .still-cooling p,
++  .day,
++  .opening .until {
++    position: absolute;
++    width: 1px;
++    height: 1px;
++    overflow: hidden;
++    clip-path: inset(50%);
++  }
++
++  .firing:hover,
++  .opening button:hover {
++    background: color-mix(in srgb, var(--cobalt) 14%, transparent);
++  }
++}
+diff --git a/tests/board.test.js b/tests/board.test.js
+new file mode 100644
+index 0000000..baeb9c6
+--- /dev/null
++++ b/tests/board.test.js
+@@ -0,0 +1,285 @@
++/*
++ * Uses the board the way a member would, in Chromium.
++ * Playwright is expected to be installed globally. Run from the repo root:
++ *   NODE_PATH=$(npm root -g) node --test
++ */
++'use strict';
++
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const http = require('node:http');
++const path = require('node:path');
++const { after, before, beforeEach, afterEach, test } = require('node:test');
++const { chromium } = require('playwright');
++
++const ROOT = path.join(__dirname, '..');
++const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript' };
++const WEDNESDAY = '2026-12-23T16:30:00';
++
++let server;
++let browser;
++let page;
++let problems;
++
++before(async () => {
++  server = http.createServer((request, response) => {
++    const file = path.join(ROOT, request.url === '/' ? 'index.html' : request.url);
++    fs.readFile(file, (error, body) => {
++      response.writeHead(error ? 404 : 200, { 'content-type': TYPES[path.extname(file)] ?? 'text/plain' });
++      response.end(error ? '' : body);
++    });
++  });
++  await new Promise((resolve) => server.listen(0, resolve));
++  browser = await chromium.launch();
++});
++
++after(async () => {
++  await browser.close();
++  server.close();
++});
++
++beforeEach(() => open());
++afterEach(async () => {
++  await page.context().close();
++  assert.deepEqual(problems, []);
++});
++
++/** Opens a fresh board at a given moment. Pass bookings to start from those, not the samples. */
++async function open({ now = WEDNESDAY, bookings, ...options } = {}) {
++  await page?.context().close();
++  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 390, height: 844 }, ...options });
++  context.setDefaultTimeout(5000);
++  page = await context.newPage();
++  problems = [];
++  page.on('pageerror', (error) => problems.push(error.message));
++  page.on('console', (message) => message.type() === 'error' && problems.push(message.text()));
++  page.on('request', (request) => {
++    if (!request.url().startsWith(home()) && !request.url().startsWith('data:')) problems.push(request.url());
++  });
++  await page.clock.setFixedTime(new Date(now));
++  if (bookings) {
++    await page.addInitScript((saved) => {
++      if (!localStorage.length) localStorage.setItem('low-fire-kiln-board', JSON.stringify(saved));
++    }, bookings);
++  }
++  await page.goto(home());
++}
++
++const home = () => `http://localhost:${server.address().port}/`;
++const button = (name) => page.getByRole('button', { name, exact: true });
++const lane = (kiln) => page.locator('.lane').filter({ has: page.getByRole('heading', { name: kiln }) });
++const firings = (kiln) => lane(kiln).locator('.firing');
++const field = (label) => page.locator('#booking').getByLabel(label, { exact: true });
++const clash = () => page.locator('#starts-error');
++
++async function book({ kiln, firing, starts, name, shelves }) {
++  await button('New firing').click();
++  await field('Kiln').selectOption(kiln);
++  await field('Firing').selectOption(firing);
++  await field('Starts').fill(starts);
++  await field('Name').fill(name);
++  await field('Shelves').fill(String(shelves));
++  await button('Book firing').click();
++}
++
++const EMPTY = { bookings: [] };
++const bisque = { kiln: 'Bertha', firing: 'Bisque', starts: '2026-12-24T08:00', name: 'Ana', shelves: 2 };
++
++test('the samples fill the current week only, whenever the board is first opened', async () => {
++  for (const now of ['2026-12-21T00:10', '2026-12-21T09:00', WEDNESDAY, '2026-12-26T03:00', '2026-12-27T12:00', '2026-12-27T22:00']) {
++    await open({ now });
++    assert.match(await page.locator('.kiln').first().innerText(), /Firing Priya's glaze/, now);
++    assert.ok((await page.locator('.firing').count()) >= 4, now);
++    await button('Next week').click();
++    assert.equal(await page.locator('.firing').count(), 0, now);
++    await button('Previous week').click();
++    await button('Previous week').click();
++    assert.equal(await page.locator('.firing').count(), 0, now);
++  }
++});
++
++test('a booking shows its kind, times, name and shelves, and survives a reload', async () => {
++  await open(EMPTY);
++  await book(bisque);
++  await page.reload();
++  const text = (await firings('Bertha').innerText()).replace(/\s+/g, ' ');
++  for (const part of ['Bisque', 'Thu 8 am', '6 pm', 'Ana', '2 of 4']) assert.ok(text.includes(part), `${part} in ${text}`);
++});
++
++test('every field is required', async () => {
++  await open(EMPTY);
++  await button('New firing').click();
++  await button('Book firing').click();
++  for (const label of ['Kiln', 'Firing', 'Starts', 'Name', 'Shelves']) {
++    assert.equal(await field(label).getAttribute('aria-invalid'), 'true', label);
++  }
++  await field('Shelves').fill('5');
++  assert.equal(await page.locator('#starts-error').innerText(), 'Enter a start date and time.');
++  await button('Book firing').click();
++  assert.equal(await field('Shelves').getAttribute('aria-invalid'), 'true');
++  assert.equal(await page.locator('.firing').count(), 0);
++});
++
++test('a clash names the firing in the way and when the kiln is free', async () => {
++  await open(EMPTY);
++  await book(bisque);
++  // Ana's bisque ends 6 pm Thursday and the kiln is cool at 6 am Friday.
++  await book({ ...bisque, firing: 'Luster', name: 'Ben', starts: '2026-12-25T05:59' });
++  assert.match(await clash().innerText(), /Ana's bisque firing is in the way/);
++  assert.match(await clash().innerText(), /free for a luster firing from 6\sam Fri, Dec 25/);
++  assert.equal(await firings('Bertha').count(), 1);
++
++  await button('Use 6 am Fri, Dec 25').click();
++  await button('Book firing').click();
++  assert.equal(await firings('Bertha').count(), 2);
++});
++
++test('the new firing has to be cool before the next one starts', async () => {
++  await open(EMPTY);
++  await book(bisque);
++  // A luster needs 20 hours, so noon the day before is the last start that fits.
++  await book({ ...bisque, firing: 'Luster', name: 'Ben', starts: '2026-12-23T12:01' });
++  assert.match(await clash().innerText(), /Ana's bisque firing is in the way/);
++  await field('Starts').fill('2026-12-23T12:00');
++  assert.equal(await clash().innerText(), '');
++  await button('Book firing').click();
++  assert.equal(await firings('Bertha').count(), 2);
++});
++
++test('the free time offered skips a gap that is too short', async () => {
++  await open(EMPTY);
++  await book(bisque);
++  await book({ ...bisque, name: 'Ben', starts: '2026-12-26T03:00' });
++  // Friday 6 am to Saturday 3 am takes a luster, but not a glaze.
++  await book({ ...bisque, firing: 'Glaze', name: 'Cy', starts: '2026-12-24T12:00' });
++  assert.match(await clash().innerText(), /free for a glaze firing from 1\sam Sun, Dec 27/);
++});
++
++test('the same time in another kiln is fine', async () => {
++  await open(EMPTY);
++  await book(bisque);
++  await book({ ...bisque, kiln: 'Pip', name: 'Ben' });
++  assert.equal(await firings('Pip').count(), 1);
++});
++
++test('a firing over Sunday midnight is in both weeks', async () => {
++  await open(EMPTY);
++  await book({ ...bisque, starts: '2026-12-27T20:00' });
++  assert.equal(await firings('Bertha').count(), 1);
++  await button('Next week').click();
++  assert.equal(await firings('Bertha').count(), 1);
++  await button('Next week').click();
++  assert.equal(await firings('Bertha').count(), 0);
++});
++
++test('a firing done by Sunday midnight leaves only its cooling in the next week', async () => {
++  await open(EMPTY);
++  await book({ ...bisque, starts: '2026-12-27T14:00' });
++  await button('Next week').click();
++  assert.equal(await firings('Bertha').count(), 0);
++  assert.match(await lane('Bertha').innerText(), /Cooling until Mon 12\spm/);
++});
++
++test('a board left open over Sunday night moves on to the new week', async () => {
++  await open({ now: '2026-12-27T23:59:50' });
++  await page.clock.setFixedTime(new Date('2026-12-28T00:00:10'));
++  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
++  assert.match(await page.locator('#week-title').innerText(), /Dec 28/);
++});
++
++test('weeks stay Monday to Sunday across a clock change', async () => {
++  await open({ now: '2026-10-28T12:00:00Z', timezoneId: 'America/New_York', bookings: [] });
++  await button('Next week').click();
++  assert.equal(await page.locator('#week-title').innerText(), 'Nov 2 \u2013 8');
++  // The clocks go back in the small hours of Sunday, so ten hours from 8 pm Saturday is 5 am.
++  await book({ ...bisque, starts: '2026-10-31T20:00' });
++  assert.match(await firings('Bertha').innerText(), /Sat 8\spm.*Sun 5\sam/s);
++});
++
++test('another tab sees a booking without a reload', async () => {
++  await open(EMPTY);
++  const other = await page.context().newPage();
++  await other.goto(home());
++  await book(bisque);
++  await other.locator('.firing').waitFor();
++  assert.match(await other.locator('.firing').innerText(), /Ana/);
++});
++
++test('someone else can add shelves until the firing is full', async () => {
++  await open(EMPTY);
++  await book(bisque);
++  await firings('Bertha').click();
++  const dialog = page.locator('#detail');
++  await dialog.getByLabel('Your name').fill('Ben');
++  await dialog.getByLabel('Shelves, 2 left').fill('3');
++  await button('Add shelves').click();
++  assert.match(await dialog.getByRole('alert').innerText(), /1 to 2/);
++  await dialog.getByLabel('Shelves, 2 left').fill('2');
++  await button('Add shelves').click();
++  await page.reload();
++  assert.match(await firings('Bertha').innerText(), /4 of 4/);
++  await firings('Bertha').click();
++  assert.equal(await button('Add shelves').count(), 0);
++  assert.match(await dialog.innerText(), /This firing is full/);
++});
++
++test('a booking can be cancelled, and the cancelling undone', async () => {
++  await open(EMPTY);
++  await book(bisque);
++  await firings('Bertha').click();
++  await button('Cancel booking').click();
++  assert.equal(await page.locator('.firing').count(), 0);
++  await button('Undo').click();
++  assert.equal(await page.locator('.firing').count(), 1);
++  await firings('Bertha').click();
++  await button('Cancel booking').click();
++  await page.reload();
++  assert.equal(await page.locator('.firing').count(), 0);
++});
++
++test('names are shown as typed, never run as markup', async () => {
++  await open(EMPTY);
++  const name = '<img src=x onerror=alert(1)>';
++  await book({ ...bisque, name });
++  assert.ok((await firings('Bertha').innerText()).includes(name));
++  await firings('Bertha').click();
++  assert.equal(await page.locator('main img, dialog img').count(), 0);
++});
++
++test('it works from the keyboard, and focus comes back to the firing', async () => {
++  await open(EMPTY);
++  await button('New firing').focus();
++  await page.keyboard.press('Enter');
++  await page.keyboard.type('Pip');
++  await page.keyboard.press('Tab');
++  await page.keyboard.type('Luster');
++  await page.keyboard.press('Tab');
++  await field('Starts').fill('2026-12-24T08:00');
++  await field('Name').focus();
++  await page.keyboard.type('Ana');
++  await field('Shelves').focus();
++  await page.keyboard.type('1');
++  await page.keyboard.press('Enter');
++  assert.equal(await page.evaluate(() => document.activeElement.className), 'firing');
++  await page.keyboard.press('Enter');
++  assert.ok(await page.locator('#detail').isVisible());
++  await page.keyboard.press('Escape');
++  assert.equal(await page.evaluate(() => document.activeElement.className), 'firing');
++});
++
++test('on the wide board a click in a free stretch offers that hour', async () => {
++  await open({ ...EMPTY, viewport: { width: 1440, height: 900 } });
++  await button('Next week').click();
++  const box = await lane('Pip').locator('.track').boundingBox();
++  await page.mouse.click(box.x + (box.width * 4.51) / 7, box.y + 40); // just past noon on Friday
++  assert.equal(await field('Kiln').inputValue(), 'Pip');
++  assert.equal(await field('Starts').inputValue(), '2027-01-01T12:00');
++});
++
++test('nothing overflows sideways from 360px to a large screen', async () => {
++  for (const width of [360, 414, 600, 719, 720, 1024, 1239, 1240, 1920, 2560]) {
++    await open({ viewport: { width, height: 800 } });
++    const spare = await page.evaluate(() => document.documentElement.clientWidth - document.documentElement.scrollWidth);
++    assert.equal(spare, 0, `${width}px`);
++  }
++});
