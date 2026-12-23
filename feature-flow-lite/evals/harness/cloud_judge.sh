@@ -40,6 +40,10 @@ for diff in sorted(pack.glob("*.diff")):
     rep.mkdir(parents=True, exist_ok=True)
     if sid == "blog-redesign":
         shoot(ws, (rep / "shots").resolve())
+    if sid == "kiln-board":
+        subprocess.run(["node", "hidden/kiln-board/app.js", "shots", str(rep / "shots"), str(ws)], check=True)
+        if len(list((rep / "shots").glob("*.png"))) < 9:  # 15 when the form can be opened and refuses an overlap
+            raise SystemExit(f"screenshots missing for {ws}")
     shutil.copy(diff.with_suffix(".audit.json"), rep / "audit.json")
     (rep / "grading.json").write_text(json.dumps({"metrics": {"cost_usd": 0}, "summary": {"outcome_pass_rate": 0}}))
     (rep / "meta.json").write_text(json.dumps({"scenario": sid, "arm": diff.stem, "rep": 1, "workspace": str(ws)}))

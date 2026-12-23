@@ -48,7 +48,7 @@ VISUAL = """
 THIS TASK IS ABOUT HOW THE RESULT LOOKS. Each build's screenshots are in <letter>-shots/ beside its folder, named page-size-theme, taken the same way for every build{before}. Open every build's screenshots with Read before you score, and compare the same page across builds. Judge design as an experienced designer would: typography, spacing, colour, hierarchy, character, how well it suits {subject}, how finished every page is in both themes and on a phone. Mark down what looks generic, crowded, broken or unreadable. In this task weigh design most, then whether everything still works, then the code. Add two fields to every entry of the ranking, both 1-10: "design" for the look alone and "engineering" for the rest; "score" is your overall verdict."""
 
 
-LEFT_OUT = "toolchain output and virtualenvs were left out, so rebuild or `uv sync --frozen` first"
+LEFT_OUT = "toolchain output and virtualenvs were left out, so rebuild or `uv sync` (with `--frozen` if there is a uv.lock) first"
 INSTALLED = ("dependencies are installed, so don't reinstall; each build is over 1 GB, so copy it with `cp -cR` on macOS or "
              "`cp -a --reflink=auto` on Linux, and run one type check at a time")
 
