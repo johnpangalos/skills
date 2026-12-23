@@ -25,6 +25,12 @@ P
 )
 echo "smoke: $smoke"; [ "$smoke" = ok ] || exit 3
 
+if [ "$scenario" = just-dotenv-attribute ]; then
+  # just's own tests need both, and a cloud session sets neither; the path must have no ".." in it
+  export USER=${USER:-$(id -un)} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-$HOME/.cache/ff-evals/run}
+  mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+fi
+
 if [[ "$scenario" = comp0-* ]]; then
   # comp0's Playwright wants Chromium build 1255 (1258 at the pickers' commit); point both at the build the container has
   alias=$HOME/.cache/ff-evals/pw-browsers; mkdir -p "$alias"

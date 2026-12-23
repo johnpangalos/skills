@@ -7,6 +7,11 @@ cd "$(dirname "$0")"
 round=$1 judges=$2 pack=$PWD/cloud-judge/$1 out=results/judge-$1 model=claude-opus-5-6
 scenario=$(cat "$pack/scenario.txt")
 export NODE_PATH=${NODE_PATH:-/opt/node22/lib/node_modules} VITEST_MAX_WORKERS=2 ASTRO_TELEMETRY_DISABLED=1
+if [ "$scenario" = just-dotenv-attribute ]; then
+  # just's own tests need both, and a cloud session sets neither; the path must have no ".." in it
+  export USER=${USER:-$(id -un)} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-$HOME/.cache/ff-evals/run}
+  mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+fi
 if [[ "$scenario" = comp0-* ]]; then
   alias=$HOME/.cache/ff-evals/pw-browsers; mkdir -p "$alias"
   for n in chromium chromium_headless_shell; do
