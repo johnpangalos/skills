@@ -16,6 +16,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 
 ### The short version
 
+- **On Opus 5.6 the skill no longer has a clear edge** ([section 22](#22-opus-56-and-sonnet-56-with-and-without-the-skill)). Over 35 builds per setup on seven tasks it scored 8.16 blind against 7.93 for bare Opus 5.6 at medium (p = 0.08) for 50% more money, and bare Opus at `xhigh` scored 8.17. Suggested default: bare Opus 5.6 at medium, `xhigh` for larger changes. The skill does help Sonnet 5.6, but bare Opus 5.6 beats that too. The findings below are from older models.
 - **The orchestrator is the product.** Opus writing the acceptance criteria is what earns the score. Swapping the subagents from Haiku to Sonnet or Opus didn't move it, and Opus agents doubled the cost.
 - **What shipped, and why:**
   - Haiku agents.
@@ -54,6 +55,7 @@ A summary of every eval run on feature-flow-lite and its Figma offshoots so far 
 | Check queue | Background checks queued for one low-priority, one-thread worker that agents can preempt | On react-aria, same load: panel + queued mod 25.2 min, panel alone 27.9 min; both pass everything and the audit would merge both (against 51–64 min for the unqueued mod). Also fixed two base-check bugs. | Keep (1 build per arm) |
 | Heavy limiter | The queued mod with heavy-limiter (one machine-wide pool of cores and memory), on the final code, the macOS port included | One react-aria build alone: 30.2 min, every outcome check and the probe pass; the audit wanted two new eslint nesting warnings fixed. Base checks, agents' checks and queued checks all ran through the pool; nothing waited. | Works end to end (1 build) |
 | Panel repeats | Do the panel's time and quality hold over more builds? | Quality held: all 4 new builds pass every outcome check, and the audit would merge all 4. Time didn't: chi-etag took 25.4 and 37.0 min against 18.8, because fix rounds vary from 1 to 4. | Panel kept; time is 19–37 min, not 20 |
+| Opus 5.6 | Is skill 0.7 still worth using on Opus 5.6 and Sonnet 5.6? | Opus: 8.16 against 7.93 bare (p = 0.08) for 50% more money, and level with bare `xhigh`. Sonnet: 7.18 against 6.73 bare (p = 0.006), still below bare Opus. | No version change; not the default on Opus 5.6 |
 
 ### Earlier rounds (1–5)
 
@@ -83,6 +85,8 @@ Round 4 is the only early round run on the released skill and this harness. Its 
 | `website-trails` | A hiking-club site, held out from all tuning |
 | `figma-button`, `figma-tabs` | Build from a saved Figma export, measured against its exact values |
 | `risky-auth`, `risky-refunds`, `risky-inventory` | Auth tokens, refunds with idempotency keys, and stock reservations under threads, on the shop package |
+| `rac-shadow-hide` | TypeScript: shadow DOM support for `ariaHideOutside` in React Aria (section 12 on) |
+| `comp0-autofocus` | TypeScript: React's `autoFocus` inside every overlay of the comp0 component library (section 22) |
 
 The first six are "the benchmark" below.
 
@@ -582,8 +586,64 @@ What to take from it:
 
 On chi-etag that is about $3.00 a build against $6.68–7.67 for the Opus panel (55–60% less) and about 20 minutes against 31–40; on rac-shadow-hide about $3.94 against $6.21 for shipped 0.3 and $4.88–5.98 for the Opus panel (25–35% less), in about the same 26 minutes. It's 3 builds on one task and 2 on the other: repeat the combo at 5+ builds per task before reading a quality difference into it.
 
+### 22. Opus 5.6 and Sonnet 5.6, with and without the skill
+
+The question was whether skill 0.7 is still worth using now that Opus 5.6 is out. Five setups built seven tasks five times each, 175 builds: Opus 5.6 with the skill, bare at medium and bare at `xhigh`, and Sonnet 5.6 with the skill and bare. The tasks are the five small ones from the last round, `rac-shadow-hide` and the new `comp0-autofocus`. Every build was checked, audited by a fresh reviewer ("would you merge this?") and scored blind by two judges who ranked all of a task's builds on one scale. Another 5 builds of the small tasks used Opus 5.5 with the skill as a control. Summary page (private to its owner until shared): https://claude.ai/artifact/EXPfswKsFyfFQcVR8pR33u
+
+| Setup | Blind score | Passed every check | Would merge | Must-fix items | Cost per build |
+|---|---|---|---|---|---|
+| Opus 5.6, skill | 8.16 | 32/35 | 31/35 | 6 | $1.29 |
+| Opus 5.6, bare `xhigh` | 8.17 | 29/35 | 33/35 | 2 | $1.70 |
+| Opus 5.6, bare medium | 7.93 | 30/35 | 26/35 | 9 | $0.86 |
+| Sonnet 5.6, skill | 7.18 | 31/35 | 22/35 | 20 | $0.57 |
+| Sonnet 5.6, bare | 6.73 | 26/35 | 19/35 | 26 | $0.36 |
+
+Blind scores are the mean of the seven task means. "Would merge" and "must-fix" are corrected for one thing the auditors missed, described under comp0; the auditors' own counts were 28 and 7 for bare medium, 20 and 25 for bare Sonnet, and 18 must-fix items for Sonnet with the skill.
+
+| Comparison (blind score) | All seven tasks | Small tasks | React Aria | comp0 |
+|---|---|---|---|---|
+| Opus skill − bare medium | +0.23 (p = 0.076) | +0.25 (p = 0.085) | +0.48 (p = 0.43) | −0.11 (p = 0.74) |
+| Opus skill − bare `xhigh` | −0.02 (p = 0.91) | +0.12 (p = 0.39) | +0.07 (p = 0.77) | −0.80 (p = 0.085) |
+| Opus `xhigh` − bare medium | +0.25 (p = 0.042) | +0.13 (p = 0.31) | +0.41 (p = 0.46) | +0.69 (p = 0.10) |
+| Sonnet skill − bare Sonnet | +0.45 (p = 0.006) | +0.52 (p = 0.002) | −0.01 (p = 1.0) | +0.53 (p = 0.19) |
+| Bare Opus medium − Sonnet skill | +0.74 (p < 0.001) | +0.45 (p = 0.003) | +1.32 (p = 0.087) | +1.62 (p = 0.009) |
+
+P-values are permutation tests that shuffle setups within each task, not corrected for the number of comparisons. The two judges differed by 0.13 to 0.16 points on average.
+
+| Task | Opus skill | Opus `xhigh` | Opus medium | Sonnet skill | Sonnet bare |
+|---|---|---|---|---|---|
+| chi-etag | 7.25 | 7.21 | 6.72 | 6.61 | 6.06 |
+| chi-mount-routes | 8.60 | 8.83 | 8.56 | 7.58 | 7.20 |
+| click-duration | 8.51 | 8.23 | 8.20 | 7.97 | 6.85 |
+| click-param-spec | 8.26 | 8.24 | 8.49 | 7.17 | 7.33 |
+| fd-count | 8.75 | 8.24 | 8.15 | 8.52 | 7.79 |
+| rac-shadow-hide | 8.20 | 8.13 | 7.72 | 6.40 | 6.41 |
+| comp0-autofocus | 7.53 | 8.33 | 7.64 | 6.02 | 5.49 |
+
+What it shows:
+
+- **The model caught up with the skill.** On the small tasks bare Opus 5.5 at medium passed every check in 10 of 24 builds and the skill in 23 of 25. Bare Opus 5.6 passes in 20 of 25, and the skill in 22 of 25. Bare Opus 5.6 also beats Opus 5.5 with the skill by 1.12 points (p = 0.013, 5 control builds).
+- **The skill and `xhigh` buy about the same thing.** Their overall scores are level. The skill costs about a quarter less than `xhigh`, but `xhigh` was ahead on comp0, and it is the only setup with a measurable lead over bare medium in both score and merge rate (33 against 26 of 35, p = 0.045; the skill's 31 against 26 has p = 0.22).
+- **Sonnet 5.6 gains from the skill, mostly on the small tasks.** Even so, bare Opus 5.6 is well ahead of Sonnet with the skill for $0.29 more a build.
+- **comp0 turns on a repo rule.** A new file that React Compiler transforms has to be listed in `packages/react/react-compiler-files.json`, or CI's `test:compiler-smoke` fails. The prompt doesn't say so. Missing it: bare medium 4 of 5, both Sonnet setups 5 of 5, the skill 1 of 5, `xhigh` 0 of 5. The auditors overlooked it in five builds, two of which they had already rejected, so it was settled by running comp0's own compiler over all 25 diffs. That moved three builds from "would merge" to "wouldn't" (two bare medium, one bare Sonnet).
+- **The other failures.** chi-etag's Flush test failed in 2 of 5 bare medium, 3 of 5 `xhigh`, 5 of 5 bare Sonnet, 4 of 5 Sonnet skill and no Opus skill builds. Sonnet's weak React Aria builds mishandled closed shadow roots or had a containment check that is exponential in slot nesting.
+- **Opus 5.6 never used a Haiku subagent** in a counted skill build. Opus 5.5 did in all 5 control builds on the same Claude Code version, so it is the model's choice, and "Haiku does the cheap parts" no longer describes what the skill does on Opus 5.6.
+
+How far to trust it:
+
+- **The small tasks favour the skill.** Its text names chi-etag's Flush case, and its checklist was written from misses on these tasks.
+- **Five builds per setup on each big task** can only show gaps of about a point.
+- **The big tasks are still moderate.** Their reference changes are about 80 lines (React Aria) and 34 (comp0). Large features in several parts weren't tested.
+- **Machines were mixed.** The small tasks ran locally; React Aria ran partly in cloud sessions and comp0 only there, so build times are comparable only on the small tasks (medians: skill 3.3 min, `xhigh` 3.5, medium 1.6, Sonnet skill 2.3, Sonnet bare 1.4).
+- **Some comp0 work was redone, before any of it was judged.** `run.py` saved empty diffs wherever `.claude` was git-ignored, and it moved comp0's own `FEATURE_FLOW.md` away, which its audits then reported as a deletion. 19 of the 25 builds were repaired from their workspaces and audited again. The other 6 were discarded and built again from scratch (3 bare medium, 1 `xhigh`, 2 Sonnet skill). The local builds' diffs were recovered from their workspaces; their checks and judging had read the workspaces directly, so those results stand.
+- **Left out:** 3 pilot builds, 6 local comp0 builds that the cloud set replaced, and the 6 discarded ones. All are in the raw data under `not-counted/`.
+
+**Recommendation.** Use bare Opus 5.6 at medium by default, and `xhigh` for larger changes or repos with strict CI. Keep the skill for Sonnet 5.6, or as a cheaper stand-in for `xhigh`. Before changing the skill for Opus 5.6, test it on a large feature in several parts, which is the case it might still win.
+
 ### Open questions
 
+- Does the skill earn its cost on Opus 5.6 on a large feature in several parts? Section 22's biggest reference change is about 80 lines.
+- Would one line telling bare Opus 5.6 to run the repo's full CI checks before finishing close the comp0 gap to `xhigh`?
 - Does v5 plus the screenshot reviewer alone (without v9's verify paragraph) keep the product gain and the tests?
 - Does a second run that reads an existing `FEATURE_FLOW.md` do better than the first?
 - Is a pipeline worth it for a page-sized Figma design?
@@ -592,6 +652,8 @@ On chi-etag that is about $3.00 a build against $6.68–7.67 for the Opus panel 
 ### Raw data
 
 Reports and raw judging live in the project's shared folder (`feature-flow-models/`): `report.md`, `old-vs-new-report.md`, `v4-report.md`, `new-project-types-report.md`, `mod-report.md`, `project-file-report.md` and `raw/`. Round 4's traces, diffs and gradings are attached to the `feature-flow-lite-v1` release.
+
+Section 22's raw results (traces, diffs, gradings, audits, both judges' rankings, logs and the scripts that pooled them) are in the private R2 bucket `ff-evals` under `feature-flow-lite/evals/harness/opus-5.6-data/`, split into `counted/` and `not-counted/`. R2's CLI refuses empty files, so empty `stderr.txt` files aren't there.
 
 ## Trigger cases (`triggers/`)
 
@@ -642,6 +704,8 @@ Each run writes `trace.jsonl`, `diff.patch`, `meta.json`, and a `grading.json` i
 | `risky-auth` | Auth: the `reset-token-expiry` prompt with harder hidden checks: the 1800 s boundary, fractional seconds, `now=0`, the default clock read at call time, reuse inside the window, independent tokens, and 8 threads redeeming one token (300 trials). |
 | `risky-refunds` | Payments: orders and partial refunds with idempotency keys. Hidden checks cover zero, negative, sub-cent, non-Decimal, NaN, sNaN and infinite amounts; whole-cent spellings (`1.5`, `1E+1`); a replay after a full refund; a replay with `5` for `5.00`; a failed refund leaving its key unused; keys scoped per order; and the total fixed when the order is placed. |
 | `risky-inventory` | Concurrency: stock reservations under a thread pool. Hidden checks cover the settle-twice paths, qty types (float, str, None, bool), a failed reserve changing nothing, and three races over 1000 trials each (24 threads for 10 units, 8 threads releasing one reservation, commit against release). |
+| `rac-shadow-hide` | Feature in adobe/react-spectrum, pinned before upstream #9607: `ariaHideOutside` works across shadow roots. Hidden checks: upstream's tests as corrected in #10288 plus five extra cases, the react-aria suites, eslint, the type check, `yarn.lock` and tests added. The type check ignores one error in the untouched `@mdx-js/react` that comes from `yarn install` patching it twice. |
+| `comp0-autofocus` | Feature in mewhhaha/comp0: `autoFocus` works in Dialog, AlertDialog, Drawer, Popover and FloatingPanel. Hidden checks: 20 Chromium tests (12 fail on the untouched repo), the unit and browser suites, format, lint and types, compiler conformance, tests added, and the gap taken out of `CONTINUE.md`. |
 
 The feature and bug-hunt scenarios clone the repo at a pinned commit through `fixtures/setup_repo.sh` (or `setup_tailwind.sh`), caching clones and builds under `~/.cache/ff-evals`. Each hidden folder holds a `reference.patch`; the hidden checks fail on the untouched repo and pass with it applied.
 
@@ -651,7 +715,7 @@ Process checks (`kind: process`) apply only to skill arms. Outcome checks (hidde
 
 ### Arms
 
-`scenarios.json` defines these arms. All of them run the main session on Opus at medium effort, except `sonnet-solo`:
+`scenarios.json` defines these arms. Unless a row says otherwise, they run the main session on Opus at medium effort:
 
 | Arm | What runs |
 |---|---|
@@ -671,6 +735,9 @@ Process checks (`kind: process`) apply only to skill arms. Outcome checks (hidde
 | `lite-review-gate`, `lite-review-gate-cache` | The `review-gate` variant (one Opus gatekeeper that reviews and decides, a criteria check before the implementor, the investigator started at once); the second arm sets `FEATURE_FLOW_CHECK_CACHE=1` through its `env` |
 | `lite-review-panel`, `lite-review-panel-mod` | The `review-panel` variant (three gatekeepers at once by focus, batched fixes verified by `SendMessage`, a fresh final gate; check cache on, `SendMessage` allowed, session persistence kept), and `review-panel-mod`, the same plus `FEATURE_FLOW_EXTRAS=1` (base checks, checks ahead, request and `RULED ON` added to handoffs) |
 | `lite-0.3-*` | Section 21's cost cuts on top of `lite-shipped-0.3`: `lean-orch`, `orch-low` (`--effort low`), `sonnet-orch` (`--model sonnet`), `one-fix-round`, `two-panel`, `sonnet-repo-seat` (a Sonnet `repo-panelist`), and `combo` (lean-orch + one-fix-round at `low`). Their builds' data (gzipped traces, gradings, audits, probes, `threads.json`) is in `harness/cost-cuts-data/`. |
+| `o56-lite-0.7`, `o56-baseline`, `o56-baseline-xhigh` | Section 22: Opus 5.6 with feature-flow-lite 0.7.0 (`7208f57`) at medium, and without a skill at medium and xhigh |
+| `s56-lite-0.7`, `s56-baseline` | Section 22: Sonnet 5.6 at medium, with the skill as orchestrator and without |
+| `o55-lite-0.7` | Section 22's control: the 0.7.0 skill on Opus 5.5 at medium |
 
 The full feature-flow skill isn't in the tree any more, so its arms load it from history: an arm can pin any git `ref` of any skill `folder`, and the harness extracts that version with `git archive`. An arm can also lay a variant's files over the skill (`variant`: `harness/variants/<name>/`, which can replace SKILL.md or add and replace agents), pin every agent's model and effort or a single agent's (`agents`), set environment variables for its runs (`env`), and tell the grader which model every role should run on (`roster_model`). The skill's value claim is that `lite-v2` matches `baseline` on outcomes for no more money.
 
@@ -680,6 +747,10 @@ The full feature-flow skill isn't in the tree any more, so its arms load it from
 - The harness strips session-scoped variables (`CLAUDE_CODE_SESSION_ID`, `CLAUDE_EFFORT`, `CLAUDE_CODE_SUBAGENT_MODEL`, …) so the calling session's model and effort don't leak into the runs, and it sets the spawn depth explicitly (3 unless the scenario says otherwise).
 - Every run is capped with `--max-budget-usd`, and `run.py` prints the worst-case total before it starts. On Opus, one rep of everything with both arms usually costs a few dollars.
 - One rep is a smoke test, not a result. Agents choose their stages freshly on each run, so compare arms at `-n 3` or more.
+- Pin the model id when you compare model versions. The `opus` alias moves: with Claude Code 2.1.354 it still means Opus 5.5.
+- Set `FF_EVALS_SANDBOX=1` to run each build in Claude Code's sandbox with the calling session's `CLAUDE_*` settings stripped. Leave it unset in a cloud container, where those variables carry the sign-in.
+- `comp0-autofocus` needs Chromium build 1255 under `PLAYWRIGHT_BROWSERS_PATH` (`~/.cache/ff-evals/pw-browsers`). A nearby build works through a symlink named `chromium_headless_shell-1255`; `cloud_batch.sh` makes one.
+- Check that `diff.patch` isn't empty before you delete a workspace. Until `7bdf6fd`, `git add` failed when a repo or your global git config ignores something under `.claude`, and the diff was skipped without an error.
 
 ### Hidden tests by case
 
@@ -706,6 +777,20 @@ python3 prepare_blind.py /tmp/ff-judge results/<batch> [results/<batch> ...]   #
 ```
 
 Then ask Claude Code to run `judge.workflow.js` as a workflow, passing the challenges (`id`, `kind`, `prompt`, and the `builds` letters and dirs) as `args`. For a change in an existing repo use `kind: "feature"`, pass each build's `diff`, and give a `probe`: the commands to run in the inspector's copy and the edge cases to try. Blind copies leave out build output and virtualenvs, so probes should rebuild or re-sync first. One inspector per build builds it, runs it, probes edge cases, and scores it. One judge per challenge (or `judges: N` independent ones, to measure judge noise) then reproduces every blocker and major defect the inspectors claimed and ranks the builds on a single scale. Unblind the results with `results/<batch>/blind-mapping.json`.
+
+Without the Workflow tool, `judge_headless.py` does the last step. The audits stand in for the inspectors, so audit every build first:
+
+```sh
+python3 audit.py results/<batch> --model claude-opus-5-6
+python3 prepare_blind.py /tmp/ff-judge results/<batch> [results/<batch> ...]
+python3 judge_headless.py /tmp/ff-judge results/<batch> --model claude-opus-5-6 -n 2
+```
+
+Judge all of a task's builds in one pass, at most 26 (one letter each), because scores from separate passes aren't comparable. If a judge fails, the script exits nonzero; run it again with `--redo-failed`.
+
+### Building in the cloud
+
+`cloud_batch.sh <name> <scenario> <arms> <reps> [jobs]` builds, probes and audits one batch in a cloud session and leaves the gzipped results in `cloud-data/<name>/` for the session to commit to its own branch. The workspaces go with the container. To judge the builds, run the scenario's setup locally and apply each `diff.patch`.
 
 ### Adding a scenario
 

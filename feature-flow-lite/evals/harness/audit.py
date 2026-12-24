@@ -22,7 +22,7 @@ import pathlib
 import re
 import subprocess
 
-from run import SCRUB
+from run import clean_env, isolation
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -55,15 +55,15 @@ def snapshot(ws):
     return hashlib.sha256((status + diff).encode()).hexdigest()
 
 
-def audit(run_dir, request, budget, effort):
+def audit(run_dir, request, budget, effort, model):
     meta = json.loads((run_dir / "meta.json").read_text())
     ws = pathlib.Path(meta["workspace"])
     out = run_dir / "audit.json"
     if not ws.exists():
         return run_dir, {"error": f"workspace {ws} is gone"}
     before = snapshot(ws)
-    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
-    cmd = ["claude", "-p", PROMPT.format(request=request), "--model", "opus", "--effort", effort,
+    env = clean_env()
+    cmd = ["claude", "-p", PROMPT.format(request=request), *isolation(), "--model", model, "--effort", effort,
            "--output-format", "json", "--allowedTools", "Bash,Read,Glob,Grep", "--permission-prompts", "none",
            "--max-budget-usd", str(budget), "--no-session-persistence"]
     try:
@@ -97,6 +97,7 @@ def main():
     parser.add_argument("-j", "--jobs", type=int, default=4)
     parser.add_argument("--budget", type=float, default=4)
     parser.add_argument("--effort", default="medium")
+    parser.add_argument("--model", default="opus", help="pin an id: the alias follows the installed CLI")
     parser.add_argument("--redo", action="store_true", help="re-audit runs that already have audit.json")
     args = parser.parse_args()
 
@@ -115,7 +116,7 @@ def main():
 
     todo = [j for j in jobs if args.redo or not (j[0] / "audit.json").exists()]
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        for run_dir, record in pool.map(lambda j: audit(j[0], j[2], args.budget, args.effort), todo):
+        for run_dir, record in pool.map(lambda j: audit(j[0], j[2], args.budget, args.effort, args.model), todo):
             v = record.get("verdict") or {}
             print(f"{run_dir}: mergeable={v.get('mergeable')} must_fix={len(v.get('must_fix') or [])} "
                   f"${record.get('cost_usd')} {record.get('error', '')}", flush=True)
