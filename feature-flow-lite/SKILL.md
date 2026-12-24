@@ -1,96 +1,95 @@
 ---
 name: feature-flow-lite
-description: Use when implementing a feature, building a small project, or tracking down and fixing a bug across files. You write the acceptance criteria and own the result; Haiku subagents take whatever parts of the work they can do more cheaply.
+description: Use when implementing a feature, building or redesigning a page or small project, or tracking down and fixing a bug across files, in a repo whose rules the change has to follow.
 ---
 
 # Feature Flow Lite
 
-You own the change from request to report. The work is done when every acceptance criterion
-holds, each has a test that would fail if it didn't, the repo's full checks pass, and someone
-has tried to break the change and couldn't.
+You own the change from request to report. This says what done means and how much to check it. How
+to get there is up to you.
 
-## Using Haiku subagents
+## Done means
 
-A `general-purpose` subagent with `model: haiku` costs a small fraction of what you do per
-token. Hand work to one wherever that lowers the cost of the run without lowering the result:
-work you can brief in a self-contained handoff and check from what it returns, such as mapping
-code you haven't read, writing tests and code to criteria you've written, or probing a finished
-diff for failures. Set `effort` on the call (`low` for reading and mapping, `medium` for writing
-code or probes). Keep for yourself the parts that need your judgment, such as the acceptance
-criteria and deciding whether a finding is real, and anything quicker to do than to brief.
-Spawn subagents in the foreground; they don't spawn their own.
+**Criteria first.** Before any code, list what done looks like as testable statements, including
+what the request only implies. Read the closest existing sibling of what you're adding: each
+behavior it has that the new code shares a reason for is a criterion, and so is every registry,
+table, docs page, completion and changelog where it appears (`git log -S<sibling name> --stat`).
 
-A handoff carries the goal, the files and constraints you know about, the acceptance criteria
-word for word, the commands to run, and the shape of the answer you want back. Ask for a short
-result, not file dumps or full logs.
+**Interactions.** List the existing features the new code can meet at runtime: what wraps it, what
+it wraps, what runs beside it, and the states it can start in (server-rendered, nested, loaded
+late, cancelled halfway, disabled). For each one that can happen, decide what should happen and
+test it with the real feature, not a stand-in.
 
-## Project file
+**Tests.** Every criterion and interaction that code can check has a test that fails without the
+change, through the surface a user sees. Add the inputs a careless build gets wrong: empty, huge,
+out of range, malformed. Keep the tests small and fast.
 
-What holds for every change in one repo lives in that repo, in `FEATURE_FLOW.md` at the repo
-root: the kind of project, its check commands, its conventions for each kind of change, standing
-criteria and the reviewer's checklist. Read it before you start.
+**Scope.** Do what was asked. Other work worth doing goes in the report, not in the diff.
 
-If it doesn't exist, write it first from `templates/project-criteria.md` in this skill's folder.
-In an existing repo, fill it from the CI workflow, package scripts or Makefile (Checks) and from
-how the last few similar changes were added (`git log --stat`, Conventions); for a new project,
-fill it from the request and the kind's defaults. Keep the kind's default standing criteria and
-checklist only where they apply. Don't stop to ask about it; say in the report that you wrote it
-so the user can edit and commit it.
+## How much to check
 
-When a run teaches something the file should have said (a check CI runs that it didn't list, a
-convention you caught late, a review finding that will recur), add one line to the right section
-and name it in the report. Never remove a line the user wrote.
+1. **While you work,** run only the tests for what you just changed.
+2. **When it's finished,** try once to break it, with throwaway probes. Then read the whole diff once
+   as the repo's maintainer, and fix what you reproduce.
+   - The criteria and the interactions.
+   - The case you were given with one thing changed at a time: another method, order, nesting level,
+     or something added or removed halfway. A reported bug's neighbors usually have it too.
+   - Old against new: run what worked before through both versions and compare everything that comes
+     out. A difference you didn't intend is a bug.
+   - Where the code walks a tree, matches, merges or parses: a thousand generated inputs against the
+     simplest model of the right answer.
+3. **Last,** run everything CI runs, once, on the final tree. Read the CI workflow for the list, not
+   just the package scripts, and regenerate every checked-in list, snapshot, lockfile or baseline
+   the change affects. If something fails, fix it and rerun only what the fix touches. Read each doc
+   you changed the way its reader will see it: the rendered man page, help text or web page.
 
-## What the run needs
+Don't rerun a check that passed on code you haven't changed since. Go further only where a mistake
+is hard to undo or hard to see: migrations, money, auth, shared state, concurrency.
 
-**Acceptance criteria, first.** Before any code changes, write a short list of testable
-statements of what done looks like. Include the requirements the request only implies and spell
-out how they combine ("filterable" plus "works without JavaScript" means the filter works with
-JavaScript off). Numbers in a spec are floors. Add the project file's standing criteria and its
-conventions for this kind of change (changelog entry, docs, completions, where tests live).
+## When people will look at it
 
-- **Sibling.** In an existing repo, find the closest existing sibling of what you're adding
-  (another middleware, flag, parameter type) and read it. Each behavior it has that the new code
-  shares a reason for becomes a criterion: interfaces it forwards, every registry, table, docs
-  page or completion it appears in (`git log -S<sibling name> --stat` shows where), how it
-  reports errors and words its help. If the new code wraps something, decide for each capability
-  the wrapped thing can have whether the new code forwards it, against what the new code
-  promises (a buffering writer's Flush must not send buffered bytes early).
-- **Hostile inputs.** Under each criterion that takes input, list two or three inputs a careless
-  build gets wrong: empty, huge, zero or out-of-range values, malformed list members, an
-  interrupt mid-run, output that fails to write, a value matching a reserved word.
+For a page, a component's look, a chart or an animation, tests can't tell you it's good.
 
-**Tests first.** Every criterion and hostile input gets an executable test, run and seen to fail
-before the code that makes it pass, through the surface a user sees where there is one. The
-tests that judge the change don't get weakened to make them pass.
+**Find the idea first.** When the look is yours to choose, read the real content before you write
+criteria, and note three directions that could only belong to this project: its own jokes, drawings,
+objects, habits and words. Drop any that would suit a stranger's site as well, and any that is only a
+loud color, big type or a pattern. Take the one you can carry through every page, and make the thing
+itself, drawn and finished, not a hint of it. It must never push the content apart or make it harder
+to read.
 
-**Triggered checks.** `references/checks.md` in this skill's folder lists misses that earlier
-reviews let through, each with a trigger. Every item whose trigger the request, the criteria or
-the diff matches gets checked the way the item says, and its test belongs in the diff.
+**Then look.** Render it at phone and desktop widths, in every theme it has, and look at the
+pictures, including pages that only share its styles. Zoom in and fix whatever looks worst.
 
-**Full checks.** The repo's own full set (the project file's Checks: tests plus every lint,
-format and typecheck) passes on the final tree, not just the tests the change touched.
+When you think it's finished, treat it as a first draft. Give one fresh `general-purpose` subagent,
+which hasn't seen your reasoning, the request, how to run the thing and your screenshots, and ask it
+to critique the result like a picky designer: what looks generic, unfinished, crowded or broken,
+and whether it could be anyone's, worst first. Make one full pass on the points you agree with, look again, and stop.
 
-**A try at breaking it.** Before you call it done, the finished diff gets an adversarial pass: probes
-that try to break each criterion and hostile input, and the project file's Reviewer checklist,
-with only reproduced failures counting as blocking. Probe files outside the repo, or named
-`zz_redteam_*` and deleted afterwards. Then read the whole diff against the sibling as a
-maintainer would: an edge case, a missing capability, a docs sentence the code doesn't back, an
-edit to an unrelated line.
+## Large features
 
-**Fix until it holds.** Fix what the checks and the breaking pass find, and re-check what the fix
-touched. Keep going until nothing blocking remains. If a finding turns out to be wrong, say why in
-the report rather than changing code for it. Style nits go in the report, not into more rounds.
+When the change has several parts or will run past about 500 lines, use Haiku for the bulk work: a
+`general-purpose` subagent with `model: haiku`, in the foreground. You write the criteria and the
+code. Haiku does the rest:
 
-**Simple code.** Prefer copying a few lines over adding a flag or mode parameter to shared code;
-no layers, options or defenses the criteria don't need; no dead code.
+- **Map** (`effort: low`), before you read any code: the files and lines that matter, the sibling
+  and everywhere it's registered, documented and tested, the written conventions, what CI runs.
+- **Tests** (`effort: medium`), from your criteria and interfaces, while you write the code.
+- **CI's checks** (`effort: low`), on the final tree: run them, regenerate the lists, fix what
+  fails, and return only what it couldn't fix.
+
+A handoff names the goal, the files, the criteria, the commands and the short answer you want back.
+Open only the lines a map points at, and don't redo work an agent has shown you passing.
+
+## Working with other agents
+
+A subagent's finding is a claim. Reproduce it before you act on it, and drop it if it's wrong or
+you disagree. You decide when the work is done, not the reviewer.
 
 ## Report
 
-The outcome, the criteria and the test covering each, the checks and their results, what the
-breaking pass tried, anything still open, and which parts you handed to subagents.
+The outcome, the test for each criterion, the checks and their results, what's still weak or
+couldn't be checked, and other work you noticed.
 
-## Not for
+If the repo has a `FEATURE_FLOW.md`, read it first and follow it. If it doesn't, don't write one.
 
-One-line fixes (do them directly), questions (answer directly), and codebase-wide audits or
-migrations across thousands of files.
+Not for one-line fixes, questions, or migrations across thousands of files.
