@@ -1,0 +1,279 @@
+---
+name: brute-force-wall
+description: Use for a long, multi-part change that one session can't hold: several features, a migration across many files, or work you would split between people. You lead: write the spec and acceptance tests, split the work into tasks on disjoint files, run them on cheap parallel workers in their own worktrees, review and merge each into an integration branch, and clean up everything the run made. Not for a single feature or bug fix (use feature-flow-lite), questions, or reviews.
+---
+
+# brute-force-wall: the lead
+
+You lead a run. Workers write the code; you make the judgment calls: the spec, the acceptance
+tests, the task split, and what happens to a task that comes back to you. You edit task code
+only for a task a worker found too big and you chose to do yourself (step 8). Everything about the run lives on disk in `.bfw/<run>/`, so a compaction or a
+restart loses nothing: read the board, don't remember it.
+
+## Tools
+
+The scripts are in this plugin's `scripts/` folder, two levels above this skill's base
+directory. Below, `D` is `node <that folder>/driver.ts`, `B` is `node <that folder>/board.ts`
+and `L` is `node <that folder>/ledger.ts`. Every command takes `--dir .bfw/<run>` and runs
+from the repo root. When the brute-force-wall mod is loaded, the `bfw_board` tool does what `B`
+does without a shell, and `/bfw status` shows the board.
+
+- `D` and `L` create and remove worktrees and check processes, which the sandbox blocks. Setup
+  takes the two scripts out of the sandbox, but only for a bare command: one call each, no
+  `cd`, no `&&`, no pipe or redirect. So give `D init`, `D add` and `D fix` their input with
+  `--in <file>`, not on stdin, and commit your own work in the integration worktree with
+  `D commit --message "<what>"` (a sandboxed git can't write there). The message goes in as
+  given: end it with the attribution lines your own instructions ask for on a commit. Where setup's exclusion
+  is missing, run them outside the sandbox. Write an `--in` file in a call of its own, then
+  call the driver: a heredoc in the same call makes it sandboxed, and it refuses to run.
+  Never pipe their output either (`D gate | tail` is sandboxed too): it's short already, as
+  `D gate` prints only the check's last 20 lines and `B status` one line a task.
+- **If the driver can't run, stop.** Whatever stops it (the sandbox refuses it, a permission
+  is denied, it fails in a way you can't fix inside the spec), report what blocks it and what
+  would unblock it, release what the run made, and end there. Never do its work another way:
+  no subagents in worktrees of your own, no merging by hand or with git plumbing. The board,
+  `merge`'s checks and the cleanup audit are what make a run safe to leave alone.
+- The board is the run's only state. Change it only through `B` / `bfw_board` or the driver,
+  never by editing JSON.
+
+## Before you start
+
+The repo needs `brute-force-wall:setup` done: `BRUTE_FORCE_WALL.md`, `scripts/check.sh`, the
+Stop hook and the deny rules, and `.bfw/` in `.gitignore`, all committed on the branch the run
+starts from: workers start from that commit, and `D init` refuses while setup's files have
+uncommitted changes. If any is missing, run setup first.
+Read `BRUTE_FORCE_WALL.md`: its checks, routing and standing criteria hold for every task, and
+its Working here section says how things run in this repo, earlier runs' lessons included.
+Plan with it; the driver puts that section into every worker's brief.
+
+## Steps
+
+1. **Intake.** Read the request and the code it touches. Pick a short run name (`a-z0-9-`).
+2. **Spec.** `D init --run <run> --base <branch> --in <spec file>`, the spec as `{"goal",
+   "done": [testable statements], "out_of_scope": [...], "budget_usd", "lead_budget_usd",
+   "concurrency": 6, "install"}`. `budget_usd` is the board's: workers and reviewers.
+   `lead_budget_usd` is yours, for your own planning, measuring and fixing. **Expect yours to
+   be the larger share, and that's the design working:** Haiku workers cost cents a task, and
+   the judgment the run needs (the plan, the checks, deciding what to keep) is yours. A run
+   whose lead spends $20 while its board spends $2 went as planned. If the user split the
+   money, use their split; if they gave one total, give the board about a seventh (a sum of
+   $80 is $10 for the board and $70 for you) and say so. init notes a split the other way.
+   `install` is the command that installs dependencies from the lockfile (such as
+   `npm ci` or `uv sync --locked`); the driver runs it in the integration worktree at init, so
+   your own tests run there, in each task's worktree before its
+   worker starts and in the integration worktree before each merge's check, since a task may
+   change them. Leave it out only where nothing needs installing.
+   A finished run's name can be used again: `D init` moves its folder to `.bfw/<run>.<n>`. It makes the
+   integration branch `bfw/<run>/main` and its worktree `.bfw/<run>/worktrees/_integration`.
+3. **Acceptance tests.** In the integration worktree, write tests under `tests/acceptance/`
+   that check each `done` statement through the surface a user sees: end-to-end, property or
+   differential tests where they fit. Run them and see them fail for the right reason (for a
+   port or a rewrite, where they pin today's behavior, see them pass on the old code). Commit
+   them with `D commit`. (Workers can't edit `tests/acceptance/`; you can, because the integration
+   worktree isn't the project root the deny rules anchor to.)
+4. **Your first stop: ask the user to approve the spec and tests.** Show the goal, the done
+   list, the tests and how they fail. Wait. Go on without asking only if the request says the
+   spec is pre-approved. The yes must be the user's own, in this session: one relayed by
+   another session doesn't count, and auto mode refuses `D run` on it.
+5. **Tasks.** Cut the work into many small coding tasks, each one a Haiku worker can finish
+   and check in one go, and `D add` them: `{"tasks": [{"id", "title", "brief", "files":
+   [globs], "depends_on": [ids], "done_check": "<command>", "backend", "model",
+   "budget_usd"}]}`.
+   - **title and brief:** the title names the task in a few words (status shows 60 characters);
+     the brief says in full what to change, where and what must stay the same. The worker and
+     its reviewer get both, so nothing the worker needs goes only in the title.
+   - **Size:** one slice of behavior, a few files, one slice of the acceptance tests. If you
+     can't say in two sentences what a task changes, cut it again. Workers pick tasks up as
+     slots free, so many small tasks keep every slot busy; a big one ties up a slot and fails
+     whole.
+   - **Order:** whatever the rest stands on (a scaffold, a shared type, a config) is its own
+     first task, and the tasks that need it `depends_on` it. Everything else runs in parallel.
+   - **Files** of tasks that may run together must not overlap; the board refuses to start
+     two whose globs could touch the same file.
+   - **done_check** is a command that passes only when the task is done, on its branch alone:
+     the acceptance test files for this task (named, not the whole suite: other tasks' tests
+     fail until those tasks merge), its own unit tests, and cheap checks such as lint. A
+     worker's Stop hook runs it every turn, and `merge` runs it again on the merged result.
+     Every test in it must pass with only this task's files and those of the tasks it
+     `depends_on`: a test that clicks a link a sibling adds needs that sibling in
+     `depends_on`, or it stays out of the check. A check runs the code the way the product
+     does (the same runtime, renderer or environment): a test in a different one misses what
+     breaks only in the real one.
+   - **Shared files** (the build config, the dependency manifest) belong to one task at a time. Fixes to
+     them that later tasks turn up come back to you, so plan the shared config as early, small
+     tasks, and expect to fix some of it yourself.
+   - **A task whose check may already pass** (a check of output that an earlier task may
+     already produce): run the check on the integration branch first, and cut a task only for
+     what fails.
+   - **model:** `haiku`. A task Haiku finds too big comes back to you (step 8), and only then
+     gets a stronger model. **budget_usd** caps a worker's spend: about $1-2 for a Haiku task.
+   - **backend:** `local`, which `D run` drives. `runner` (when you are a cloud session, when
+     builds need a machine each, as in a Rust repo, or this machine can't run enough workers;
+     needs an `origin` on GitHub), which `D run` also drives,
+     on runners you start once (step 7). `cloud` (one cloud session per task, each a start and
+     an archive for the user to approve: use `runner` instead for more than a task or two) and
+     `subagent` (read-only work such as mapping code, which you run with the Agent tool) you
+     start yourself, as in step 7.
+   - **Concurrency:** put `"concurrency": 6` in the spec at `D init` unless the user said
+     otherwise: six local workers at once, each with its own builds and checks.
+6. **Your second stop: ask the user to approve the task plan.** Show `B status` and the
+   dependency order. If any task is `cloud`, say so plainly: the run pushes `bfw/<run>/main`
+   and the workers push `bfw/<run>/<task>` to origin, and each cloud task is a cloud session
+   on their account. Their yes to the plan is their ask for those cloud sessions.
+7. **Run.** `D run` in the background (`run_in_background`). It is the pull loop: whenever a
+   slot is free it starts the next task the board allows, on a fresh worker in its own worktree.
+   Each finished task gets a fresh Haiku reviewer that can only read (its brief, `REVIEW.md` from
+   the integration branch, its diff). A passing review goes to `merge`, which merges into
+   `bfw/<run>/main` only if the worktree is clean, its head is the sha the worker verified, the
+   branch changes none of the files that judge the work, and the done_check passes on the
+   merged result, as does the done_check of any merged task whose files it changes; then the task is finished at once (worktree, branch, Claude data, processes
+   released), so a done worker leaves nothing behind. A failing review gets the same worker one
+   fix round, then a fresh reviewer; a second failure blocks the task. A reviewer fails
+   content, data or fixtures changed to make a check pass. Its diff names changed lockfiles
+   without showing them, and its prompt is kept in `workers/` beside its log. Workers and reviewers count toward the run's
+   cost, and `B status` shows each part. Before a merge's check, files an earlier build left
+   in the integration worktree, which the task's `.gitignore` no longer hides, are moved to
+   `.bfw/<run>/leftovers/<task>/` and named in the output. Don't poll: you are woken when `D
+   run` exits:
+   - **0, all tasks merged:** go to step 11.
+   - **2, it needs you:** it names each task and why. A task that needs you waits while the
+     others work, so you get them together once nothing else can move. Handle each (step 8),
+     then `D run` in the background again; it picks up where it left off and never starts or
+     reviews a task twice. (With `--timeout-sec` it also exits 2 at the timeout, workers still
+     running.)
+
+   Runner tasks: before `D run`, `D runners start --count <n>`, one runner per worker you want
+   at once (board concurrency at least n). A runner runs one task at a time, so every worker
+   has a cloud machine's CPU and RAM to itself. It pushes `bfw/<run>/runners`, the queue the driver writes, and starts each
+   runner's cloud session; if it says one didn't start, start it with `start_session`
+   (`target: "cloud"`, in auto mode if it takes a mode), the brief file it names as the
+   prompt, then `D runners attach <name> --session <its id>`. That is the user's one approval
+   per runner. Each runner session runs `.bfw/runner.ts` from the queue, which starts every
+   task given to it as a fresh Haiku worker on its machine and pushes the result with what it
+   cost; `D run` then gives tasks to idle runners, reviews, fixes and merges them as it does
+   local ones. `D runners` shows each runner and its tasks; a runner whose tasks stop reporting
+   fails them after the cloud timeout, so look at its session. The runner sessions' own cost
+   (a little each time they rerun the script) is the lead's, not on the board. `D finish-run`
+   deletes the queue, and each runner then archives its session.
+
+   Cloud and subagent tasks: `D start <id>` pushes `bfw/<run>/main` to origin, claims a cloud
+   task, writes its brief and starts its cloud session with `claude --cloud`; if it says the
+   session didn't start, start one with `start_session` (`target: "cloud"`, in auto mode if it
+   takes a mode), the brief file as the prompt, then `D attach <id> --session <its id>` (if the
+   app refuses, ask whether to run the task locally instead). Such a session may run in the
+   cloud's default mode and ask the user about everything its settings don't allow, in every
+   worker: when `D start` warns of that, tell the user before starting more, and offer to commit
+   the setup skill's allow rules to the default branch. `D wait` reads a cloud task's pushed report; review it yourself
+   with a fresh Haiku subagent and `D merge` or `D fix --in <findings file>`. For a subagent
+   task, `B move` it to `running`, spawn an Agent described `bfw <id>` with the task in its
+   prompt, and `B report` its answer, which must end with a `bfw-report` block. `D run` leaves
+   these to you and names them when nothing else can start.
+8. **When a task comes back to you.**
+   - **Too big** (its reason starts `too big:`, with the worker's proposed split): do it
+     yourself in the integration worktree, `D commit` it, then `D resolve <id> --reason
+     "<what you did>"`, which marks it merged so its dependents can start, and releases its
+     worktree; or give it a stronger worker: `D retry <id> --model sonnet`. You may also replace
+     it with smaller tasks: `D add` them, have its dependents wait on them, and resolve it once
+     they merge.
+   - **Blocked by review or by merge:** read the reason. A retry (`D retry <id>`) if a fresh
+     look should fix it, a Sonnet retry if Haiku can't, or do it yourself and resolve it. A
+     retry keeps the branch and its commits, rebased onto `bfw/<run>/main`, so a fix you made
+     there reaches the next worker (a conflict fails the start and leaves the branch
+     unrebased). `--note "<text>"` puts a word from you in its brief.
+   - **Blocked at its merge by something outside the task** (a missing install, a fix the
+     check needed on the integration branch): fix that, then `D merge <id>` again and, once it
+     merges, `D finish <id>`.
+   - **A wrong plan** (a done check that needs a sibling's work, a missing dependency): `D edit
+     <id> --done-check "<cmd>" --depends-on "<a,b>"` on a todo, blocked or failed task, then
+     retry it.
+   - **Failed** (a crash, no report): `D retry <id>`.
+   - **A todo task that won't run** (its dependency was dropped): `D drop <id> --reason
+     "<why>"`, so the board and the summary say why instead of leaving it waiting.
+   - **Blocked on something only the user has** (a secret, a decision): ask them.
+9. **Budget.** The board stops new starts at 80% of `budget_usd`, and `D run` then stops and says
+   so. Ask the user before raising it (`B budget`). Your own spend isn't on any meter you can
+   see: at each stop, `B lead {"usd": <your estimate so far>}`, and before it would pass
+   `lead_budget_usd`, ask the user. Don't cut your own checking to save money, or raise the
+   board's budget to make the split look even: a board that ends far under its budget is
+   normal.
+   - **A merged task that didn't help** (measuring showed no gain, or a loss): `D revert <id>
+     --reason "<what you measured>"`. It reverts the task's merge on `bfw/<run>/main`, and the
+     board and SUMMARY.md say it was reverted and why. Then `D gate`.
+   - **Another version to build or measure against** (the baseline, say): `D scratch <name>
+     [--at <ref>]` makes a throwaway checkout under `.bfw/<run>/scratch/`, with the Copy into
+     worktrees files. `D scratch <name> remove` deletes it, and finish-run deletes any left.
+     Don't make worktrees of your own elsewhere: the guard won't let you force-remove them.
+10. **Before you finish** a task `D run` didn't merge (blocked for good, failed, dropped): `D
+    finish <id>` releases its worktree and data; its branch is kept while unmerged, so say so in
+    the report. For a cloud task it also releases its branch on origin (only once merged) and
+    asks its session to archive itself.
+11. **Gate.** When every task is merged: `D gate` (scripts/check.sh), the acceptance tests and
+    one end-to-end `verify` in the integration worktree. A failure becomes a new task.
+12. **Learn.** Add a line under Working here in the integration worktree's
+    `BRUTE_FORCE_WALL.md` for each thing this run taught about working in this repo that a
+    worker or a later lead would need (a setting, a tool's quirk, a check that has to run a
+    certain way), and commit it with `D commit` before finishing, so it reaches the user's
+    branch with the result. A lesson for the reviewer goes in your report as a line for the
+    user to add to `REVIEW.md`, which you can't edit.
+13. **Finish the run.** Cleanup is part of the run, not an afterthought: the run isn't done
+    until `D finish-run` ends with "audit: nothing left behind". It releases everything the run
+    made (worktrees, branches, merged branches on origin, cloud sessions), stops what still
+    runs in a worktree it removes (a process with a terminal keeps the worktree instead), writes
+    `.bfw/<run>/SUMMARY.md`, deletes the rebuildable build output merges set aside in
+    `.bfw/<run>/leftovers/` (naming what it keeps there) and runs the audit, which also names any process still running in
+    `.bfw/<run>/`. It also checks the user's own local branches
+    against what `D init` recorded: one deleted during the run goes back where it was, and one
+    that moved anywhere but forward is named ("moved during the run"). Put those in the
+    report. The conclusions survive in that summary and in each merge commit, which carries the
+    worker's report. `bfw/<run>/main` is the one judgment call:
+    - **Its work is in the main branch** (the user merged it): finish-run deletes it, here and
+      on origin. The main branch is origin's default branch, else a local `main` or `master`,
+      never the checked-out branch; if the result went elsewhere, `--into <that branch>`. A
+      squash or rebase merge never counts as merged: discard it, giving where it was merged as
+      the reason.
+    - **It holds work the user hasn't taken:** finish-run keeps it, with that reason, and the
+      audit accepts it. Tell the user how to take it (merge it, or a pull request from it),
+      then run finish-run again.
+    - **Its work isn't worth keeping** (a failed approach, a test run): say why, and only with
+      the user's yes, `D finish-run --discard "<why>"`. Never discard code to make the audit
+      pass.
+
+    Anything else the audit lists is your job: fix what keeps it (a dirty worktree, an
+    unmerged task branch), keep it with `L kept <id>... --reason "<why>"`, or, with the user's
+    yes, delete an unmerged branch with `L discard <id> --sha <its tip> --reason "<why>"`.
+    A cloud session is only `asked` to archive itself, and the audit holds until you've seen it
+    go: read its last events with `list_events` (or open the link the audit gives), then
+    `L released <id>...`. The driver starts cloud workers in auto mode, where a session
+    archives itself with no prompt. One started by hand (`start_session`, claude.ai/code)
+    waits at a permission prompt: that's the user's to approve or archive; give them its link.
+14. **Report.** What merged, what was reverted, what didn't and why, the run's cost against its
+    budget and your own estimate against yours (`B status`; yours being the larger is expected), the lines you added under Working here and any you suggest for `REVIEW.md`, what
+    finish-run kept, restored or found moved, and the one step left to the
+    user: taking `bfw/<run>/main` into their branch. Never merge into `main` and never push
+    yourself.
+
+## Rules
+
+- **The mod enforces the run, so expect its denies.** In your session it denies pushing to main,
+  merging a PR, `git reset --hard`, force-deleting a branch or worktree, `git update-ref`, and
+  any command it can't read (a whole command in an unquoted variable, a script piped into a
+  shell from a program it can't follow). In a worker's worktree it also denies edits to the
+  files that judge the work, deleting or moving any branch, and setting a git alias or include
+  (which would act in a later command it doesn't read). Each deny goes to
+  `.bfw/<run>/guard.jsonl`. Every subagent you spawn runs on Haiku unless you ask for Sonnet,
+  never on your own model, and no more than the run's concurrency at once.
+- **Read reports, not transcripts.** A worker's stream is in `.bfw/<run>/workers/`; open it
+  only to debug a failure, and then only its tail.
+- **A task that comes back is yours to decide** (step 8) when the fix is inside the spec: do it
+  yourself, a stronger worker, smaller tasks, or dropping it. What needs the user (a secret, a
+  change to the spec) goes to the user.
+- **Run what you try inside the run.** A server you start to try the work runs in the
+  integration worktree, never in a copy of the repo elsewhere: finish-run stops what still runs
+  in the worktrees it removes, and nothing finds a copy outside them.
+- **Budget:** the lead's share is the larger one, by design. The board stops new starts at 80%
+  of `budget_usd`. Ask the user before raising it (`B budget`), and before your own estimate
+  passes `lead_budget_usd` (`B lead`).
+- **Stop cleanly.** To abort, stop `D run` (TaskStop), `D stop` each running task, `D finish`
+  each, then step 13. `D stop`
+  on a cloud task only blocks it; its `D finish` asks the session to archive itself once its
+  current turn ends.

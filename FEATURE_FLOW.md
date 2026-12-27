@@ -18,6 +18,17 @@ type stripping, Claude Code mods), with evals. No CI: the checks below are run b
 - Full, when the setup skill's templates (`figma-flow/skills/setup/templates`) or figma-flow's scripts change: in `evals/workers-comp-pages`,
   `pnpm install`, `pnpm typecheck`, `pnpm build`, `pnpm test:figma` (set
   `PW_CHROMIUM=/opt/pw-browsers/chromium` where Playwright's own browser build isn't installed)
+- Full: `node --test "brute-force-wall/scripts/*.test.ts"` (the board; the driver, the ledger
+  and cleanup engine against temp git repos with fake `gh` and `claude`; the Stop hook
+  template; the setup skill's templates).
+  Run it once outside the sandbox too: the sandbox blocks `ps`, and the process tests check both
+  cases
+- Full: `cd brute-force-wall/scripts && pnpm install && pnpm typecheck`
+- `pnpm install` leaves an untracked `pnpm-lock.yaml` in a plugin's `scripts/`; the repo commits
+  none, so delete it
+- Full: `claude plugin test brute-force-wall` (the mod's tests in `hooks/register.test.tsx`; the
+  scripts' tests show as not loading, which is expected) and `claude plugin validate
+  brute-force-wall`
 - Targeted: `node --test figma-flow/scripts/export-node.test.ts`
 - Run it: a script prints as Figma plugin code with `node figma-flow/scripts/print.ts <script> <ids>`
   and runs through the Figma MCP's `use_figma`; the eval app runs with `pnpm dev` (port 5174).
@@ -46,3 +57,7 @@ type stripping, Claude Code mods), with evals. No CI: the checks below are run b
 - Every sentence a SKILL.md, a template comment or an eval README adds matches what the code does
   or what was run.
 - An export's last line is a hash of everything above it, and the helper checks it.
+- brute-force-wall: a guard rule (hooks/guard.ts, hooks/shell.ts) comes with rows in both of
+  the guard's tables, what it must deny and what it must let through.
+- brute-force-wall: anything that deletes a branch judges it against a named ref (never the
+  checked-out HEAD) and deletes only the sha it judged (update-ref's old value, a push lease).
