@@ -31,6 +31,8 @@ after(() => {
   }
 });
 
+const APPROVED = "a two-hour run with two runners, at most $20";
+
 type Run = { code: number | null; out: string; err: string };
 
 // The fake worker. Its behaviour for a task comes from $BFW_FAKE_DIR/<task>: a mode word.
@@ -68,6 +70,8 @@ fi
 echo "memory=$CLAUDE_CODE_DISABLE_AUTO_MEMORY claudecode=$CLAUDECODE" >> "$BFW_FAKE_DIR/env.log"
 [ "$1" = purge ] && exit 0
 if [ -n "$BFW_REVIEW" ]; then
+  # its prompt is on stdin: kept in the log with the call
+  cat >> "$BFW_FAKE_DIR/calls.log"
   # a reviewer: $BFW_FAKE_DIR/<task>.review holds one verdict per review, comma-separated
   # (pass, fix, fixobj, garbled, noreport, sleep); past the list, pass
   n=$(cat "$BFW_FAKE_DIR/$BFW_REVIEW.review-n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$BFW_FAKE_DIR/$BFW_REVIEW.review-n"
@@ -937,17 +941,30 @@ const onOrigin = (s: ReturnType<typeof withOrigin>, ref: string, path: string) =
   return r.status === 0 ? r.stdout : undefined;
 };
 
+test("R1 runners start refuses without what the user approved, and starts nothing", () => {
+  const s = withOrigin();
+  for (const more of [[], ["--approved", "  "]]) {
+    const r = s.run(["runners", "start", "--count", "1", ...more]);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /--approved/);
+  }
+  assert.ok(!remoteHas(s, "bfw/r1/runners"));
+});
+
 test("R1 runners start puts the runner script and its queue on origin, writes each runner's brief, and records sessions attached by hand", () => {
   const s = withOrigin();
-  const r = s.ok(["runners", "start", "--count", "2"]);
+  const r = s.ok(["runners", "start", "--count", "2", "--approved", APPROVED]);
   assert.match(r.out, /runners attach r1 --session/);
   assert.match(r.out, /runners attach r2 --session/);
   assert.equal(onOrigin(s, "bfw/r1/runners", ".bfw/runner.ts"), readFileSync(RUNNER, "utf8"));
   assert.deepEqual(JSON.parse(onOrigin(s, "bfw/r1/runners", "runners.json")!), { run: "r1", names: ["r1", "r2"] });
-  assert.match(s.run(["runners", "start", "--count", "1", "--slots", "2"]).err, /one task at a time/);
+  assert.match(s.run(["runners", "start", "--count", "1", "--approved", APPROVED, "--slots", "2"]).err, /one task at a time/);
   assert.ok(remoteHas(s, "bfw/r1/main"), "the integration branch is on origin for the runners");
   const brief = readFileSync(join(s.dir, "briefs", "runner-r2.md"), "utf8");
   assert.match(brief, /node \.bfw\/runner\.ts --run r1 --name r2 --for 540/);
+  assert.ok(brief.includes(`What the user approved, as the lead session recorded it: ${APPROVED}\n`));
+  assert.match(brief, /exactly as written, as the whole command/);
+  assert.doesNotMatch(brief, /Nobody will answer|\{\{/);
   assert.match(brief, /git restore --source=refs\/bfw\/runners --worktree -- \.bfw\/runner\.ts/);
   assert.match(r.out, /doesn't allow Bash\(git restore --source=refs\/bfw\/runners \*\), Bash\(node \.bfw\/runner\.ts \*\)/, "warns that the runner sessions would ask");
 
@@ -956,7 +973,7 @@ test("R1 runners start puts the runner script and its queue on origin, writes ea
   assert.equal(s.run(["runners", "attach", "r1", "--session", "session_01other"]).code, 1, "attached already");
   assert.equal(s.run(["runners", "attach", "r9", "--session", "session_01other"]).code, 1, "no such runner");
   assert.equal(s.run(["runners", "attach", "r2", "--session", "nope"]).code, 1, "not a session id");
-  assert.equal(s.run(["runners", "start", "--count", "1"]).code, 1, "started already");
+  assert.equal(s.run(["runners", "start", "--count", "1", "--approved", APPROVED]).code, 1, "started already");
   const status = s.ok(["runners"]).out;
   assert.match(status, /^r1\thttps:\/\/claude\.ai\/code\/session_01run\tidle$/m);
   assert.match(status, /^r2\t\(no session attached\)\tidle$/m);
@@ -969,7 +986,7 @@ test("R2 a runner task goes to an idle runner, one task each, as an assignment o
   assert.equal(none.code, 1);
   assert.match(none.err, /runners start/);
   assert.equal(s.task("a").state, "todo");
-  s.ok(["runners", "start", "--count", "2"]);
+  s.ok(["runners", "start", "--count", "2", "--approved", APPROVED]);
   s.ok(["start", "a"]);
   s.ok(["start", "b"]);
   assert.deepEqual([s.task("a").worker, s.task("b").worker].sort(), ["runner:r1", "runner:r2"]);
@@ -989,7 +1006,7 @@ test("R2 a runner task goes to an idle runner, one task each, as an assignment o
 test("R3-R4 a runner runs its worker, pushes the report with the cost, and run reviews, merges and finishes it; the runner lets it go, and stops when finish-run deletes the queue", () => {
   const s = withOrigin();
   s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
-  s.ok(["runners", "start", "--count", "1"]);
+  s.ok(["runners", "start", "--count", "1", "--approved", APPROVED]);
   s.ok(["runners", "attach", "r1", "--session", "session_01run"]);
   const m = runnerMachine(s);
   s.ok(["start", "a"]);
@@ -1037,7 +1054,7 @@ test("R3-R4 a runner runs its worker, pushes the report with the cost, and run r
 test("R4 a runner's worker that ends without a report fails the task, saying why", () => {
   const s = withOrigin();
   s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
-  s.ok(["runners", "start", "--count", "1"]);
+  s.ok(["runners", "start", "--count", "1", "--approved", APPROVED]);
   const m = runnerMachine(s);
   s.mode("a", "noreport");
   s.ok(["start", "a"]);
@@ -1050,7 +1067,7 @@ test("R4 a runner's worker that ends without a report fails the task, saying why
 test("R5 a runner task's fix round goes back to its runner, which resumes the worker; the new report merges", () => {
   const s = withOrigin();
   s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
-  s.ok(["runners", "start", "--count", "1"]);
+  s.ok(["runners", "start", "--count", "1", "--approved", APPROVED]);
   const m = runnerMachine(s);
   writeFileSync(join(s.fakes, "a.review"), "fix,pass");
   s.ok(["start", "a"]);
@@ -1072,7 +1089,7 @@ test("R5 a runner task's fix round goes back to its runner, which resumes the wo
 test("R6 stopping a runner task takes it off the queue, and its runner stops the worker and drops its worktree", () => {
   const s = withOrigin();
   s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
-  s.ok(["runners", "start", "--count", "1"]);
+  s.ok(["runners", "start", "--count", "1", "--approved", APPROVED]);
   const m = runnerMachine(s);
   s.mode("a", "sleep");
   s.ok(["start", "a"]);
@@ -1089,7 +1106,7 @@ test("R6 stopping a runner task takes it off the queue, and its runner stops the
 test("R7 the runner skips an assignment it can't trust, and keeps going", () => {
   const s = withOrigin();
   s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
-  s.ok(["runners", "start", "--count", "1"]);
+  s.ok(["runners", "start", "--count", "1", "--approved", APPROVED]);
   const m = runnerMachine(s);
   s.ok(["start", "a"]);
   // a second assignment, written by hand, with a branch outside the run
@@ -2478,4 +2495,100 @@ test("W20 init runs install in the integration worktree; when it fails, init say
   assert.ok(existsSync(join(s.dir, "board.json")) && existsSync(s.integration));
   const ok = setUp();
   assert.match(ok.ok(["init", "--run", "r1", "--base", "main"], runSpec({ install: "true" })).out, /installed in the integration worktree \(true\)/);
+});
+
+test("W21 the spec's merge_check runs on every merge's result, and blocks the merge that breaks it though the task's own check passes", () => {
+  const s = runReady({ merge_check: `echo run >> "$BFW_FAKE_DIR/merge-checks"; ! test -f b/breaks.txt` });
+  writeFileSync(join(s.fakes, "b.sh"), "mkdir -p b; echo ok > b/done.txt; echo x > b/breaks.txt\n");
+  s.mode("b", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b", ["a"])] }));
+  const r = driveUntil(s, () => s.task("b").state === "blocked");
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.equal(s.task("a").state, "merged");
+  assert.equal(s.task("b").blocked_at, "merge");
+  assert.match(s.task("b").reason, /merge_check failed on the merged result \(exit 1\)/);
+  assert.ok(!existsSync(join(s.integration, "b")), "b didn't merge");
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  assert.equal(readFileSync(join(s.fakes, "merge-checks"), "utf8").trim().split("\n").length, 2);
+});
+
+test("W22 a rerun of an earlier task's check leaves out the plain commands it starts with that this merge's own check has just run, and nothing else", () => {
+  const s = runReady();
+  const log = (x: string) => `echo ${x} >> "$BFW_FAKE_DIR/ran"`;
+  writeFileSync(join(s.fakes, "build"), `#!/bin/sh\necho build >> "$BFW_FAKE_DIR/ran"\n`);
+  chmodSync(join(s.fakes, "build"), 0o755);
+  const build = `${s.fakes}/build --quick`;
+  writeFileSync(join(s.fakes, "c.sh"), "mkdir -p c; echo ok > c/done.txt; echo x > a/extra.txt; echo x > b/extra.txt\n");
+  s.mode("c", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [
+    { ...runTask("a"), done_check: `${build} && ${log("a")} && test -f a/done.txt` },
+    { ...runTask("b", ["a"]), done_check: `cd b && ${log("b")} && test -f done.txt` },
+    { ...runTask("c", ["b"]), files: ["c/**", "a/extra.txt", "b/extra.txt"], done_check: `${build} && ${log("c")} && test -f c/done.txt` },
+  ] }));
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.deepEqual(readFileSync(join(s.fakes, "ran"), "utf8").trim().split("\n"), ["build", "a", "b", "build", "c", "a", "b"]);
+});
+
+test("W22 a shared cd stays in the rerun: the rest of the check depends on it", () => {
+  const s = runReady();
+  writeFileSync(join(s.fakes, "b.sh"), "echo ok > a/two.txt\n");
+  s.mode("b", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), done_check: "cd a && test -f done.txt" }, { ...runTask("b", ["a"]), files: ["a/two.txt"], done_check: "cd a && test -f two.txt" }] }));
+  const r = drive(s);
+  assert.equal(r.code, 0, r.err + r.out);
+});
+
+test("W23 rereview gives a task whose reviewer was cut off a fresh one on the same commit; it refuses any other blocked task", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  writeFileSync(join(s.fakes, "a.review"), "noreport,pass");
+  s.mode("b", "blocked");
+  driveUntil(s, () => s.task("a").state === "blocked" && s.task("b").state === "blocked");
+  const sha = s.task("a").verified_sha;
+  assert.equal(s.run(["rereview", "b"]).code, 1);
+  assert.equal(s.task("b").state, "blocked");
+  s.ok(["rereview", "a"]);
+  assert.equal(s.task("a").state, "review");
+  assert.equal(s.task("a").verified_sha, sha);
+  drive(s);
+  assert.equal(s.task("a").state, "merged");
+  assert.equal(reviews(s).length, 2);
+});
+
+test("W24 remerge has run merge a task blocked at its merge again; it refuses one that isn't", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), done_check: `test -f "$BFW_FAKE_DIR/env-ok" && test -f a/done.txt` }, runTask("b")] }));
+  s.mode("b", "blocked");
+  driveUntil(s, () => s.task("a").state === "blocked" && s.task("b").state === "blocked");
+  assert.match(s.run(["remerge", "b"]).err, /not at its merge/);
+  writeFileSync(join(s.fakes, "env-ok"), "");
+  s.ok(["remerge", "a"]);
+  assert.equal(s.task("a").state, "blocked", "run does it, not remerge");
+  drive(s);
+  assert.equal(s.task("a").state, "merged");
+  assert.deepEqual(openFor(s, "a"), []);
+});
+
+test("W25 a review prompt too long for one argument still reaches the reviewer, with the worker's latest report", () => {
+  const s = runReady();
+  writeFileSync(join(s.fakes, "a.sh"), `mkdir -p a; echo ok > a/done.txt; "$BFW_NODE" -e 'require("fs").writeFileSync("a/big.txt", "0123456789\\n".repeat(13000))'\n`);
+  s.mode("a", "script");
+  writeFileSync(join(s.fakes, "a.review"), "fix,pass");
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  const r = driveUntil(s, () => s.task("a").state === "merged");
+  assert.equal(s.task("a").state, "merged", r.err + r.out);
+  const first = readFileSync(join(s.dir, "workers", "a.review0.prompt.md"), "utf8");
+  assert.ok(first.length > 131_072, String(first.length));
+  assert.match(first, /## The worker's report\n\na done/);
+  assert.doesNotMatch(first, /after a fix round/);
+  assert.match(readFileSync(join(s.dir, "workers", "a.review1.prompt.md"), "utf8"), /Its latest one, after a fix round/);
+});
+
+test("W26 the driver leaves none of its own fetch refs behind", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [runnerTask("a")] }));
+  s.ok(["runners", "start", "--count", "1", "--approved", APPROVED]);
+  s.ok(["start", "a"]);
+  assert.equal(sh(s.repo, "git", "for-each-ref", "refs/bfw-fetched"), "");
 });

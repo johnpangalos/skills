@@ -575,3 +575,44 @@ test("in a worker's session the guard denies git config that sets an alias or an
   ]
   for (const cmd of reads) expect([cmd, wouldDeny('Bash', { command: cmd }, CWD)]).toEqual([cmd, undefined])
 })
+
+test('the pane marks a local worker gone quiet, and a runner that may be waiting for an answer, with its link', async ($, on) => {
+  const { files } = engine(on)
+  const now = Date.parse('2026-01-01T12:00:00Z')
+  const ago = (min: number) => new Date(now - min * 60_000).toISOString()
+  on('clock.now', () => ({ value: now }))
+  on('fs.stat', (_, e) => {
+    const quiet = (e as { path: string }).path.endsWith('/quiet.a1.r1.jsonl')
+    return { value: { kind: 'file', size: 1, mtimeMs: now - (quiet ? 20 : 2) * 60_000, isLink: false } } as never
+  })
+  for (const log of ['quiet.a1.r1', 'busy']) files[`${CWD}/.bfw/r1/workers/${log}.jsonl`] = '{}'
+  files[`${CWD}/.bfw/r1/runners.json`] = JSON.stringify({ names: ['r1', 'r2', 'r3', 'r4', 'r5'], sessions: { r1: 'session_01a', r2: 'session_01b', r3: 'session_01c', r4: 'javascript:x' } })
+  const on_ = (worker: string, id: string, min: number, state = 'running') => ({ id, state, backend: 'runner', worker: `runner:${worker}`, started_at: ago(min) })
+  files[`${CWD}/.bfw/r1/board.json`] = JSON.stringify({ ...BOARD, tasks: [
+    { id: 'quiet', state: 'running', backend: 'local', attempts: 1, rounds: 1 },
+    { id: 'busy', state: 'running', backend: 'local' },
+    on_('r1', 'never', 16),
+    on_('r2', 'early', 80, 'merged'),
+    on_('r2', 'next', 16),
+    on_('r3', 'fresh', 3),
+  ] })
+  await $.session.start({ cwd: CWD, surface: 'desktop', isInteractive: true })
+  // the pane fills in after the command answers: a few more commands give it the time
+  for (let i = 0; i < 5; i++) await $.command.run(bfw('status'))
+  const ui = await $.ui.mount({
+    plugin: 'brute-force-wall',
+    component: 'Pane',
+    requestId: 'bfw',
+    surface: 'desktop',
+    props: { title: 'brute-force-wall', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },
+  })
+  const row = async (text: RegExp) => (await ui.find({ type: 'Text', text }))?.text ?? ''
+  expect(await row(/^quiet ·/)).toContain('quiet for 20 min')
+  expect(await row(/^busy ·/)).not.toContain('quiet for')
+  expect(await row(/^r1 ·/)).toContain('never for 16 min · may be waiting for you')
+  expect(await row(/^r2 ·/)).toBe('r2 · next for 16 min')
+  expect(await row(/^r3 ·/)).toBe('r3 · fresh for 3 min')
+  expect(await row(/^r4 ·/)).toBe('r4 · no session')
+  expect(await row(/^r5 ·/)).toBe('r5 · no session')
+  await ui.unmount()
+})
