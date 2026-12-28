@@ -45,6 +45,7 @@ export type Board = {
   spec: { goal: string; done: string[]; out_of_scope: string[] };
   budget_usd?: number;
   install?: string; // run in each new worktree before its worker, and before each merge's check
+  merge_check?: string; // run on each merge's result, besides the tasks' own checks
   base?: string; // the commit the run started from
   concurrency: number;
   paused: boolean;
@@ -91,7 +92,7 @@ function splitNote(board: Board): string {
 const PAUSE_AT = 0.8; // dispatch stops once this share of the run's budget is spent
 
 const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdin)
-  init    {goal, done[], out_of_scope[], budget_usd?, lead_budget_usd?, concurrency?, install?, base?}
+  init    {goal, done[], out_of_scope[], budget_usd?, lead_budget_usd?, concurrency?, install?, merge_check?, base?}
   add     {tasks: [{id, title, brief?, files[], depends_on[], done_check, backend: local|cloud|runner|subagent, model, budget_usd?}]}
           (title names the task; brief says in full what to do, and reaches the worker and reviewer)
   edit    {id, done_check?, depends_on?, brief?}   a todo, blocked or failed task's check, dependencies or brief
@@ -99,7 +100,7 @@ const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdi
           running → failed | split | blocked; review → running (one fix round) | failed | blocked;
           blocked | failed → todo (another worker, on the same branch; not a cloud or runner task, and
           model may change) | merged (the lead did the work itself); todo → failed (dropped,
-          with the reason)
+          with the reason) | review (its reviewer was cut off before a verdict; the driver's rereview)
   worker  {id, worker}     record the pid of a running task's worker (the driver claims the task
                            with move first, then starts the worker)
   report  {id, text}       read a worker's \`\`\`bfw-report block and move the task by it
@@ -135,6 +136,7 @@ const OPS: Record<string, Op> = {
     if (input.budget_usd !== undefined) board.budget_usd = money(input.budget_usd, "budget_usd");
     if (input.lead_budget_usd !== undefined) board.lead_budget_usd = money(input.lead_budget_usd, "lead_budget_usd");
     if (input.install !== undefined) board.install = str(input.install, "install");
+    if (input.merge_check !== undefined) board.merge_check = str(input.merge_check, "merge_check");
     if (input.base !== undefined) {
       if (typeof input.base !== "string" || !SHA.test(input.base)) throw new Fail("base must be a commit sha");
       board.base = input.base;
@@ -295,7 +297,9 @@ const OPS: Record<string, Op> = {
 // ---------- rules ----------
 
 function move(board: Board, t: Task, to: State, input: Record<string, unknown>): void {
-  if (!MOVES[t.state]?.includes(to)) throw new Fail(`${t.id} can't go from ${t.state} to ${to}`);
+  // a review cut off before its verdict (run was stopped) is run again on the same commit
+  const cutOff = t.state === "blocked" && to === "review" && (t.reason ?? "").startsWith("review: the reviewer exited without a verdict") && input.verified_sha === t.verified_sha;
+  if (!cutOff && !MOVES[t.state]?.includes(to)) throw new Fail(`${t.id} can't go from ${t.state} to ${to}`);
   if (to === "running" && t.state === "todo") {
     const why = whyNot(board, t);
     if (why !== undefined) throw new Fail(`${t.id} can't start: ${why}`);

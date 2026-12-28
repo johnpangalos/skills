@@ -34,7 +34,9 @@ files, prove it with the done check, and report honestly.
    your report. The Stop hook runs your done check and sends you back if it fails.
 4. Your report's `verified_sha` is the commit you just checked (`git rev-parse HEAD`). Only
    that exact commit merges, so if you change anything, commit and check again.
-5. Stop every process you started: servers, watchers, background jobs. List any you couldn't.
+5. Only say a failing test "also fails without my change" if you ran it on the commit you started
+   from, built there. Otherwise say it fails and that you don't know since when.
+6. Stop every process you started: servers, watchers, background jobs. List any you couldn't.
    Locally, the driver stops what you leave when your task finishes, so don't spend turns on
    one the sandbox won't let you see or stop.
 

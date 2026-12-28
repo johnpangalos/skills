@@ -1,7 +1,9 @@
 // brute-force-wall's mod. It gives the lead:
 //   - the bfw_board tool: the board ops (scripts/board.ts) without a shell;
 //   - /bfw status | pause | resume | budget <usd> | cleanup [--apply] [--include-remote] | abort | pane;
-//   - a pane with the current run's tasks, refreshed from board.json;
+//   - a pane with the current run's tasks, refreshed from board.json: a local worker whose log has
+//     stopped growing says so, and each cloud runner has a row with its session's link, marked when
+//     it has had its task so long that it may be waiting for an answer;
 //   - the judge guard. In a run it denies what could undo or bypass the run's checks: in the lead's
 //     session, git and gh commands (push to main, merge a PR, reset --hard, force deletes); in a
 //     worker's worktree, those and edits to the files that judge the work. It reads commands
@@ -16,13 +18,17 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { BfwBoardView } from '../types'
+import type { BfwBoardView, BfwRunnerView } from '../types'
 import { normal, wouldDeny } from './guard.ts'
 
 const PANE = 'bfw'
 const TOOL = 'bfw_board'
 const OPS = ['add', 'move', 'report', 'cost', 'pause', 'resume', 'budget', 'next', 'show', 'status']
-const board = atom({ plugin: 'brute-force-wall', key: 'board' } as const, null, { shape: 'board-1' })
+const MIN = 60_000
+const QUIET = 15 * MIN // a local worker that wrote nothing to its log for this long is worth a look
+const LONG = 60 * MIN // a runner this long on one task is worth a look
+const FIRST = 15 * MIN // and one that hasn't finished anything yet, sooner: it may never have started
+const board = atom({ plugin: 'brute-force-wall', key: 'board' } as const, null, { shape: 'board-2' })
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -110,7 +116,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e)) // a policy that fails leaves the spawn as asked
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Link, Text } = $.ui.resolve(e)
     const b = await read($, board)
     if (b === null) return <Text dimColor>No brute-force-wall run here.</Text>
     const budget = b.budget_usd === undefined ? '' : ` of $${b.budget_usd}`
@@ -127,7 +133,17 @@ export const register: Register = on => {
             {t.id} · {t.state} · {t.backend}
             {t.rounds > 0 ? ' · fix round' : ''} · ${t.cost_usd.toFixed(2)}
             {t.reason ? ` · ${t.reason.slice(0, 60)}` : ''}
+            {t.quiet ? ` · ${t.quiet}` : ''}
           </Text>
+        ))}
+        {(b.runners ?? []).map(r => (
+          <Box gap={1}>
+            <Text color={r.look ? 'warning' : undefined} dimColor={!r.look}>
+              {r.name} · {r.doing}
+              {r.look ? ' · may be waiting for you' : ''}
+            </Text>
+            {r.url && <Link href={r.url}>open</Link>}
+          </Box>
         ))}
       </Box>
     )
@@ -204,14 +220,64 @@ async function refresh($: EngineInterface): Promise<void> {
 async function refreshNow($: EngineInterface): Promise<void> {
   const dir = await runDir($)
   const file = dir === undefined ? undefined : `${dir}/board.json`
-  const view = file !== undefined && (await $.fs.exists(file)) ? toView(JSON.parse(await $.fs.read(file))) : null
+  const view = dir !== undefined && file !== undefined && (await $.fs.exists(file)) ? await viewOf($, dir, JSON.parse(await $.fs.read(file))) : null
   const before = await read($, board)
   if (JSON.stringify(before) !== JSON.stringify(view)) await update($, board, () => view)
 }
 
+// The board without those signs when they can't be read: the tasks matter more.
+async function viewOf($: EngineInterface, dir: string, raw: RawBoard): Promise<BfwBoardView> {
+  try {
+    return await withSigns($, dir, raw)
+  } catch {
+    return toView(raw)
+  }
+}
+
+// The board's view with the signs of a worker that is stuck: how long a local worker's log has been
+// still, and what each runner has had since when. A runner's session can't be read from here, so
+// this says only that it is worth a look.
+async function withSigns($: EngineInterface, dir: string, raw: RawBoard): Promise<BfwBoardView> {
+  const view = toView(raw)
+  const now = await $.clock.now()
+  const tasks = Array.isArray(raw.tasks) ? raw.tasks : []
+  for (const [i, t] of tasks.entries()) {
+    const shown = view.tasks[i]
+    if (shown === undefined || shown.state !== 'running' || shown.backend !== 'local') continue
+    const log = `${dir}/workers/${shown.id}${typeof t.attempts === 'number' && t.attempts > 0 ? `.a${t.attempts}` : ''}${shown.rounds > 0 ? `.r${shown.rounds}` : ''}.jsonl`
+    if (!(await $.fs.exists(log))) continue
+    const still = now - (await $.fs.stat(log)).mtimeMs
+    if (still >= QUIET) shown.quiet = `quiet for ${minutes(still)}`
+  }
+  const file = `${dir}/runners.json`
+  if (await $.fs.exists(file)) view.runners = runnerViews(JSON.parse(await $.fs.read(file)), tasks, now)
+  return view
+}
+
+type RawTask = Partial<BfwBoardView['tasks'][number]> & { attempts?: unknown; worker?: unknown; started_at?: unknown }
+type RawBoard = Partial<Omit<BfwBoardView, 'tasks'>> & { tasks?: RawTask[] }
+
+function runnerViews(r: { names?: unknown; sessions?: Record<string, unknown> }, tasks: RawTask[], now: number): BfwRunnerView[] {
+  return (Array.isArray(r.names) ? r.names : []).map(n => {
+    const name = String(n)
+    const session = r.sessions?.[name]
+    const url = typeof session === 'string' && /^(session_|cse_)[\w-]+$/.test(session) ? `https://claude.ai/code/${session}` : undefined
+    const mine = tasks.filter(t => t.worker === `runner:${name}`)
+    const t = mine.find(x => x.state === 'running')
+    if (t === undefined) return { name, url, doing: url === undefined ? 'no session' : 'idle', look: false }
+    const since = Date.parse(String(t.started_at))
+    if (Number.isNaN(since)) return { name, url, doing: String(t.id), look: false }
+    return { name, url, doing: `${String(t.id)} for ${minutes(now - since)}`, look: now - since >= (mine.length > 1 ? LONG : FIRST) }
+  })
+}
+
+function minutes(ms: number): string {
+  return `${Math.floor(ms / MIN)} min`
+}
+
 // The board as the pane draws it, each field coerced: a board.json some other version wrote, or
 // one edited by hand, still draws.
-function toView(b: Partial<BfwBoardView>): BfwBoardView {
+function toView(b: RawBoard): BfwBoardView {
   const money = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : 0)
   return {
     run: String(b.run ?? '?'),

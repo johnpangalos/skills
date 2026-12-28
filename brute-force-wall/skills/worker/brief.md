@@ -37,6 +37,8 @@ The task is done when this command passes, run from the worktree's root:
   merges only that exact commit, so commit nothing after you check. `scripts/check.sh` may
   fail on other tasks' acceptance tests, which pass once those tasks merge: leave those, and
   say so in your report.
+- Say that a failing test also fails without your change only if you ran it on the commit you
+  started from, built there. Otherwise say you don't know since when it fails.
 - Stop every process you started (servers, watchers) before you report, and list any you
   couldn't stop. Don't spend turns on one the sandbox won't let you see or stop: list it, and
   the driver stops it when your task finishes.

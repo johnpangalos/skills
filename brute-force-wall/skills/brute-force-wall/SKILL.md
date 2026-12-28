@@ -51,7 +51,7 @@ Plan with it; the driver puts that section into every worker's brief.
 1. **Intake.** Read the request and the code it touches. Pick a short run name (`a-z0-9-`).
 2. **Spec.** `D init --run <run> --base <branch> --in <spec file>`, the spec as `{"goal",
    "done": [testable statements], "out_of_scope": [...], "budget_usd", "lead_budget_usd",
-   "concurrency": 6, "install"}`. `budget_usd` is the board's: workers and reviewers.
+   "concurrency": 6, "install", "merge_check"}`. `budget_usd` is the board's: workers and reviewers.
    `lead_budget_usd` is yours, for your own planning, measuring and fixing. **Expect yours to
    be the larger share, and that's the design working:** Haiku workers cost cents a task, and
    the judgment the run needs (the plan, the checks, deciding what to keep) is yours. A run
@@ -63,6 +63,11 @@ Plan with it; the driver puts that section into every worker's brief.
    your own tests run there, in each task's worktree before its
    worker starts and in the integration worktree before each merge's check, since a task may
    change them. Leave it out only where nothing needs installing.
+   `merge_check` is a command that every merge's result must pass besides the tasks' own checks:
+   the repo's wider tests, built and run on the combined code, in a few minutes at most (it stops
+   at 15). A break that no single task's check looks at then blocks the merge that caused it,
+   instead of turning up at the gate behind twenty others. See it pass on the base first, or the
+   first merge blocks. Leave it out only for a run of a few small tasks.
    A finished run's name can be used again: `D init` moves its folder to `.bfw/<run>.<n>`. It makes the
    integration branch `bfw/<run>/main` and its worktree `.bfw/<run>/worktrees/_integration`.
 3. **Acceptance tests.** In the integration worktree, write tests under `tests/acceptance/`
@@ -99,6 +104,8 @@ Plan with it; the driver puts that section into every worker's brief.
      `depends_on`, or it stays out of the check. A check runs the code the way the product
      does (the same runtime, renderer or environment): a test in a different one misses what
      breaks only in the real one.
+   - **A follow-up to an earlier task** lists every file it will need as its own, the earlier
+     task's included: a worker that needs one more file has to stop and ask.
    - **Shared files** (the build config, the dependency manifest) belong to one task at a time. Fixes to
      them that later tasks turn up come back to you, so plan the shared config as early, small
      tasks, and expect to fix some of it yourself.
@@ -142,13 +149,17 @@ Plan with it; the driver puts that section into every worker's brief.
      reviews a task twice. (With `--timeout-sec` it also exits 2 at the timeout, workers still
      running.)
 
-   Runner tasks: before `D run`, `D runners start --count <n>`, one runner per worker you want
+   Runner tasks: before `D run`, `D runners start --count <n> --approved "<text>"`, one runner per worker you want
    at once (board concurrency at least n). A runner runs one task at a time, so every worker
    has a cloud machine's CPU and RAM to itself. It pushes `bfw/<run>/runners`, the queue the driver writes, and starts each
    runner's cloud session; if it says one didn't start, start it with `start_session`
    (`target: "cloud"`, in auto mode if it takes a mode), the brief file it names as the
    prompt, then `D runners attach <name> --session <its id>`. That is the user's one approval
-   per runner. Each runner session runs `.bfw/runner.ts` from the queue, which starts every
+   per runner. `<text>` goes into each runner's brief: what the user said yes to in this session,
+   with the time and money limits they set, and nothing they didn't say. Look at every runner
+   session in its first two minutes: one may stop to ask, or wait at a permission prompt, and
+   only the user can answer that, so give them its link. Later, `D runners` and the pane show how
+   long each has had its task. Each runner session runs `.bfw/runner.ts` from the queue, which starts every
    task given to it as a fresh Haiku worker on its machine and pushes the result with what it
    cost; `D run` then gives tasks to idle runners, reviews, fixes and merges them as it does
    local ones. `D runners` shows each runner and its tasks; a runner whose tasks stop reporting
@@ -182,7 +193,11 @@ Plan with it; the driver puts that section into every worker's brief.
      unrebased). `--note "<text>"` puts a word from you in its brief.
    - **Blocked at its merge by something outside the task** (a missing install, a fix the
      check needed on the integration branch): fix that, then `D merge <id>` again and, once it
-     merges, `D finish <id>`.
+     merges, `D finish <id>`. While `D run` is working, `D remerge <id>` instead: run does both,
+     so your merge never meets one of its own in the integration worktree. For the same reason,
+     don't `D commit` while a merge is being checked.
+   - **Its review was cut off** (you stopped `D run` while a reviewer worked): `D rereview <id>`
+     gives the same commit a fresh reviewer.
    - **A wrong plan** (a done check that needs a sibling's work, a missing dependency): `D edit
      <id> --done-check "<cmd>" --depends-on "<a,b>"` on a todo, blocked or failed task, then
      retry it.
@@ -209,6 +224,16 @@ Plan with it; the driver puts that section into every worker's brief.
     asks its session to archive itself.
 11. **Gate.** When every task is merged: `D gate` (scripts/check.sh), the acceptance tests and
     one end-to-end `verify` in the integration worktree. A failure becomes a new task.
+    - **A suite that takes more than about ten minutes is split over the runners**, so do this
+      before you finish the run, and once about halfway as well. Add one `runner` task per
+      runner whose brief is only "run part i of n and commit its results", with its own results
+      file as its `files`, and a done check that the file holds a result for every test of that
+      part (failing tests are results, not a failed task). Then read the files together. Timings
+      are the exception: they need one quiet machine, one after another.
+    - **"It failed before the run too" is a claim to check**, a worker's or your own: run that
+      test on the base (`D scratch base`, built there), from inside that checkout, and make sure
+      it's the base's own build that runs. A program started from another folder may load that
+      folder's files.
 12. **Learn.** Add a line under Working here in the integration worktree's
     `BRUTE_FORCE_WALL.md` for each thing this run taught about working in this repo that a
     worker or a later lead would need (a setting, a tool's quirk, a check that has to run a
