@@ -2592,3 +2592,232 @@ test("W26 the driver leaves none of its own fetch refs behind", () => {
   s.ok(["start", "a"]);
   assert.equal(sh(s.repo, "git", "for-each-ref", "refs/bfw-fetched"), "");
 });
+
+// ---------- a focus, sync, compare and offer ----------
+
+const FOCUS = { focus: "Make real pages faster. Rank by what a person would notice.", stop: "a search finds nothing worth fixing, or the budget is spent" };
+
+test("O1 a run's focus and when it stops reach every worker's brief, the status and the summary", () => {
+  const s = runReady({ ...FOCUS, done: [] });
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  assert.equal(drive(s).code, 0);
+  const brief = readFileSync(join(s.dir, "briefs", "a.md"), "utf8");
+  assert.match(brief, /which decides what is worth doing: Make real pages faster\. Rank by what a person would notice\.\n\nThe run is done when:\n- a search finds nothing worth fixing, or the budget is spent\n/);
+  assert.match(readFileSync(join(s.dir, "workers", "a.review0.prompt.md"), "utf8"), /Make real pages faster/);
+  s.ok(["finish-run", "--discard", "test"]);
+  assert.match(readFileSync(join(s.dir, "SUMMARY.md"), "utf8"), /Focus: Make real pages faster[^\n]*\n\nStops: a search finds nothing/);
+  const plain = runReady();
+  plain.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
+  drive(plain);
+  assert.doesNotMatch(readFileSync(join(plain.dir, "briefs", "a.md"), "utf8"), /\{\{FOCUS\}\}|decides what is worth doing/);
+});
+
+test("O2 run --wake returns when the named task merges while another still works, and the next run carries on", () => {
+  const s = runReady();
+  s.mode("b", "sleep");
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  assert.match(s.run(["run", "--wake", "nope"]).err, /nope/);
+  const r = s.run(["run", "--wake", "a"], "", { BFW_RUN_POLL_MS: "100" });
+  assert.equal(r.code, 2, r.err + r.out);
+  assert.match(r.out, /you asked to be woken[^\n]*\n  a: merged/);
+  assert.equal(s.task("b").state, "running");
+  assert.match(s.run(["run", "--wake", "a"]).err, /merged already/);
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("fix-from-a", ["a"])] }));
+  assert.equal(s.run(["run", "--wake", "fix-from-a"], "", { BFW_RUN_POLL_MS: "100" }).code, 2);
+  assert.equal(s.task("fix-from-a").state, "merged");
+  s.ok(["stop", "b"]);
+});
+
+// the main branch moves on: a commit in the user's checkout
+function mainMoves(s: ReturnType<typeof setUp>, file: string, text: string): string {
+  mkdirSync(join(s.repo, file, ".."), { recursive: true });
+  writeFileSync(join(s.repo, file), text);
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", `main: ${file}`);
+  return sh(s.repo, "git", "rev-parse", "HEAD");
+}
+
+test("O3 sync brings the newest main branch in after every merged task's check and merge_check pass, and scratch then measures against it", () => {
+  const s = runReady({ merge_check: `echo run >> "$BFW_FAKE_DIR/merge-checks"` });
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  assert.equal(drive(s).code, 0);
+  assert.match(s.ok(["sync"]).out, /already holds main/);
+  const sha = mainMoves(s, "news.txt", "new\n");
+  const before = readFileSync(join(s.fakes, "merge-checks"), "utf8").length;
+  assert.match(s.ok(["sync"]).out, /now holds main \([0-9a-f]{12}\), and every merged task's check passes/);
+  assert.ok(readFileSync(join(s.fakes, "merge-checks"), "utf8").length > before);
+  assert.ok(existsSync(join(s.integration, "news.txt")) && existsSync(join(s.integration, "a", "done.txt")));
+  assert.equal(sh(s.integration, "git", "merge-base", "HEAD", "main"), sha);
+  assert.equal(s.board().synced, sha);
+  assert.ok(!existsSync(join(s.dir, "run.pid")), "its claim is gone");
+  s.ok(["scratch", "base"]);
+  assert.ok(existsSync(join(s.dir, "scratch", "base", "news.txt")));
+});
+
+test("O4 a sync that breaks merged work changes nothing and names every check that fails; sync resolve leaves it to fix, and continue checks it again", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: ["a", "b", "c"].map(id => ({ ...runTask(id), done_check: `test -f ${id}/done.txt && ! grep -q ${id} breaks` })) }));
+  // grep fails on a missing file, so the checks pass until main brings one naming the task
+  assert.equal(drive(s).code, 0);
+  const head = sh(s.integration, "git", "rev-parse", "HEAD");
+  mainMoves(s, "breaks", "a\nc\n");
+  const r = s.run(["sync"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /a's done_check fails[\s\S]*c's done_check fails[\s\S]*Nothing changed/);
+  assert.doesNotMatch(r.err, /b's done_check/);
+  assert.equal(sh(s.integration, "git", "rev-parse", "HEAD"), head);
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  assert.equal(s.run(["sync", "resolve"]).code, 1);
+  assert.match(s.run(["run"]).err, /a sync waits/);
+  assert.match(s.run(["commit", "--message", "x"]).err, /a sync waits/);
+  assert.match(s.run(["finish-run"]).err, /a sync waits/);
+  assert.match(s.run(["sync"]).err, /waits in the integration worktree already/);
+  assert.match(s.run(["sync", "continue"]).err, /a's done_check fails[\s\S]*still waits/);
+  writeFileSync(join(s.integration, "breaks"), "nothing\n");
+  s.ok(["sync", "continue"]);
+  assert.equal(sh(s.integration, "git", "log", "-1", "--format=%P").split(" ").length, 2, "a merge of main");
+  assert.equal(readFileSync(join(s.integration, "breaks"), "utf8"), "nothing\n");
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  assert.match(s.run(["sync", "continue"]).err, /no sync waits/);
+});
+
+test("O5 a sync that conflicts names the files; continue refuses conflict markers, and abort puts everything back", () => {
+  const s = runReady();
+  s.mode("a", "readme");
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), files: ["README"], done_check: "grep -q a README" }] }));
+  assert.equal(drive(s).code, 0);
+  const head = sh(s.integration, "git", "rev-parse", "HEAD");
+  mainMoves(s, "README", "main's own a\n");
+  assert.match(s.run(["sync"]).err, /conflicts with the run's work in README/);
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  s.run(["sync", "resolve"]);
+  assert.match(s.run(["sync", "continue"]).err, /README still has conflict markers/);
+  s.ok(["sync", "abort"]);
+  assert.equal(sh(s.integration, "git", "rev-parse", "HEAD"), head);
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  assert.equal(readFileSync(join(s.integration, "README"), "utf8"), "from a\n");
+  s.run(["sync", "resolve"]);
+  writeFileSync(join(s.integration, "README"), "both a\n");
+  s.ok(["sync", "continue"]);
+  assert.equal(readFileSync(join(s.integration, "README"), "utf8"), "both a\n");
+});
+
+test("O6 while run works, sync is run's to do; one that fails brings run back to the lead", async () => {
+  const s = runReady();
+  s.mode("b", "sleep");
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), done_check: "test -f a/done.txt && ! grep -q a breaks" }, runTask("b")] }));
+  const child = spawn(process.execPath, [DRIVER, "run", "--dir", s.dir], { cwd: s.repo, env: { ...s.env, BFW_RUN_POLL_MS: "100" }, stdio: ["ignore", "pipe", "pipe"] });
+  let said = "";
+  child.stdout.on("data", d => (said += d));
+  child.stderr.on("data", d => (said += d));
+  const ended = new Promise<number | null>(r => child.on("exit", r));
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 300 && !ok(); i++) await new Promise(r => setTimeout(r, 100));
+    assert.ok(ok(), said);
+  };
+  await until(() => s.board().tasks[0].state === "merged");
+  mainMoves(s, "news.txt", "new\n");
+  assert.match(s.ok(["sync"]).out, /run is working/);
+  assert.match(s.run(["sync", "resolve"]).err, /already running/);
+  await until(() => existsSync(join(s.integration, "news.txt")) && s.board().synced !== undefined);
+  mainMoves(s, "breaks", "a\n");
+  s.ok(["sync"]);
+  assert.equal(await ended, 2, said);
+  assert.match(said, /a's done_check fails[\s\S]*needs the lead: the sync/);
+  assert.equal(s.task("b").state, "running", "the worker goes on");
+  s.ok(["stop", "b"]);
+});
+
+test("O7 compare runs a command on two builds by turns, says whether the difference is real, and leaves no checkout", () => {
+  const s = initialised();
+  writeFileSync(join(s.integration, "size.txt"), "80\n");
+  s.ok(["commit", "--message", "smaller"]);
+  const measure = `printf '%s ' "$(cat built)" >> "$BFW_FAKE_DIR/turns"; n=$(cat size.txt 2>/dev/null || echo 100); echo "size: $n"`;
+  const r = s.ok(["compare", "--command", measure, "--build", "(cat size.txt 2>/dev/null || echo base) > built", "--read", "number", "--pairs", "6"]);
+  assert.match(r.out, /a: [0-9a-f]{40} \([0-9a-f]{12}\): 100\nb: bfw\/r1\/main \([0-9a-f]{12}\): 80\n/);
+  assert.match(r.out, /real: b is better, 20\.0% less than a \(95% range: 20\.0% less to 20\.0% less\)/);
+  assert.equal(readFileSync(join(s.fakes, "turns"), "utf8").trim(), "base 80 base 80 80 base base 80 80 base base 80 80 base", "one of each uncounted, then who goes first alternates");
+  assert.ok(!existsSync(join(s.dir, "scratch")) || sh(s.dir, "ls", "scratch") === "");
+  assert.equal(JSON.parse(readFileSync(join(s.dir, "measures.jsonl"), "utf8")).a.values.length, 6);
+  assert.match(s.ok(["compare", "--command", "cat size.txt || echo 100", "--read", "number", "--better", "more", "--pairs", "6"]).out, /real: b is worse/);
+  assert.match(s.ok(["compare", "--command", "echo 5", "--read", "number", "--pairs", "6"]).out, /noise: no difference shown/);
+});
+
+test("O7 compare uses a scratch checkout as it stands, times by default, and refuses what it can't judge", () => {
+  const s = initialised();
+  s.ok(["scratch", "slow"]);
+  writeFileSync(join(s.dir, "scratch", "slow", "wait"), "0.15\n");
+  const r = s.ok(["compare", "--a", "slow", "--b", "main", "--command", "sleep $(cat wait 2>/dev/null || echo 0.01)", "--pairs", "6"]);
+  assert.match(r.out, /a: scratch checkout slow [^\n]* ms\n[\s\S]*real: b is better/);
+  assert.ok(existsSync(join(s.dir, "scratch", "slow", "wait")), "the lead's own checkout stays");
+  assert.match(s.run(["compare", "--command", "true", "--pairs", "5"]).err, /from 6/);
+  assert.match(s.run(["compare", "--command", "echo none", "--read", "number"]).err, /no number/);
+  assert.match(s.run(["compare", "--command", "echo why; exit 3"]).err, /exit 3\): why/);
+  assert.match(s.run(["compare", "--command", "true", "--build", "echo broken; false"]).err, /building [\s\S]*broken/);
+  assert.equal(sh(s.dir, "ls", "scratch"), "slow");
+});
+
+test("O8 offer makes a branch of only the tasks picked, on the newest main branch, once their checks pass there", () => {
+  const s = runReady();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b"), runTask("c", ["b"]), runTask("d")] }));
+  s.mode("d", "blocked");
+  driveUntil(s, () => s.task("c").state === "merged" && s.task("a").state === "merged" && s.task("d").state === "blocked");
+  mainMoves(s, "news.txt", "new\n");
+  assert.match(s.run(["offer", "first", "c"]).err, /c builds on b: offer them together/);
+  assert.match(s.run(["offer", "first", "d"]).err, /d is blocked/);
+  assert.match(s.run(["offer", "first", "a", "b"]).err, /as one list/);
+  const r = s.ok(["offer", "first", "a"]);
+  assert.match(r.out, /bfw\/r1\/offer-first at [0-9a-f]{12}: a on main, 1 commit, checks passed/);
+  assert.deepEqual(sh(s.repo, "git", "diff", "--name-only", "main", "bfw/r1/offer-first").split("\n"), ["a/done.txt"]);
+  assert.equal(sh(s.repo, "git", "log", "-1", "--format=%s|%b", "bfw/r1/offer-first"), "a|a done");
+  assert.equal(s.task("a").offered, "bfw/r1/offer-first");
+  assert.match(s.run(["offer", "first", "a"]).err, /exists: pick another name/);
+  // the user takes it, the run syncs, and what builds on b goes out next
+  sh(s.repo, "git", "merge", "-q", "--no-ff", "--no-edit", "bfw/r1/offer-first");
+  assert.match(s.ok(["sync"]).out, /now holds main/);
+  assert.match(s.ok(["offer", "second", "b,c"]).out, /b, c on main, 2 commits/);
+  assert.equal(sh(s.repo, "git", "log", "--format=%s", "main..bfw/r1/offer-second"), "c\nb");
+  s.run(["finish", "d"]);
+  const f = s.run(["finish-run", "--discard", "test"]);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/bfw/r1/offer-first"], { cwd: s.repo }).status, 1, "merged, so cleaned up");
+  assert.match(f.out, /left: [^\n]*offer-second[^\n]*unmerged/, "not taken yet: the audit names it");
+});
+
+test("O9 an offer that needs more than it holds makes no branch and says what is missing; --with adds the lead's own commit", () => {
+  const s = runReady();
+  mkdirSync(join(s.integration, "tests"), { recursive: true });
+  writeFileSync(join(s.integration, "tests", "a.sh"), "test -f a/done.txt\n");
+  s.ok(["commit", "--message", "a's acceptance test"]);
+  const own = sh(s.integration, "git", "rev-parse", "HEAD");
+  writeFileSync(join(s.fakes, "b.sh"), "echo more >> a/done.txt\n");
+  s.mode("b", "script");
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...runTask("a"), done_check: "sh tests/a.sh" }, { ...runTask("b"), files: ["a/done.txt", "b/**"], done_check: "grep -q more a/done.txt" }] }));
+  assert.equal(drive(s).code, 0);
+  const r = s.run(["offer", "x", "a"]);
+  assert.match(r.err, /a's done_check fails on main with only these tasks[\s\S]*No branch was made[\s\S]*--with/);
+  assert.match(s.run(["offer", "x", "b"]).err, /b doesn't apply to main on its own: a conflict in a\/done\.txt\. a also changed that/);
+  assert.equal(sh(s.repo, "git", "branch", "--list", "bfw/r1/offer-*"), "");
+  assert.match(s.run(["offer", "x", "a", "--with", "main"]).err + s.run(["offer", "x", "a", "--with", "bfw/r1/main"]).err, /is a merge/);
+  assert.match(s.ok(["offer", "x", "a", "--with", own]).out, /2 commits, checks passed/);
+  assert.equal(sh(s.repo, "git", "log", "--format=%s", "main..bfw/r1/offer-x"), "a\na's acceptance test");
+  assert.equal(sh(s.dir, "ls", "scratch"), "");
+});
+
+test("O10 offer never pushes; finish-run deletes a pushed offer on origin once merged, and names one that isn't", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [runTask("a"), runTask("b")] }));
+  assert.equal(drive(s).code, 0);
+  assert.match(s.ok(["offer", "x", "a"]).out, /a on origin\/main[\s\S]*only here/);
+  s.ok(["offer", "y", "b"]);
+  assert.ok(!remoteHas(s, "bfw/r1/offer-x"));
+  // the user pushes both, and takes x
+  sh(s.repo, "git", "push", "-q", "origin", "bfw/r1/offer-x", "bfw/r1/offer-y");
+  sh(s.repo, "git", "merge", "-q", "--no-ff", "--no-edit", "bfw/r1/offer-x");
+  sh(s.repo, "git", "push", "-q", "origin", "main");
+  assert.match(s.ok(["sync"]).out, /now holds origin\/main/);
+  const r = s.run(["finish-run", "--discard", "test"]);
+  assert.equal(r.code, 1);
+  assert.ok(!remoteHas(s, "bfw/r1/offer-x"), r.out);
+  assert.ok(remoteHas(s, "bfw/r1/offer-y"), "not merged: it stays");
+  assert.match(r.out, /left: [^\n]*remote[^\n]*offer-y[^\n]*unmerged/);
+});

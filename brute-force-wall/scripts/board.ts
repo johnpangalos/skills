@@ -4,7 +4,7 @@
 //
 //   node board.ts <op> --dir .bfw/<run>      the op's input is JSON on stdin
 //
-// Ops: init, add, edit, move, revert, report, cost, lead, pause, resume, budget, next, show, status. Each change takes
+// Ops: init, add, edit, move, revert, offered, synced, report, cost, lead, pause, resume, budget, next, show, status. Each change takes
 // a lock, writes the board to a temp file and renames it over the old one, then appends one line
 // to log.jsonl. A refused op changes nothing and exits 1 with the reason on stderr.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -39,14 +39,17 @@ export type Task = {
   checks?: string[];
   left_running?: string[];
   reverted?: string; // merged, then taken back out of the integration branch: why (driver revert)
+  offered?: string; // the branch that offers it for merging while the run goes on (driver offer)
 };
 export type Board = {
   run: string;
-  spec: { goal: string; done: string[]; out_of_scope: string[] };
+  // focus: what an open-ended run goes for and how to rank it, in every brief; stop: when it ends
+  spec: { goal: string; done: string[]; out_of_scope: string[]; focus?: string; stop?: string };
   budget_usd?: number;
   install?: string; // run in each new worktree before its worker, and before each merge's check
   merge_check?: string; // run on each merge's result, besides the tasks' own checks
   base?: string; // the commit the run started from
+  synced?: string; // the main branch's commit the run last brought in (driver sync)
   concurrency: number;
   paused: boolean;
   cost_usd: number;
@@ -78,8 +81,8 @@ const MOVES: Record<State, State[]> = {
 const ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const SHA = /^[0-9a-f]{7,40}$/;
 const REPORT = /```bfw-report[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
-// The lead's share of a run is expected to be the larger one: workers and reviewers run on Haiku
-// and cost cents a task, while the lead's planning, measuring and fixing run on its own model.
+// The lead's share of a run is expected to be the larger one: workers and reviewers mostly run on
+// Haiku and cost cents a task, while the lead's planning, measuring and fixing run on its own model.
 // A split the other way is usually a mistake, so init says so (it doesn't refuse: the user may
 // have chosen it).
 function splitNote(board: Board): string {
@@ -92,7 +95,9 @@ function splitNote(board: Board): string {
 const PAUSE_AT = 0.8; // dispatch stops once this share of the run's budget is spent
 
 const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdin)
-  init    {goal, done[], out_of_scope[], budget_usd?, lead_budget_usd?, concurrency?, install?, merge_check?, base?}
+  init    {goal, done[], out_of_scope[], focus?, stop?, budget_usd?, lead_budget_usd?, concurrency?, install?, merge_check?, base?}
+          (focus: what an open-ended run goes for, in every worker's brief; it needs stop, when
+          the run ends, and budget_usd)
   add     {tasks: [{id, title, brief?, files[], depends_on[], done_check, backend: local|cloud|runner|subagent, model, budget_usd?}]}
           (title names the task; brief says in full what to do, and reaches the worker and reviewer)
   edit    {id, done_check?, depends_on?, brief?}   a todo, blocked or failed task's check, dependencies or brief
@@ -110,6 +115,8 @@ const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdi
   revert  {id, reason}     a merged task whose change the lead took back out (the driver's revert
                            does the git side first): its dependents can't start, and status and
                            SUMMARY.md say it was reverted and why
+  offered {ids[], branch}  merged tasks the driver's offer put on a branch of their own
+  synced  {sha}            the main branch's commit the driver's sync brought in
   lead    {usd, budget_usd?}   the lead's own spend so far, its estimate (it replaces the last
                            one), and its budget if given: status shows them beside the board's
   pause | resume | budget {usd}
@@ -133,7 +140,11 @@ const OPS: Record<string, Op> = {
       cost_usd: 0,
       tasks: [],
     };
+    if (input.focus !== undefined) board.spec.focus = str(input.focus, "focus");
+    if (input.stop !== undefined) board.spec.stop = str(input.stop, "stop");
     if (input.budget_usd !== undefined) board.budget_usd = money(input.budget_usd, "budget_usd");
+    // open-ended work has no end of its own: the user agrees to one before it starts
+    if (board.spec.focus !== undefined && (board.spec.stop === undefined || board.budget_usd === undefined)) throw new Fail("a run with a focus needs stop (when it ends: a time, or a search that finds nothing worth fixing) and budget_usd");
     if (input.lead_budget_usd !== undefined) board.lead_budget_usd = money(input.lead_budget_usd, "lead_budget_usd");
     if (input.install !== undefined) board.install = str(input.install, "install");
     if (input.merge_check !== undefined) board.merge_check = str(input.merge_check, "merge_check");
@@ -242,6 +253,22 @@ const OPS: Record<string, Op> = {
     return { board, out: `${t.id}: reverted\n` };
   },
 
+  offered(b, input) {
+    const board = need(b);
+    const branch = str(input.branch, "branch");
+    const ts = strs(input.ids, "ids").map(id => find(board, id));
+    for (const t of ts) if (t.state !== "merged" || t.reverted !== undefined) throw new Fail(`${t.id} is ${t.reverted === undefined ? t.state : "reverted"}; only a merged task is offered`);
+    for (const t of ts) t.offered = branch;
+    return { board, out: `offered on ${branch}: ${ts.map(t => t.id).join(", ")}\n` };
+  },
+
+  synced(b, input) {
+    const board = need(b);
+    if (typeof input.sha !== "string" || !SHA.test(input.sha)) throw new Fail("sha must be a commit sha");
+    board.synced = input.sha;
+    return { board, out: `synced with ${input.sha.slice(0, 12)}\n` };
+  },
+
   lead(b, input) {
     const board = need(b);
     board.lead_usd = money(input.usd, "usd");
@@ -286,11 +313,12 @@ const OPS: Record<string, Op> = {
 
   status(b) {
     const board = need(b);
-    const rows = board.tasks.map(t => `${t.id.padEnd(16)} ${(t.reverted === undefined ? t.state : "reverted").padEnd(8)} ${t.backend.padEnd(9)} r${t.rounds} $${t.cost_usd.toFixed(2).padStart(6)}${t.review_usd === undefined ? "" : ` (review $${t.review_usd.toFixed(2)})`}  ${t.title.slice(0, 60)}${t.reason ? `  (${t.reason.slice(0, 80)})` : ""}${t.reverted === undefined ? "" : `  (reverted: ${t.reverted.slice(0, 80)})`}`);
+    const rows = board.tasks.map(t => `${t.id.padEnd(16)} ${(t.reverted === undefined ? t.state : "reverted").padEnd(8)} ${t.backend.padEnd(9)} r${t.rounds} $${t.cost_usd.toFixed(2).padStart(6)}${t.review_usd === undefined ? "" : ` (review $${t.review_usd.toFixed(2)})`}  ${t.title.slice(0, 60)}${t.reason ? `  (${t.reason.slice(0, 80)})` : ""}${t.reverted === undefined ? "" : `  (reverted: ${t.reverted.slice(0, 80)})`}${t.offered === undefined ? "" : `  (offered: ${t.offered})`}`);
     const budget = board.budget_usd === undefined ? "no budget" : `of $${board.budget_usd}`;
     const split = board.review_usd === undefined ? "" : ` (workers $${(board.cost_usd - board.review_usd).toFixed(2)}, reviewers $${board.review_usd.toFixed(2)})`;
     const lead = board.lead_usd === undefined && board.lead_budget_usd === undefined ? "" : `lead: ~$${(board.lead_usd ?? 0).toFixed(2)} (its estimate)${board.lead_budget_usd === undefined ? "" : ` of $${board.lead_budget_usd}`}\n`;
-    return { out: `run ${board.run}: $${board.cost_usd.toFixed(2)}${split} ${budget}${board.paused ? ", paused" : ""}\n${lead}${rows.join("\n")}\n` };
+    const focus = board.spec.focus === undefined ? "" : `focus: ${board.spec.focus}\nstops: ${board.spec.stop}\n`;
+    return { out: `run ${board.run}: $${board.cost_usd.toFixed(2)}${split} ${budget}${board.paused ? ", paused" : ""}\n${lead}${focus}${rows.join("\n")}\n` };
   },
 };
 

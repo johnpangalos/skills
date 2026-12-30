@@ -434,3 +434,15 @@ test("B26 a runner task: its backend is accepted, the id runners is taken, and a
   s.ok("move", { id: "a", to: "blocked", reason: "stopped" });
   assert.match(s.op("move", { id: "a", to: "todo" }).err, /a runner task/);
 });
+
+test("B26 a run with a focus needs a stop and a budget, and status shows both", () => {
+  const { op } = setUp();
+  const base = { goal: "faster", focus: "what a person notices" };
+  assert.match(op("init", { ...base, budget_usd: 5 }).err, /needs stop/);
+  assert.match(op("init", { ...base, stop: "tonight" }).err, /needs stop[^\n]* and budget_usd/);
+  assert.equal(op("init", { ...base, stop: "tonight", budget_usd: 5 }).code, 0);
+  assert.match(op("status", {}).out, /focus: what a person notices\nstops: tonight\n/);
+  op("add", { tasks: [{ id: "a", title: "a", files: ["a/**"], depends_on: [], done_check: "true", backend: "local", model: "sonnet" }] });
+  assert.match(op("offered", { ids: ["a"], branch: "x" }).err, /a is todo; only a merged task/);
+  assert.match(op("synced", { sha: "main" }).err, /commit sha/);
+});
