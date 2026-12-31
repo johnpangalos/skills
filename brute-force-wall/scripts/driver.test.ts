@@ -49,6 +49,7 @@ type Run = { code: number | null; out: string; err: string };
 //   nosession as done, but its stream has no session id, so it can't be resumed
 // It records the done check it was passed in $BFW_FAKE_DIR/<task>.done-check.
 const FAKE = `#!/bin/sh
+if [ "$1" = auth ]; then [ -e "$BFW_FAKE_DIR/signed-out" ] && { echo '{"loggedIn": false}'; exit 1; }; echo '{"loggedIn": true}'; exit 0; fi
 printf '%s\\n' "$*" >> "$BFW_FAKE_DIR/calls.log"
 if [ "$1" = -p ] && case " $* " in *" --cloud "*) true;; *) false;; esac; then
   if [ "$(cat "$BFW_FAKE_DIR/cloud" 2>/dev/null)" = sendfail ]; then echo "not signed in" >&2; exit 1; fi
@@ -79,6 +80,9 @@ if [ -n "$BFW_REVIEW" ]; then
   echo '{"type":"system","subtype":"init","session_id":"review"}'
   [ "$rmode" = sleep ] && sleep 30 && rmode=pass
   [ "$rmode" = noreport ] && exit 1
+  # it may write where it runs, and leave something running
+  pwd >> "$BFW_FAKE_DIR/review-cwd.log"; echo "task=$BFW_TASK check=$BFW_DONE_CHECK" >> "$BFW_FAKE_DIR/review-env.log"
+  echo scribble > review-scratch.txt; echo broken >> README
   "$BFW_NODE" -e 'const [m, task] = process.argv.slice(1); const fence = String.fromCharCode(96).repeat(3); const v = m === "fix" ? {verdict: "fix", findings: [task + " misses the edge case"]} : m === "fixobj" ? {verdict: "fix", findings: [{where: task + "/done.txt:1", why: "says ok, should say done"}]} : {verdict: "pass", findings: []}; const text = m === "garbled" ? "Looks fine to me." : "Reviewed.\\n\\n" + fence + "bfw-review\\n" + JSON.stringify(v) + "\\n" + fence; console.log(JSON.stringify({type: "result", subtype: "success", total_cost_usd: 0.01, result: text}))' "$rmode" "$BFW_REVIEW"
   exit 0
 fi
@@ -1485,7 +1489,7 @@ test("C18 start refuses a cloud task when the branch its session starts from doe
     ["over 1 MiB", JSON.stringify({ permissions: { allow: ["mcp__claude-code-remote__archive_session"] }, pad: "x".repeat(1_500_000) }), true],
   ];
   for (const [name, settings, ok] of cases) {
-    const s = withOrigin();
+    const s = withOrigin({ launch: true });
     if (settings === null) {
       sh(s.repo, "git", "rm", "-q", ".claude/settings.json");
       sh(s.repo, "git", "commit", "-qm", "no settings");
@@ -1506,7 +1510,7 @@ test("C18 start refuses a cloud task when the branch its session starts from doe
 });
 
 test("C19 the rule must be on the lead's pushed branch too, since a session may start from it", () => {
-  const s = withOrigin();
+  const s = withOrigin({ launch: true });
   sh(s.repo, "git", "checkout", "-q", "-b", "lead");
   allowArchive(s.repo, { permissions: { allow: [] } });
   sh(s.repo, "git", "push", "-q", "origin", "lead");
@@ -1517,7 +1521,7 @@ test("C19 the rule must be on the lead's pushed branch too, since a session may 
 });
 
 test("C20 start refuses when origin's default branch can't be found, whatever the lead's branch allows", () => {
-  const s = withOrigin();
+  const s = withOrigin({ launch: true });
   sh(s.root, "git", "--git-dir", s.origin, "symbolic-ref", "HEAD", "refs/heads/nope");
   sh(s.repo, "git", "checkout", "-q", "-b", "lead");
   sh(s.repo, "git", "push", "-q", "origin", "lead");
@@ -1836,7 +1840,7 @@ function driveUntil(s: ReturnType<typeof setUp>, done: () => boolean): Run {
 }
 const openFor = (s: ReturnType<typeof setUp>, id: string) => s.ledger().filter(r => !["released", "gone"].includes(String(r.state)) && (r.task === id || String(r.path ?? "").endsWith(`/worktrees/${id}`) || r.name === `bfw/r1/${id}`));
 
-test("R1 run keeps picking up tasks, reviews each with a fresh read-only Haiku reviewer, merges and releases it, and ends when all are merged", () => {
+test("R1 run keeps picking up tasks, reviews each with a fresh Haiku reviewer in a checkout of its own, merges and releases it, and ends when all are merged", () => {
   const s = runReady({ concurrency: 2 });
   s.ok(["add"], JSON.stringify({ tasks: ["a", "b", "c", "d"].map(id => runTask(id)) }));
   const r = drive(s);
@@ -1853,10 +1857,14 @@ test("R1 run keeps picking up tasks, reviews each with a fresh read-only Haiku r
   for (const l of rev) {
     const args = l.split(" -- ")[0]!;
     assert.match(args, /--model haiku/);
-    // it reads, and its shell runs only git show and git log: files as they were, history
-    assert.match(args, /--tools Read,Grep,Glob,Bash --allowedTools Read,Grep,Glob,Bash\(git show:\*\),Bash\(git log:\*\) --disallowedTools Bash\(git \*--output\*\)$/);
+    assert.match(args, /--tools Read,Grep,Glob,Bash --allowedTools Read,Grep,Glob,Bash --disallowedTools Bash\(git push \*\),Bash\(gh \*\) --max-budget-usd 2$/);
     assert.doesNotMatch(args, /acceptEdits|bypass|Edit|Write/);
   }
+  // what a reviewer writes stays in its checkout, which goes with its verdict
+  assert.deepEqual(readFileSync(join(s.fakes, "review-cwd.log"), "utf8").trim().split("\n").sort(), ["a", "b", "c", "d"].map(id => join(s.dir, "scratch", `review-${id}`)));
+  assert.match(readFileSync(join(s.fakes, "review-env.log"), "utf8"), /^task=a check=$/m, "a worker to the Stop hook and the driver, with no check to run");
+  assert.ok(!existsSync(join(s.dir, "scratch", "review-a")));
+  assert.equal(readFileSync(join(s.integration, "README"), "utf8"), "hello\n");
   // the prompt spans lines: the reviewer gets the brief, REVIEW.md from the integration branch,
   // and the task's diff
   assert.match(callsLog(s), /You review task a\b[\s\S]*?test -f a\/done\.txt[\s\S]*?Check the edge cases[\s\S]*?\+\+\+ b\/a\/done\.txt/);
@@ -2064,13 +2072,13 @@ const isAlive = (pid: number) => {
   }
 };
 
-test("W1 the spec's install runs in the integration worktree at init, in each task's worktree before its worker, and in the integration worktree before each merge's check", () => {
+test("W1 the spec's install runs in the integration worktree at init, in each task's worktree before its worker, in its reviewer's checkout, and in the integration worktree before each merge's check", () => {
   const s = runReady({ install: `pwd >> "$BFW_FAKE_DIR/install.log"` });
   s.ok(["add"], JSON.stringify({ tasks: [runTask("a")] }));
   const r = drive(s);
   assert.equal(r.code, 0, r.err + r.out);
   const log = readFileSync(join(s.fakes, "install.log"), "utf8").split("\n").filter(Boolean);
-  assert.deepEqual(log, [s.integration, join(s.dir, "worktrees", "a"), s.integration]);
+  assert.deepEqual(log, [s.integration, join(s.dir, "worktrees", "a"), join(s.dir, "scratch", "review-a"), s.integration]);
 });
 
 test("W1 an install that fails stops the task: before its worker it fails, before a merge it blocks, and the integration worktree stays clean", () => {
@@ -2591,4 +2599,312 @@ test("W26 the driver leaves none of its own fetch refs behind", () => {
   s.ok(["runners", "start", "--count", "1", "--approved", APPROVED]);
   s.ok(["start", "a"]);
   assert.equal(sh(s.repo, "git", "for-each-ref", "refs/bfw-fetched"), "");
+});
+
+// ---------- X: what a cloud run from a project's thread found ----------
+
+const wall = (s: ReturnType<typeof setUp>, op: string, input: unknown) => {
+  const r = spawnSync(process.execPath, [BOARD, op, "--dir", s.dir], { input: JSON.stringify(input), encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+};
+
+// A cloud worker's next report on top of its last one, with a file of its own under it.
+function reportAgain(s: ReturnType<typeof withOrigin>, id: string, status: string, file: string) {
+  const clone = join(s.root, `cloud-${id}`);
+  writeFileSync(join(clone, file), "ok\n");
+  sh(clone, "git", "add", "-A");
+  sh(clone, "git", "commit", "-qm", file);
+  const sha = sh(clone, "git", "rev-parse", "HEAD");
+  sh(clone, "git", "commit", "-q", "--allow-empty", "-m", "bfw-report", "-m", "```bfw-report\n" + JSON.stringify({ status, summary: `${file} ${status}`, verified_sha: sha, checks: [], left_running: [] }) + "\n```");
+  sh(clone, "git", "push", "-q", "origin", `bfw/r1/${id}`);
+  return sha;
+}
+
+function cloudBlocked(s: ReturnType<typeof withOrigin>) {
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c")] }));
+  s.ok(["start", "c"]);
+  s.ok(["attach", "c", "--session", "session_01abc"]);
+  fakeCloud(s, "c");
+  s.ok(["poll"]); // its first report
+  reportAgain(s, "c", "blocked", "c/more.txt");
+}
+
+test("X1 with claude signed out, init says what works, and start, run and runners refuse before they claim anything", () => {
+  const s = setUp();
+  writeFileSync(join(s.fakes, "signed-out"), "");
+  const i = s.ok(["init", "--run", "r1", "--base", "main"], spec);
+  assert.match(i.out, /isn't signed in[^\n]*Cloud tasks work/);
+  s.ok(["add"], tasks("a"));
+  for (const cmd of [["start", "a"], ["run"]]) {
+    const r = s.run(cmd);
+    assert.equal(r.code, 1, cmd[0]);
+    assert.match(r.err, /isn't signed in/, cmd[0]);
+  }
+  assert.equal(s.task("a").state, "todo");
+  assert.equal(callsLog(s), "", "no worker or reviewer was tried");
+});
+
+test("X2 init takes its folder from --run when --dir is left out", () => {
+  const s = setUp();
+  const r = spawnSync(process.execPath, [DRIVER, "init", "--run", "r1", "--base", "main"], { cwd: s.repo, input: spec, encoding: "utf8", env: s.env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(s.board().run, "r1");
+});
+
+test("X3 signed out, a cloud task is started by hand at once, without the archive rule, its brief saying what the user approved", () => {
+  const s = withOrigin({ launch: true });
+  writeFileSync(join(s.fakes, "signed-out"), "");
+  allowArchive(s.repo, { permissions: {} });
+  sh(s.repo, "git", "push", "-q", "origin", "main");
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c"), cloudTask("d")] }));
+  const r = s.ok(["start", "c", "--approved", "nine workers pushing bfw/r1/* branches"]);
+  assert.match(r.out, /isn't signed in/);
+  assert.match(r.out, /archive_session/, "the rule is a note");
+  assert.equal(callsLog(s), "", "claude --cloud wasn't tried");
+  assert.equal(s.task("c").state, "running");
+  s.ok(["start", "d"]);
+  for (const id of ["c", "d"]) {
+    const brief = readFileSync(join(s.dir, "briefs", `${id}.md`), "utf8");
+    assert.match(brief, /user approved[^\n]*nine workers pushing/, id);
+    assert.doesNotMatch(brief, /\{\{/, id);
+  }
+});
+
+test("X4 fix by hand records the round before the message is sent, and only a newer report ends it", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  writeFileSync(join(s.fakes, "signed-out"), "");
+  const r = s.ok(["fix", "c"], "the test for x is missing");
+  assert.match(r.out, /session_01abc/);
+  assert.match(readFileSync(join(s.dir, "briefs", "c.message.md"), "utf8"), /the test for x is missing/);
+  assert.doesNotMatch(callsLog(s), /--cloud session_01abc/);
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "running");
+  fakeFix(s, "c");
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "review");
+  assert.equal(s.task("c").rounds, 1);
+});
+
+test("X5 answer sends a blocked cloud task's session on with its wider file list, without spending its fix round", () => {
+  const s = withOrigin();
+  cloudBlocked(s);
+  // read as blocked: the first report is still the last one read
+  wall(s, "move", { id: "c", to: "blocked", reason: "needs: shared.txt" });
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "blocked");
+  assert.match(s.task("c").reason, /more.txt blocked/, "a newer blocked report replaces the reason");
+  s.ok(["edit", "c", "--files", "c/**,shared.{ts,txt}"]);
+  assert.deepEqual(s.task("c").files, ["c/**", "shared.{ts,txt}"]);
+  s.ok(["answer", "c", "--by-hand"], "yes, change shared.txt too");
+  assert.match(readFileSync(join(s.dir, "briefs", "c.message.md"), "utf8"), /change only c\/\*\*, shared\.\{ts,txt\}[\s\S]*yes, change shared/);
+  assert.equal(s.task("c").state, "running");
+  assert.equal(s.task("c").worker, "session_01abc");
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "running", "the blocked report is old news");
+  const sha = reportAgain(s, "c", "done", "shared.txt");
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "review");
+  assert.equal(s.task("c").verified_sha, sha);
+  assert.equal(s.task("c").rounds, 0);
+  s.ok(["merge", "c"]);
+  assert.ok(existsSync(join(s.integration, "shared.txt")));
+});
+
+test("X6 poll takes up a new report on a blocked cloud task nobody told the driver about; one the lead stopped stays stopped", () => {
+  const s = withOrigin();
+  cloudBlocked(s);
+  wall(s, "move", { id: "c", to: "blocked", reason: "x" });
+  s.ok(["poll"]);
+  reportAgain(s, "c", "done", "c/last.txt");
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "review");
+  s.ok(["cost", "c=1"]);
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("d")] }));
+  s.ok(["start", "d"]);
+  s.ok(["attach", "d", "--session", "session_01d"]);
+  s.ok(["stop", "d"]);
+  fakeCloud(s, "d");
+  s.ok(["poll"]);
+  assert.equal(s.task("d").state, "blocked");
+});
+
+test("X7 a cloud task blocked at its merge merges again, also with newer work from its session", () => {
+  const s = withOrigin();
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("c", { done_check: "test -f c/late.txt" })] }));
+  s.ok(["start", "c"]);
+  s.ok(["attach", "c", "--session", "session_01abc"]);
+  fakeCloud(s, "c");
+  s.ok(["poll"]);
+  assert.equal(s.run(["merge", "c"]).code, 1);
+  assert.equal(s.task("c").blocked_at, "merge");
+  assert.match(s.run(["merge", "c"]).err, /done_check failed/, "tried again, not refused");
+  reportAgain(s, "c", "done", "c/late.txt");
+  s.ok(["poll"]);
+  s.ok(["merge", "c"]);
+  assert.ok(existsSync(join(s.integration, "c", "late.txt")));
+});
+
+test("X8 a cloud session's cost goes on the board as a total; the 80% stop counts it, and no cloud task starts while one is unread", () => {
+  const s = withOrigin(); // a $5 budget
+  cloudInReview(s);
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("d"), { ...cloudTask("e"), backend: "local" }] }));
+  assert.match(s.run(["start", "d"]).err, /what c cost/);
+  s.ok(["start", "e"]); // a local task's cost is always known
+  s.ok(["cost", "c=1.5", "lead=7"]);
+  s.ok(["cost", "c=$2.25"]);
+  assert.equal(s.task("c").cost_usd, 2.25, "a total, not a sum");
+  assert.equal(s.board().lead_usd, 7);
+  s.ok(["start", "d"]);
+  s.ok(["stop", "d"]);
+  s.ok(["fix", "c"], "findings");
+  fakeFix(s, "c");
+  assert.match(s.ok(["poll"]).out, /driver cost c=/);
+  assert.equal(s.task("c").cost_due, true, "it worked since");
+  assert.match(s.ok(["cost", "c=4.10"]).out, /nothing new starts/);
+  s.ok(["add"], JSON.stringify({ tasks: [cloudTask("f")] }));
+  assert.match(s.run(["start", "f"]).err, /budget: \$4\.1/);
+  for (const bad of [["cost"], ["cost", "c"], ["cost", "c=-1"], ["cost", "e=1"], ["cost", "nope=1"], ["cost", "c=1", "zz=2"]]) assert.equal(s.run(bad).code, 1, bad.join(" "));
+  assert.equal(s.task("c").cost_usd, 4.1, "a bad list changes nothing");
+  s.ok(["cost", "c=unknown"]);
+  assert.match(wall(s, "status", {}), /c .*cost not known/);
+});
+
+test("X9 finish --archived and finish-run --archived let go of sessions the lead closed, so the audit can pass", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  s.ok(["merge", "c"]);
+  writeFileSync(join(s.fakes, "cloud"), "sendfail");
+  const r = s.run(["finish", "c"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /finish c --archived/);
+  s.ok(["finish", "c", "--archived"]);
+  assert.ok(s.ledger().filter(x => x.kind === "cloud-session").every(x => x.state === "released"));
+  assert.match(s.ok(["finish-run", "--archived", "--discard", "a test"]).out, /audit: nothing left behind/);
+});
+
+test("X10 review gives a cloud task's reviewer a checkout with the dependencies in, and the same prompt; merge and finish clear it", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  const b = JSON.parse(readFileSync(join(s.dir, "board.json"), "utf8"));
+  writeFileSync(join(s.dir, "board.json"), JSON.stringify({ ...b, install: "echo in > installed.txt" }));
+  const at = join(s.dir, "scratch", "review-c");
+  const r = s.ok(["review", "c"]);
+  assert.ok(r.out.includes(at));
+  assert.ok(existsSync(join(at, "c", "done.txt")) && existsSync(join(at, "installed.txt")));
+  const prompt = readFileSync(join(s.dir, "workers", "c.review0.prompt.md"), "utf8");
+  assert.match(prompt, /show it failing[\s\S]*\+\+\+ b\/c\/done\.txt[\s\S]*bfw-review/);
+  writeFileSync(join(s.dir, "board.json"), JSON.stringify(b));
+  s.ok(["merge", "c"]);
+  s.ok(["finish", "c"]);
+  assert.ok(!existsSync(at));
+  assert.equal(s.run(["scratch", "review-x"]).code, 1, "the reviewers' names");
+});
+
+test("X11 a merge whose driver was killed is undone by the next one, its check stopped, and what the lead left there kept", async () => {
+  const s = initialised();
+  s.ok(["add"], JSON.stringify({ tasks: [{ ...JSON.parse(tasks("a")).tasks[0], done_check: `test -f ${join(s.root, "go")} || { touch ${join(s.root, "checking")}; sleep 60; }` }] }));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  const p = spawn(process.execPath, [DRIVER, "merge", "a", "--dir", s.dir], { cwd: s.repo, env: s.env, stdio: "ignore" });
+  const gone = new Promise(done => p.on("close", done));
+  for (let i = 0; i < 200 && !existsSync(join(s.root, "checking")); i++) await new Promise(r => setTimeout(r, 50));
+  assert.match(s.run(["merge", "a"]).err, /is running/, "not while it works");
+  const check = Number(readFileSync(join(s.dir, "check.pid"), "utf8"));
+  p.kill("SIGKILL");
+  await gone;
+  writeFileSync(join(s.integration, "README"), "hello\nmine\n");
+  assert.match(s.run(["commit", "--message", "x"]).err, /cut off/, "half a merge is never committed");
+  writeFileSync(join(s.root, "go"), "");
+  const r = s.ok(["merge", "a"]);
+  assert.match(r.out, /cut off/);
+  assert.equal(s.task("a").state, "merged");
+  assert.match(readFileSync(join(s.dir, "leftovers", "a", "cut-off.patch"), "utf8"), /\+mine/);
+  assert.equal(readFileSync(join(s.integration, "README"), "utf8"), "hello\n");
+  assert.equal(sh(s.integration, "git", "status", "--porcelain"), "");
+  if (PS) assert.doesNotMatch(spawnSync("ps", ["-o", "stat=", "-p", String(check)], { encoding: "utf8" }).stdout, /^[^Z\s]/, "its check doesn't run on");
+});
+
+test("X12 update brings the main branch in; a conflict waits for the lead's commit, or is aborted", () => {
+  const s = initialised();
+  assert.match(s.ok(["update"]).out, /already/);
+  writeFileSync(join(s.repo, "news.txt"), "new\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "news");
+  assert.match(s.ok(["update"]).out, /brought 1 commit of main[\s\S]*measure any baseline again/);
+  assert.ok(existsSync(join(s.integration, "news.txt")));
+  writeFileSync(join(s.integration, "README"), "ours\n");
+  s.ok(["commit", "--message", "ours"]);
+  writeFileSync(join(s.repo, "README"), "theirs\n");
+  sh(s.repo, "git", "commit", "-qam", "theirs");
+  assert.match(s.run(["update"]).err, /conflicts in README/);
+  assert.match(s.run(["commit", "--message", "x"]).err, /conflict markers/);
+  s.ok(["update", "--abort"]);
+  assert.equal(readFileSync(join(s.integration, "README"), "utf8"), "ours\n");
+  s.run(["update"]);
+  writeFileSync(join(s.integration, "README"), "both\n");
+  s.ok(["commit", "--message", "bring in main"]);
+  assert.equal(spawnSync("git", ["merge-base", "--is-ancestor", "main", "bfw/r1/main"], { cwd: s.repo }).status, 0);
+});
+
+test("X13 split makes a branch per group from the main branch, with the tasks' changes and only the named commits of the lead's", async () => {
+  const s = initialised();
+  mkdirSync(join(s.integration, "tests", "acceptance"), { recursive: true });
+  writeFileSync(join(s.integration, "tests", "acceptance", "x.txt"), "t\n");
+  s.ok(["commit", "--message", "acceptance tests"]);
+  s.ok(["add"], JSON.stringify({ tasks: [...JSON.parse(tasks("a", "b", "d")).tasks, { ...JSON.parse(tasks("e")).tasks[0], depends_on: ["a"] }] }));
+  for (const id of ["a", "b", "d", "e"]) {
+    s.ok(["start", id]);
+    await settle(s, [id]);
+    s.ok(["merge", id]);
+  }
+  s.ok(["revert", "d", "--reason", "no gain"]);
+  writeFileSync(join(s.integration, "fix.txt"), "fix\n");
+  s.ok(["commit", "--message", "a fix of mine"]);
+  const mine = sh(s.integration, "git", "rev-parse", "--short", "HEAD");
+  // main moved on, and the run took it in
+  writeFileSync(join(s.repo, "news.txt"), "new\n");
+  sh(s.repo, "git", "add", "-A");
+  sh(s.repo, "git", "commit", "-qm", "news");
+  s.ok(["update"]);
+  const groups = (g: unknown) => JSON.stringify({ groups: g });
+  for (const bad of [[{ branch: "bfw/x", tasks: ["a"] }], [{ branch: "main", tasks: ["a"] }], [{ branch: "x", tasks: ["d"] }], [{ branch: "x", tasks: [] }], [{ branch: "x", tasks: ["a"] }, { branch: "y", tasks: ["a"] }], [{ branch: "x", commits: ["main"] }]]) assert.equal(s.run(["split"], groups(bad)).code, 1, JSON.stringify(bad));
+  const r = s.ok(["split"], groups([{ branch: "topic/one", tasks: ["b", "a"], commits: [mine] }, { branch: "two", tasks: ["e"] }]));
+  const files = (b: string) => sh(s.repo, "git", "diff", "--name-only", "main", b).split("\n");
+  assert.deepEqual(files("topic/one"), ["a/done.txt", "b/done.txt", "fix.txt"]);
+  assert.deepEqual(files("two"), ["e/done.txt"]);
+  assert.equal(sh(s.repo, "git", "rev-list", "--count", "main..topic/one"), "3", "one commit a task");
+  assert.match(r.out, /e depends on a, which is in topic\/one/);
+  assert.match(r.out, /in no group: \w+ acceptance tests \(only the run's own/);
+  assert.doesNotMatch(r.out, /in no group: \w+ bfw: /, "reverted work and main's own aren't asked about");
+  s.ok(["finish-run", "--discard", "taken as topic branches"]);
+  assert.match(readFileSync(join(s.dir, "SUMMARY.md"), "utf8"), /## Branches by topic\n\n- topic\/one: a, b/);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "two"], { cwd: s.repo }).status, 0, "they outlive the run");
+});
+
+test("X13 split leaves out a group that doesn't apply by itself, and still makes the others", async () => {
+  const s = initialised();
+  s.ok(["add"], JSON.stringify({ tasks: ["p", "q", "z"].map(id => ({ ...JSON.parse(tasks(id)).tasks[0], files: id === "z" ? ["z/**"] : ["README"], done_check: "true" })) }));
+  s.mode("p", "readme");
+  s.mode("q", "readme");
+  for (const id of ["p", "q", "z"]) {
+    s.ok(["start", id]);
+    await settle(s, [id]);
+    s.ok(["merge", id]);
+  }
+  const r = s.run(["split"], JSON.stringify({ groups: [{ branch: "q-only", tasks: ["q"] }, { branch: "z-only", tasks: ["z"] }] }));
+  assert.equal(r.code, 1);
+  assert.match(r.err, /q-only: not made: q doesn't apply[\s\S]*README/);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "q-only"], { cwd: s.repo }).status, 1);
+  assert.equal(spawnSync("git", ["rev-parse", "--verify", "--quiet", "z-only"], { cwd: s.repo }).status, 0);
+});
+
+test("X14 a runner on a machine where claude is signed out stops with the reason instead of failing every task", () => {
+  const s = withOrigin();
+  writeFileSync(join(s.fakes, "signed-out"), "");
+  assert.match(s.run(["runners", "start", "--count", "1", "--approved", APPROVED]).err, /isn't signed in/);
+  const r = spawnSync(process.execPath, [RUNNER, "--run", "r1", "--name", "r1", "--for", "1"], { cwd: s.repo, encoding: "utf8", env: s.env, timeout: 60_000 });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /isn't signed in/);
 });

@@ -90,6 +90,14 @@ excluded commands. Keep every existing rule, hook and entry, and drop exact dupl
    4. Remove `$TMPDIR/bfw-stop-bfw-setup-proof*`.
    5. Check that `git status` shows only the files this skill added.
 
+## Where these checks don't reach
+
+A cloud session may load none of this: a thread of a claude.ai project, for one, can run without
+the repo's hooks and permission rules. There the Stop hook holds no worker and the deny rules
+deny nothing. The worker's brief tells it to run its done check itself, and the driver's `merge`
+runs every check again and refuses a branch that changed what judges it. Say so in the report if
+the runs here will use such sessions.
+
 ## Outside the repo
 
 You do these, since they live on GitHub. Suggest them in the report with the exact settings:
@@ -115,6 +123,6 @@ commit it themselves: workers start from that commit, so the driver's `init` ref
 changes. Say too that cloud sessions read
 `.claude/settings.json` from the branch they start on (the pushed default branch, or the lead's
 branch if it is pushed): until the archive rule is committed and pushed there, `D start`
-refuses cloud tasks, and until the allow rules are, each cloud worker may ask the user about
+refuses the cloud tasks it would start itself, and until the allow rules are, each cloud worker may ask the user about
 every edit, push and check. If the run will have cloud tasks, offer to commit the settings to
 the default branch too, and push only with the user's yes.

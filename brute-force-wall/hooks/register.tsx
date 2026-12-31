@@ -158,10 +158,10 @@ function cheap(model: string | undefined): string {
 }
 
 // Where the guard applies: a worker's worktree (.bfw/<run>/worktrees/<task>, the integration
-// worktree excepted) or a folder with a current run, the lead's. Undefined anywhere else.
+// worktree excepted), a reviewer's checkout (.bfw/<run>/scratch/review-<task>) or a folder with a current run, the lead's. Undefined anywhere else.
 async function place($: EngineInterface): Promise<{ dir: string; worker: boolean } | undefined> {
   const cwd = normal(await $.session.cwd())
-  const m = /^(.*)\/\.bfw\/([a-z0-9][a-z0-9-]*)\/worktrees\/([^/]+)$/.exec(cwd)
+  const m = /^(.*)\/\.bfw\/([a-z0-9][a-z0-9-]*)\/(?:worktrees|scratch(?=\/review-))\/([^/]+)$/.exec(cwd)
   if (m && m[3] !== '_integration' && (await $.fs.exists(`${m[1]}/.bfw/${m[2]}/board.json`))) return { dir: `${m[1]}/.bfw/${m[2]}`, worker: true }
   const dir = await runDir($)
   return dir === undefined ? undefined : { dir, worker: false }

@@ -401,12 +401,12 @@ test("B23 revert refuses a task that a running or merged task builds on", () => 
 test("B24 lead records the lead's own spend and budget, which status shows apart from the board's", () => {
   const s = setUp();
   s.ok("init", { goal: "g", done: ["d"], out_of_scope: [], budget_usd: 5, lead_budget_usd: 10 });
-  assert.match(s.ok("status").out, /^run r1: \$0\.00 of \$5\nlead: ~\$0\.00 \(its estimate\) of \$10\n/);
+  assert.match(s.ok("status").out, /^run r1: \$0\.00 of \$5\nlead: ~\$0\.00 of \$10\n/);
   assert.match(s.ok("lead", { usd: 4.5 }).out, /lead: ~\$4\.5 of \$10\n/);
   assert.match(s.ok("lead", { usd: 6 }).out, /~\$6 of \$10\n/, "an estimate replaces the last");
   assert.match(s.ok("lead", { usd: 10.2 }).out, /past the lead's budget: ask the user/);
   s.ok("lead", { usd: 10.2, budget_usd: 20 });
-  assert.match(s.ok("status").out, /lead: ~\$10\.20 \(its estimate\) of \$20/);
+  assert.match(s.ok("status").out, /lead: ~\$10\.20 of \$20/);
   assert.equal(s.op("lead", { usd: -1 }).code, 1);
 });
 
@@ -433,4 +433,55 @@ test("B26 a runner task: its backend is accepted, the id runners is taken, and a
   s.ok("move", { id: "a", to: "running", worker: "runner:r1" });
   s.ok("move", { id: "a", to: "blocked", reason: "stopped" });
   assert.match(s.op("move", { id: "a", to: "todo" }).err, /a runner task/);
+});
+
+// ---------- what a cloud run found ----------
+
+test("B20 ops with no input don't wait on a stdin that stays open", async () => {
+  const s = started();
+  for (const name of ["status", "next", "show", "pause", "resume"]) {
+    const p = spawn(process.execPath, [CLI, name, "--dir", s.dir], { stdio: ["pipe", "ignore", "ignore"] });
+    const code = await new Promise(done => {
+      const late = setTimeout(() => p.kill("SIGKILL"), 20_000);
+      p.on("close", c => (clearTimeout(late), done(c)));
+    });
+    assert.equal(code, 0, name);
+  }
+});
+
+test("B21 edit changes a task's files, and says when they clash with a task at work", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("a"), task("b")] });
+  s.ok("move", { id: "a", to: "running" });
+  assert.equal(s.op("edit", { id: "b", files: [] }).code, 1);
+  assert.match(s.ok("edit", { id: "b", files: ["src/b/**", "src/a/x.ts"] }).out, /clash with a/);
+  assert.match(s.op("move", { id: "b", to: "running" }).err, /clash with a/);
+  assert.equal(s.op("edit", { id: "a", files: ["x"] }).code, 1, "not while it runs");
+});
+
+test("B22 may_overlap lets two tasks run beside each other though their files clash, whichever names the other", () => {
+  const s = started();
+  const big = { files: ["src/big.ts"] };
+  assert.equal(s.op("add", { tasks: [task("a", { ...big, may_overlap: ["nope"] })] }).code, 1);
+  s.ok("add", { tasks: [task("a", big), task("b", { ...big, may_overlap: ["a"] }), task("c", big)] });
+  s.ok("move", { id: "a", to: "running" });
+  assert.deepEqual(JSON.parse(s.ok("next").out), ["b"]);
+  s.ok("edit", { id: "b", may_overlap: [] });
+  assert.deepEqual(JSON.parse(s.ok("next").out), []);
+  s.ok("edit", { id: "b", may_overlap: ["a"] });
+  s.ok("move", { id: "b", to: "running" });
+});
+
+test("B23 only a cloud task goes on after it was blocked, and it waits as a new one would", () => {
+  const s = started();
+  s.ok("add", { tasks: [task("a"), task("c", { backend: "cloud" })] });
+  for (const id of ["a", "c"]) {
+    s.ok("move", { id, to: "running" });
+    s.ok("move", { id, to: "blocked", reason: "needs: x" });
+  }
+  assert.match(s.op("move", { id: "a", to: "running" }).err, /retry/);
+  s.ok("pause");
+  assert.match(s.op("move", { id: "c", to: "running" }).err, /paused/);
+  s.ok("resume");
+  s.ok("move", { id: "c", to: "running" });
 });

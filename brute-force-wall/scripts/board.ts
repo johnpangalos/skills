@@ -27,6 +27,9 @@ export type Task = {
   attempts?: number; // times it went back to todo for a fresh worker (the driver's retry)
   cost_usd: number; // all of it, its reviews' included
   review_usd?: number; // what its reviews cost, of cost_usd
+  cost_due?: boolean; // a cloud task whose session worked since its cost was last read: no new cloud task starts meanwhile
+  cost_unknown?: boolean; // the lead can't read its session's cost, and said so
+  may_overlap?: string[]; // tasks it may run beside though their files clash: the lead's call
   parent?: string;
   worker?: string;
   started_at?: string; // when it last went to running: a start that dies before its worker is found by it
@@ -52,7 +55,7 @@ export type Board = {
   cost_usd: number;
   review_usd?: number; // what reviews cost, of cost_usd
   lead_budget_usd?: number; // what the lead may spend itself, apart from the board's budget
-  lead_usd?: number; // the lead's own estimate of what it has spent: it can't see a meter
+  lead_usd?: number; // what the lead has spent, as it last recorded it
   tasks: Task[];
 };
 
@@ -70,7 +73,8 @@ const MOVES: Record<State, State[]> = {
   review: ["running", "merged", "failed", "blocked"],
   // merged from blocked or failed: the lead did the work itself (driver resolve)
   // blocked again: a blocked task's merge, tried again by the lead, failed again
-  blocked: ["todo", "merged", "blocked"],
+  // running again: a cloud task whose session goes on (the lead answered it, or it reported again)
+  blocked: ["todo", "merged", "blocked", "running"],
   merged: [],
   failed: ["todo", "merged"],
   split: [],
@@ -93,9 +97,11 @@ const PAUSE_AT = 0.8; // dispatch stops once this share of the run's budget is s
 
 const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdin)
   init    {goal, done[], out_of_scope[], budget_usd?, lead_budget_usd?, concurrency?, install?, merge_check?, base?}
-  add     {tasks: [{id, title, brief?, files[], depends_on[], done_check, backend: local|cloud|runner|subagent, model, budget_usd?}]}
+  add     {tasks: [{id, title, brief?, files[], depends_on[], done_check, backend: local|cloud|runner|subagent, model, budget_usd?, may_overlap?}]}
           (title names the task; brief says in full what to do, and reaches the worker and reviewer)
-  edit    {id, done_check?, depends_on?, brief?}   a todo, blocked or failed task's check, dependencies or brief
+  edit    {id, done_check?, depends_on?, brief?, files?, may_overlap?}   a todo, blocked or failed
+          task's check, dependencies, brief or files; may_overlap names tasks it may run beside
+          though their files clash
   move    {id, to, worker?, branch?, verified_sha?, reason?, note?}   todo → running → review → merged;
           running → failed | split | blocked; review → running (one fix round) | failed | blocked;
           blocked | failed → todo (another worker, on the same branch; not a cloud or runner task, and
@@ -107,15 +113,20 @@ const USAGE = `usage: node board.ts <op> --dir <.bfw/run>   (input: JSON on stdi
                            (a subagent task's done needs no sha and finishes it: nothing to merge)
   cost    {id, usd, kind?} add to the task's and the run's cost; kind "review" counts it as a
                            review's too, so status splits workers from reviewers
+  cost    {id, total_usd}  a cloud task's session: all it has cost so far (it replaces the last
+                           figure); total_usd null when it can't be read
   revert  {id, reason}     a merged task whose change the lead took back out (the driver's revert
                            does the git side first): its dependents can't start, and status and
                            SUMMARY.md say it was reverted and why
-  lead    {usd, budget_usd?}   the lead's own spend so far, its estimate (it replaces the last
-                           one), and its budget if given: status shows them beside the board's
+  lead    {usd, budget_usd?}   the lead's own spend so far (it replaces the last figure),
+                           and its budget if given: status shows them beside the board's
   pause | resume | budget {usd}
   next                     the todo tasks that can start now
   show                     the board as JSON
-  status                   the board as a table`;
+  status                   the board as a table
+pause, resume, next, show and status take no input, and don't read stdin.`;
+
+const NO_INPUT = new Set(["pause", "resume", "next", "show", "status"]);
 
 // ---------- the ops ----------
 
@@ -165,18 +176,31 @@ const OPS: Record<string, Op> = {
     const board = need(b);
     const t = find(board, input.id);
     if (!["todo", "blocked", "failed"].includes(t.state)) throw new Fail(`${t.id} is ${t.state}; only a todo, blocked or failed task is edited`);
-    if (input.done_check === undefined && input.depends_on === undefined && input.brief === undefined) throw new Fail("edit needs done_check, depends_on or brief");
+    if (input.done_check === undefined && input.depends_on === undefined && input.brief === undefined && input.files === undefined && input.may_overlap === undefined) throw new Fail("edit needs done_check, depends_on, brief, files or may_overlap");
     const check = input.done_check === undefined ? t.done_check : str(input.done_check, "done_check");
     const deps = input.depends_on === undefined ? t.depends_on : [...new Set(strs(input.depends_on, "depends_on"))];
     for (const d of deps) {
       if (d === t.id) throw new Fail(`${t.id} can't depend on itself`);
       if (!board.tasks.some(x => x.id === d)) throw new Fail(`${t.id} depends on ${d}, which isn't on the board`);
     }
+    const files = input.files === undefined ? t.files : strs(input.files, "files");
+    if (files.length === 0) throw new Fail(`${t.id}: files can't be empty`);
+    const overlap = input.may_overlap === undefined ? t.may_overlap : [...new Set(strs(input.may_overlap, "may_overlap"))];
+    knownOverlaps(board.tasks, t.id, overlap ?? []);
     noCycles(board.tasks.map(x => (x.id === t.id ? { ...x, depends_on: deps } : x)), [t.id]);
     t.done_check = check;
     t.depends_on = deps;
+    t.files = files;
+    if (overlap === undefined || overlap.length === 0) delete t.may_overlap;
+    else t.may_overlap = overlap;
     if (input.brief !== undefined) t.brief = str(input.brief, "brief");
-    return { board, out: `${t.id}: done check ${JSON.stringify(t.done_check)}, depends on ${t.depends_on.join(", ") || "nothing"}\n` };
+    const clashes = clashing(board, t);
+    return {
+      board,
+      out:
+        `${t.id}: done check ${JSON.stringify(t.done_check)}, depends on ${t.depends_on.join(", ") || "nothing"}, files ${t.files.join(", ")}\n` +
+        (clashes.length > 0 ? `its files clash with ${clashes.join(", ")}, at work now: it waits for ${clashes.length > 1 ? "them" : "it"} unless may_overlap allows it\n` : ""),
+    };
   },
 
   worker(b, input) {
@@ -222,6 +246,20 @@ const OPS: Record<string, Op> = {
   cost(b, input) {
     const board = need(b);
     const t = find(board, input.id);
+    if ("total_usd" in input) {
+      if (t.backend !== "cloud") throw new Fail(`${t.id} is a ${t.backend} task: only a cloud task's cost is a session's total`);
+      if (input.total_usd === null) {
+        delete t.cost_due;
+        t.cost_unknown = true;
+        return { board, out: `${t.id}: cost not known, so the budget stop can't count it\n` };
+      }
+      const total = round(money(input.total_usd, "total_usd") + (t.review_usd ?? 0));
+      delete t.cost_due;
+      delete t.cost_unknown;
+      board.cost_usd = round(board.cost_usd - t.cost_usd + total);
+      t.cost_usd = total;
+      return { board, out: `${t.id}: $${t.cost_usd}; run: $${board.cost_usd}${overBudget(board) ? ` of $${board.budget_usd}: nothing new starts unless the user raises the budget` : ""}\n` };
+    }
     const usd = money(input.usd, "usd");
     if (input.kind !== undefined && input.kind !== "review") throw new Fail(`kind must be "review", or left out for a worker's cost`);
     t.cost_usd = round(t.cost_usd + usd);
@@ -286,10 +324,10 @@ const OPS: Record<string, Op> = {
 
   status(b) {
     const board = need(b);
-    const rows = board.tasks.map(t => `${t.id.padEnd(16)} ${(t.reverted === undefined ? t.state : "reverted").padEnd(8)} ${t.backend.padEnd(9)} r${t.rounds} $${t.cost_usd.toFixed(2).padStart(6)}${t.review_usd === undefined ? "" : ` (review $${t.review_usd.toFixed(2)})`}  ${t.title.slice(0, 60)}${t.reason ? `  (${t.reason.slice(0, 80)})` : ""}${t.reverted === undefined ? "" : `  (reverted: ${t.reverted.slice(0, 80)})`}`);
+    const rows = board.tasks.map(t => `${t.id.padEnd(16)} ${(t.reverted === undefined ? t.state : "reverted").padEnd(8)} ${t.backend.padEnd(9)} r${t.rounds} $${t.cost_usd.toFixed(2).padStart(6)}${t.review_usd === undefined ? "" : ` (review $${t.review_usd.toFixed(2)})`}${t.cost_unknown ? " (cost not known)" : t.cost_due ? " (cost not read yet)" : ""}  ${t.title.slice(0, 60)}${t.reason ? `  (${t.reason.slice(0, 80)})` : ""}${t.reverted === undefined ? "" : `  (reverted: ${t.reverted.slice(0, 80)})`}`);
     const budget = board.budget_usd === undefined ? "no budget" : `of $${board.budget_usd}`;
     const split = board.review_usd === undefined ? "" : ` (workers $${(board.cost_usd - board.review_usd).toFixed(2)}, reviewers $${board.review_usd.toFixed(2)})`;
-    const lead = board.lead_usd === undefined && board.lead_budget_usd === undefined ? "" : `lead: ~$${(board.lead_usd ?? 0).toFixed(2)} (its estimate)${board.lead_budget_usd === undefined ? "" : ` of $${board.lead_budget_usd}`}\n`;
+    const lead = board.lead_usd === undefined && board.lead_budget_usd === undefined ? "" : `lead: ~$${(board.lead_usd ?? 0).toFixed(2)}${board.lead_budget_usd === undefined ? "" : ` of $${board.lead_budget_usd}`}\n`;
     return { out: `run ${board.run}: $${board.cost_usd.toFixed(2)}${split} ${budget}${board.paused ? ", paused" : ""}\n${lead}${rows.join("\n")}\n` };
   },
 };
@@ -300,7 +338,9 @@ function move(board: Board, t: Task, to: State, input: Record<string, unknown>):
   // a review cut off before its verdict (run was stopped) is run again on the same commit
   const cutOff = t.state === "blocked" && to === "review" && (t.reason ?? "").startsWith("review: the reviewer exited without a verdict") && input.verified_sha === t.verified_sha;
   if (!cutOff && !MOVES[t.state]?.includes(to)) throw new Fail(`${t.id} can't go from ${t.state} to ${to}`);
-  if (to === "running" && t.state === "todo") {
+  if (to === "running" && t.state === "blocked" && t.backend !== "cloud") throw new Fail(`${t.id} is a ${t.backend} task: only a cloud task's session goes on after it was blocked; retry it instead`);
+  // a session that reported again by itself has done the work already: nothing to hold back
+  if (to === "running" && (t.state === "todo" || (t.state === "blocked" && input.reported !== true))) {
     const why = whyNot(board, t);
     if (why !== undefined) throw new Fail(`${t.id} can't start: ${why}`);
   }
@@ -334,7 +374,27 @@ function move(board: Board, t: Task, to: State, input: Record<string, unknown>):
     t.started_at = new Date().toISOString();
     if (input.worker === undefined) delete t.worker; // a fix round's worker is a new one
   }
+  // its session worked, so the figure on the board is older than that, or missing
+  if (t.backend === "cloud" && t.worker !== undefined && t.state === "running" && to !== "running") {
+    t.cost_due = true;
+    delete t.cost_unknown;
+  }
   t.state = to;
+}
+
+function overBudget(board: Board): boolean {
+  return board.budget_usd !== undefined && board.cost_usd >= board.budget_usd * PAUSE_AT;
+}
+
+// The tasks at work whose files clash with t's, except those the lead lets it overlap.
+function clashing(board: Board, t: Task): string[] {
+  return board.tasks
+    .filter(o => o.id !== t.id && (o.state === "running" || o.state === "review") && !t.may_overlap?.includes(o.id) && !o.may_overlap?.includes(t.id) && clash(t.files, o.files))
+    .map(o => o.id);
+}
+
+function knownOverlaps(all: Task[], id: string, overlap: string[]): void {
+  for (const o of overlap) if (o === id || !all.some(x => x.id === o)) throw new Fail(`${id} may_overlap ${o}, which isn't another task on the board`);
 }
 
 // Why a todo task can't start now, or undefined if it can.
@@ -345,14 +405,14 @@ export function whyNot(board: Board, t: Task): string | undefined {
     if (dep.reverted !== undefined) return `depends on ${d} (reverted)`;
   }
   if (board.paused) return "the run is paused";
-  if (board.budget_usd !== undefined && board.cost_usd >= board.budget_usd * PAUSE_AT) return `budget: $${board.cost_usd} of $${board.budget_usd} spent`;
+  if (overBudget(board)) return `budget: $${board.cost_usd} of $${board.budget_usd} spent`;
+  // a cloud session's cost isn't in its report: with a figure missing, the stop above can't work
+  const due = t.backend === "cloud" && board.budget_usd !== undefined ? board.tasks.filter(x => x.cost_due && x.id !== t.id) : [];
+  if (due.length > 0) return `the budget stop needs what ${due.map(x => x.id).join(", ")} cost: read it from the session and record it (driver cost)`;
   const running = board.tasks.filter(x => x.state === "running");
   if (running.length >= board.concurrency) return `${running.length} running, the cap is ${board.concurrency}`;
-  for (const other of board.tasks) {
-    if (other.id === t.id || (other.state !== "running" && other.state !== "review")) continue;
-    if (clash(t.files, other.files)) return `its files clash with ${other.id}'s`;
-  }
-  return undefined;
+  const other = clashing(board, t)[0];
+  return other === undefined ? undefined : `its files clash with ${other}'s`;
 }
 
 // Why a task can't be reverted, or undefined: it must be merged and not reverted already, and no
@@ -396,9 +456,11 @@ function newTask(raw: unknown, parent: string): Task {
   if (!ID.test(t.id)) throw new Fail(`task id ${t.id} is too long`);
   if (t.id === "main") throw new Fail("task id main is taken: the run's integration branch is bfw/<run>/main");
   if (t.id === "runners") throw new Fail("task id runners is taken: the runners' queue is bfw/<run>/runners");
+  if (t.id === "lead") throw new Fail("task id lead is taken: driver cost lead=<usd> is the lead's own spend");
   if (r.budget_usd !== undefined) t.budget_usd = money(r.budget_usd, "budget_usd");
   if (r.brief !== undefined) t.brief = str(r.brief, "brief");
   if (parent) t.parent = parent;
+  else if (r.may_overlap !== undefined) t.may_overlap = strs(r.may_overlap, "may_overlap");
   return t;
 }
 
@@ -410,6 +472,7 @@ function addTasks(board: Board, added: Task[]): void {
     ids.add(t.id);
   }
   for (const t of added) for (const d of t.depends_on) if (!ids.has(d)) throw new Fail(`${t.id} depends on ${d}, which isn't on the board`);
+  for (const t of added) knownOverlaps([...board.tasks, ...added], t.id, t.may_overlap ?? []);
   noCycles([...board.tasks, ...added], added.map(t => t.id));
   board.tasks.push(...added);
 }
@@ -548,7 +611,8 @@ function main(argv: string[]): number {
   const dir = d >= 0 ? argv[d + 1] : undefined;
   if (!dir || dir.startsWith("--")) throw new Fail(`--dir <run folder> is required\n${USAGE}`);
   if (OPS[op] === undefined) throw new Fail(`unknown op ${JSON.stringify(op)}\n${USAGE}`);
-  const raw = readFileSync(0, "utf8").trim();
+  // a script's stdin may stay open with nothing on it, and these would wait for it forever
+  const raw = NO_INPUT.has(op) ? "" : readFileSync(0, "utf8").trim();
   let input: unknown = {};
   if (raw !== "") {
     try {

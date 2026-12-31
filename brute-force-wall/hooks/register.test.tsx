@@ -511,6 +511,16 @@ test('a relative path is judged from the session folder', () => {
   expect(wouldDeny('Edit', { file_path: '../other/tests/acceptance/a.ts' }, wt)).toBeUndefined()
 })
 
+for (const [name, denied] of [['review-auth', true], ['base', false]] as const) {
+  test(`the scratch checkout ${name} is ${denied ? 'guarded as a worker\'s worktree' : 'the lead\'s own'}`, async ($, on) => {
+    const at = `${CWD}/.bfw/r1/scratch/${name}`
+    engine(on, { cwd: at })
+    on('tool.call', () => ({ result: { stdout: '' } }))
+    await $.session.start({ cwd: at, surface: 'terminal', isInteractive: false })
+    expect((await $.tool.call({ tool: 'Bash', command: 'git branch -d release' })).deny !== undefined).toBe(denied)
+  })
+}
+
 test('a deny starts a line of its own in a log that lacks its last newline', async ($, on) => {
   const { files } = engine(on)
   files[`${CWD}/.bfw/r1/guard.jsonl`] = '{"old":1}'
