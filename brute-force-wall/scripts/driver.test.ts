@@ -74,12 +74,14 @@ if [ -n "$BFW_REVIEW" ]; then
   # its prompt is on stdin: kept in the log with the call
   cat >> "$BFW_FAKE_DIR/calls.log"
   # a reviewer: $BFW_FAKE_DIR/<task>.review holds one verdict per review, comma-separated
-  # (pass, fix, fixobj, garbled, noreport, sleep); past the list, pass
+  # (pass, fix, fixobj, garbled, noreport, sleep, overbudget, away: moves its checkout away, then fix); past the list, pass
   n=$(cat "$BFW_FAKE_DIR/$BFW_REVIEW.review-n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$BFW_FAKE_DIR/$BFW_REVIEW.review-n"
   rmode=$(awk -F, -v n=$n '{print $n}' "$BFW_FAKE_DIR/$BFW_REVIEW.review" 2>/dev/null); [ -n "$rmode" ] || rmode=pass
   echo '{"type":"system","subtype":"init","session_id":"review"}'
   [ "$rmode" = sleep ] && sleep 30 && rmode=pass
   [ "$rmode" = noreport ] && exit 1
+  [ "$rmode" = overbudget ] && { echo '{"type":"result","subtype":"error_max_budget_usd","total_cost_usd":2.01}'; exit 1; }
+  [ "$rmode" = away ] && mv "$PWD" "$BFW_FAKE_DIR/moved" && rmode=fix
   # it may write where it runs, and leave something running
   pwd >> "$BFW_FAKE_DIR/review-cwd.log"; echo "task=$BFW_TASK check=$BFW_DONE_CHECK" >> "$BFW_FAKE_DIR/review-env.log"
   echo scribble > review-scratch.txt; echo broken >> README
@@ -2695,10 +2697,10 @@ test("X5 answer sends a blocked cloud task's session on with its wider file list
   s.ok(["poll"]);
   assert.equal(s.task("c").state, "blocked");
   assert.match(s.task("c").reason, /more.txt blocked/, "a newer blocked report replaces the reason");
-  s.ok(["edit", "c", "--files", "c/**,shared.{ts,txt}"]);
-  assert.deepEqual(s.task("c").files, ["c/**", "shared.{ts,txt}"]);
+  s.ok(["edit", "c", "--files", "c/**,shared.{ts,{txt,md}}"]);
+  assert.deepEqual(s.task("c").files, ["c/**", "shared.{ts,{txt,md}}"]);
   s.ok(["answer", "c", "--by-hand"], "yes, change shared.txt too");
-  assert.match(readFileSync(join(s.dir, "briefs", "c.message.md"), "utf8"), /change only c\/\*\*, shared\.\{ts,txt\}[\s\S]*yes, change shared/);
+  assert.match(readFileSync(join(s.dir, "briefs", "c.message.md"), "utf8"), /change only c\/\*\*, shared\.\{ts,\{txt,md\}\}[\s\S]*yes, change shared/);
   assert.equal(s.task("c").state, "running");
   assert.equal(s.task("c").worker, "session_01abc");
   s.ok(["poll"]);
@@ -2907,4 +2909,51 @@ test("X14 a runner on a machine where claude is signed out stops with the reason
   const r = spawnSync(process.execPath, [RUNNER, "--run", "r1", "--name", "r1", "--for", "1"], { cwd: s.repo, encoding: "utf8", env: s.env, timeout: 60_000 });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /isn't signed in/);
+});
+
+test("X15 a cloud task the lead stopped in its fix round stays stopped when its session still reports", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  s.ok(["fix", "c", "--by-hand"], "findings");
+  s.ok(["stop", "c"]);
+  fakeFix(s, "c");
+  s.ok(["poll"]);
+  assert.equal(s.task("c").state, "blocked");
+});
+
+test("X16 a merge killed between its commit and the board's move is taken as done, and gate undoes half a merge first", async () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a"));
+  s.ok(["start", "a"]);
+  await settle(s, ["a"]);
+  const file = join(s.dir, "board.json");
+  const board = readFileSync(file, "utf8");
+  const head = s.task("a").verified_sha;
+  const before = sh(s.integration, "git", "rev-parse", "HEAD");
+  // a pid no process has: past the highest Linux and macOS give out
+  const cut = () => writeFileSync(join(s.dir, "merging.json"), JSON.stringify({ task: "a", head, before, pid: 2 ** 22 + 1 }));
+  sh(s.integration, "git", "merge", "-q", "--no-ff", "--no-commit", head);
+  cut();
+  assert.match(s.ok(["gate"]).out, /as it was before it/);
+  assert.ok(!existsSync(join(s.integration, "a")));
+  s.ok(["merge", "a"]);
+  writeFileSync(file, board);
+  cut();
+  assert.match(s.ok(["merge", "a"]).out, /just after its commit, which stays/);
+  assert.equal(s.task("a").state, "merged");
+});
+
+test("X17 a reviewer whose checkout is gone doesn't stop the next review, and one that hit its budget can be run again", () => {
+  const s = initialised();
+  s.ok(["add"], tasks("a", "b"));
+  writeFileSync(join(s.fakes, "a.review"), "away,pass");
+  writeFileSync(join(s.fakes, "b.review"), "overbudget,pass");
+  const r = s.run(["run"]);
+  assert.equal(s.task("a").state, "merged", r.err);
+  assert.equal(s.task("a").rounds, 1);
+  assert.match(s.task("b").reason, /without a verdict \(it reached its \$2 limit\)/);
+  assert.equal(s.task("b").review_usd, 2.01);
+  s.ok(["rereview", "b"]);
+  s.ok(["run"]);
+  assert.equal(s.task("b").state, "merged");
 });

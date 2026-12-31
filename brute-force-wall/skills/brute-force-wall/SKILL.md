@@ -240,7 +240,7 @@ Plan with it; the driver puts that section into every worker's brief.
      merges, `D finish <id>`. While `D run` is working, `D remerge <id>` instead: run does both,
      so your merge never meets one of its own in the integration worktree. For the same reason,
      don't `D commit` while a merge is being checked.
-   - **Its review was cut off** (you stopped `D run` while a reviewer worked): `D rereview <id>`
+   - **Its review was cut off** (you stopped `D run` while a reviewer worked, or it reached its $2 limit): `D rereview <id>`
      gives the same commit a fresh reviewer.
    - **A wrong plan** (a done check that needs a sibling's work, a missing dependency): `D edit
      <id> --done-check "<cmd>" --depends-on "<a,b>" --files "<a,b>"` (what is wrong of these) on a todo, blocked or failed task, then

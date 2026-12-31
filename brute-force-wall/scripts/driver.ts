@@ -730,6 +730,8 @@ function review(c: Ctx, t: Task): void {
   if (typeof result.total_cost_usd === "number") boardOp(c.dir, "cost", { id: t.id, usd: result.total_cost_usd, kind: "review" });
   endReview(c, t, pidFile);
   const verdict = verdictOf(typeof result.result === "string" ? result.result : "");
+  // it hit its budget or an error before it answered: rereview may run it again
+  if (verdict === undefined && typeof result.subtype === "string" && result.subtype.startsWith("error")) return void block(`review: the reviewer exited without a verdict (${result.subtype === "error_max_budget_usd" ? `it reached its $${REVIEW_USD} limit` : result.subtype})`);
   if (verdict === undefined) return void block("review: no bfw-review verdict in the reviewer's answer");
   if (verdict.pass) {
     if (merge(c, [t.id]) === 0) finish(c, [t.id]);
@@ -786,6 +788,7 @@ function reviewCheckout(c: Ctx, t: Task, head: string): { path: string; problem?
   const path = join(c.dir, "scratch", `review-${t.id}`);
   if (existsSync(path)) removeScratch(c, path);
   mkdirSync(dirname(path), { recursive: true });
+  git(c.repo, "worktree", "prune"); // a reviewer may have moved or deleted its last checkout itself
   mustGit(c.repo, "worktree", "add", "-q", "--detach", path, head);
   copyInto(c, path, toCopy(c));
   const install = needBoard(c).install;
@@ -901,7 +904,7 @@ function withoutShared(check: string, passed: string): string {
 // The merge now in the integration worktree: its task, its commit and the driver doing it. A
 // driver that is killed halfway (a shell's time limit) leaves this behind, and the next one
 // knows the worktree was clean before and can put it back.
-type Merging = { task: string; head: string; pid: number };
+type Merging = { task: string; head: string; before?: string; pid: number };
 const mergingFile = (c: Ctx) => join(c.dir, "merging.json");
 
 function readMerging(c: Ctx): Merging | undefined {
@@ -916,7 +919,9 @@ function recoverMerge(c: Ctx): void {
   if (m.pid !== process.pid && alive(m.pid)) throw new Fail(`a merge of ${m.task} is running (pid ${m.pid}); wait for it (delete ${mergingFile(c)} if no driver is running)`);
   const into = join(c.dir, "worktrees", INTEGRATION);
   stopCheck(c);
+  let done = false; // killed after its commit, before the board heard of it
   if (existsSync(into)) {
+    done = m.before !== undefined && mustGit(into, "rev-parse", "HEAD") !== m.before;
     // a git killed mid-write leaves its lock
     rmSync(resolve(into, git(into, "rev-parse", "--git-path", "index.lock").out.trim()), { force: true });
     const t = { id: m.task } as Task;
@@ -934,7 +939,7 @@ function recoverMerge(c: Ctx): void {
     setAsideLeftovers(c, t, into);
   }
   rmSync(mergingFile(c), { force: true });
-  out(`${m.task}: its merge was cut off before it was done; the integration worktree is as it was before it\n`);
+  out(done ? `${m.task}: its merge was cut off just after its commit, which stays: driver merge ${m.task} records it on the board\n` : `${m.task}: its merge was cut off before it was done; the integration worktree is as it was before it\n`);
 }
 
 // Stops the check a killed driver left running, if it is still the one recorded.
@@ -1012,7 +1017,7 @@ function mergeTask(c: Ctx, pos: string[]): number {
     git(into, "restore", "--staged", "--worktree", "--", ".");
     git(into, "clean", "-dfq");
   };
-  writeFileSync(mergingFile(c), `${JSON.stringify({ task: t.id, head, pid: process.pid } satisfies Merging)}\n`);
+  writeFileSync(mergingFile(c), `${JSON.stringify({ task: t.id, head, before: mustGit(into, "rev-parse", "HEAD"), pid: process.pid } satisfies Merging)}\n`);
   const grouped = (cmd: string, cwd: string, timeout: number) => groupedIn(cmd, cwd, timeout, join(c.dir, "check.pid"));
   try {
     // The verified commit itself, not the branch: a branch can move after the check.
@@ -1478,7 +1483,8 @@ function stopRunners(c: Ctx): void {
 // on top of the one the lead read: it is taken up as if the task had been running.
 function pollBlocked(c: Ctx, t: Task): string | undefined {
   const raw = existsSync(baseFileOf(c, t)) ? readFileSync(baseFileOf(c, t), "utf8").trim() : "";
-  if (!t.worker || !/^[0-9a-f]{40}$/.test(raw)) return undefined; // never reported: stopped by the lead
+  // stopped by the lead, or never reported: what it still pushes is not wanted
+  if (t.reason === STOPPED || !t.worker || !/^[0-9a-f]{40}$/.test(raw)) return undefined;
   const branch = t.branch ?? `bfw/${c.run}/${t.id}`;
   if (git(c.repo, "fetch", "-q", "origin", `+refs/heads/${branch}:${FETCHED}`).code !== 0) return undefined;
   const tip = mustGit(c.repo, "rev-parse", FETCHED);
@@ -1857,16 +1863,18 @@ function summaryOf(board: Board, main: string, tip: string, branches: string[]):
   return `${lines.join("\n")}\n`;
 }
 
+const STOPPED = "stopped by the lead";
+
 function stop(c: Ctx, pos: string[]): number {
   const t = task(needBoard(c), pos[0]);
   if (t.backend === "cloud" && t.state === "running") {
-    out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
+    out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: STOPPED }));
     return out(`${t.id}: blocked. \`finish ${t.id}\` asks its session ${t.worker ?? "(not attached)"} to archive itself once its turn ends\n`);
   }
   if (t.backend === "runner" && t.state === "running") {
     // taken off its runner's queue: the runner stops the worker and drops its worktree
     unassign(c, t);
-    out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
+    out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: STOPPED }));
     return out(`${t.id}: blocked; ${t.worker?.replace(/^runner:/, "runner ") ?? "its runner"} stops its worker at its next check\n`);
   }
   if (t.state !== "running" || !t.worker) throw new Fail(`${t.id} has no running worker`);
@@ -1878,7 +1886,7 @@ function stop(c: Ctx, pos: string[]): number {
     return 1;
   }
   out(r.out);
-  out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: "stopped by the lead" }));
+  out(boardOp(c.dir, "move", { id: t.id, to: "blocked", reason: STOPPED }));
   return 0;
 }
 
@@ -1896,6 +1904,19 @@ function retry(c: Ctx, pos: string[]): number {
   return out(`${t.id}: start it again for a fresh worker on bfw/${c.run}/${t.id}\n`);
 }
 
+// "a/**,b.{ts,md}" as globs: a comma inside braces belongs to its glob.
+function globs(list: string): string[] {
+  const found = [""];
+  let depth = 0;
+  for (const ch of list) {
+    if (ch === "{") depth++;
+    if (ch === "}") depth--;
+    if (ch === "," && depth <= 0) found.push("");
+    else found[found.length - 1] += ch;
+  }
+  return found.map(f => f.trim());
+}
+
 // A waiting task's done check, dependencies or files, when the plan was wrong: a check that needs
 // a sibling's page, a dependency the check really has, a file the worker turned out to need.
 function edit(c: Ctx, pos: string[]): number {
@@ -1908,8 +1929,7 @@ function edit(c: Ctx, pos: string[]): number {
     change.depends_on = deps.trim() === "" ? [] : deps.split(",").map(d => d.trim());
     if ((change.depends_on as string[]).includes("")) throw new Fail(`--depends-on ${JSON.stringify(deps)} has a blank id: give ids separated by commas, or "" for none`);
   }
-  // a comma inside {a,b} belongs to the glob
-  if (c.flags.files !== undefined) change.files = c.flags.files.split(/,(?![^{]*\})/).map(f => f.trim());
+  if (c.flags.files !== undefined) change.files = globs(c.flags.files);
   const beside = c.flags["may-overlap"];
   if (beside !== undefined) change.may_overlap = beside.trim() === "" ? [] : beside.split(",").map(d => d.trim());
   return out(boardOp(c.dir, "edit", change));
@@ -2053,16 +2073,16 @@ function update(c: Ctx): number {
   if (sha === "") throw new Fail(`no commit ${from}`);
   if (git(into, "merge-base", "--is-ancestor", sha, "HEAD").code === 0) return out(`bfw/${c.run}/main holds ${from} (${sha.slice(0, 12)}) already\n`);
   const count = mustGit(into, "rev-list", "--count", `HEAD..${sha}`);
+  const install = needBoard(c).install;
   const m = git(into, "merge", "--no-ff", "-m", `bfw: bring in ${from}`, sha);
   const next = `Then run the gate, and measure any baseline again at ${sha.slice(0, 12)} (driver scratch <name> --at ${sha.slice(0, 12)}): numbers from the old base don't compare`;
   if (m.code !== 0) {
     const files = git(into, "diff", "--name-only", "--diff-filter=U").out.trim().split("\n").filter(Boolean);
     if (files.length === 0) throw new Fail(`couldn't merge ${from}: ${(m.err || m.out).trim().split("\n")[0]}`);
-    process.stderr.write(`${from} conflicts in ${files.join(", ")}. Fix them in ${into} and run driver commit, or driver update --abort. ${next}\n`);
+    process.stderr.write(`${from} conflicts in ${files.join(", ")}. Fix them in ${into} and run driver commit, or driver update --abort. ${install === undefined ? "" : `After the commit, install there (${install}). `}${next}\n`);
     return 1;
   }
   out(`brought ${count} commit${count === "1" ? "" : "s"} of ${from} into bfw/${c.run}/main. ${next}\n`);
-  const install = needBoard(c).install;
   if (install === undefined) return 0;
   const r = grouped(install, into, 900_000);
   if (r.status !== 0) process.stderr.write(`install failed after the update (${install}): ${tailOf(r)}\n`);
@@ -2188,6 +2208,7 @@ function readSplit(c: Ctx): string[] {
 }
 
 function gate(c: Ctx): number {
+  recoverMerge(c); // never a check of half a merge
   const into = join(c.dir, "worktrees", INTEGRATION);
   if (!existsSync(join(into, "scripts", "check.sh"))) throw new Fail(`no scripts/check.sh in ${into}`);
   const r = grouped("sh scripts/check.sh", into, 1_800_000);

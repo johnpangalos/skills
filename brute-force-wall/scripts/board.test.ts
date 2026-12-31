@@ -437,7 +437,7 @@ test("B26 a runner task: its backend is accepted, the id runners is taken, and a
 
 // ---------- what a cloud run found ----------
 
-test("B20 ops with no input don't wait on a stdin that stays open", async () => {
+test("B25 ops with no input don't wait on a stdin that stays open", async () => {
   const s = started();
   for (const name of ["status", "next", "show", "pause", "resume"]) {
     const p = spawn(process.execPath, [CLI, name, "--dir", s.dir], { stdio: ["pipe", "ignore", "ignore"] });
@@ -449,7 +449,7 @@ test("B20 ops with no input don't wait on a stdin that stays open", async () => 
   }
 });
 
-test("B21 edit changes a task's files, and says when they clash with a task at work", () => {
+test("B26 edit changes a task's files, and says when they clash with a task at work", () => {
   const s = started();
   s.ok("add", { tasks: [task("a"), task("b")] });
   s.ok("move", { id: "a", to: "running" });
@@ -459,7 +459,7 @@ test("B21 edit changes a task's files, and says when they clash with a task at w
   assert.equal(s.op("edit", { id: "a", files: ["x"] }).code, 1, "not while it runs");
 });
 
-test("B22 may_overlap lets two tasks run beside each other though their files clash, whichever names the other", () => {
+test("B27 may_overlap lets two tasks run beside each other though their files clash, whichever names the other", () => {
   const s = started();
   const big = { files: ["src/big.ts"] };
   assert.equal(s.op("add", { tasks: [task("a", { ...big, may_overlap: ["nope"] })] }).code, 1);
@@ -472,7 +472,7 @@ test("B22 may_overlap lets two tasks run beside each other though their files cl
   s.ok("move", { id: "b", to: "running" });
 });
 
-test("B23 only a cloud task goes on after it was blocked, and it waits as a new one would", () => {
+test("B28 only a cloud task goes on after it was blocked, and it waits as a new one would", () => {
   const s = started();
   s.ok("add", { tasks: [task("a"), task("c", { backend: "cloud" })] });
   for (const id of ["a", "c"]) {
