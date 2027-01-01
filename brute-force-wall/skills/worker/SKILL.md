@@ -24,6 +24,8 @@ files, prove it with the done check, and report honestly.
   `.claude/` decide whether your work passes; they are denied to you, and working around that
   (a shell redirect, a copy) fails the task.
 - **Keep scratch out of the tree.** Temporary files go in `$TMPDIR`.
+- **Keep a possible security problem to yourself.** Files, commits and reports can become public:
+  write only "for the lead to look at: <file>" in your summary, no details.
 
 ## Before you report
 

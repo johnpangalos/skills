@@ -35,6 +35,9 @@
 //                                             integration branch: merged, and released
 //   node driver.ts drop <task> --reason <why> --dir …   retire a todo task: it fails, with why
 //   node driver.ts gate --dir …               scripts/check.sh on the integration worktree
+//   node driver.ts sync [--from <branch>] --dir …   the newest main branch, merged into the run's
+//   node driver.ts compare --command <cmd> --dir …  one command on two builds, by turns
+//   node driver.ts offer <name> <task,...> --dir …  a branch with only those merged tasks
 //   node driver.ts runners start --count <n> --approved <text> --dir …   cloud runners: sessions that each run one
 //                                             task at a time as a fresh worker on its own machine
 //   node driver.ts runners attach <name> --session <id> --dir …   record a runner started by hand
@@ -44,9 +47,10 @@
 // can't hold a branch bfw/<run> beside branches under it). The driver pushes only the run's own
 // branches and never opens PRs; removal is the ledger's job, with its safety checks.
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, matchesGlob, relative, resolve } from "node:path";
 import { type Board, boardOp, Fail, JUDGED, readBoard, revertProblem, type Task, whyNot } from "./board.ts";
+import { lastNumber, MIN_PAIRS, verdict } from "./compare.ts";
 import { REBUILDABLE, repoRebuildable } from "./rebuildable.ts";
 
 const LEDGER = new URL("./ledger.ts", import.meta.url).pathname;
@@ -68,12 +72,15 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
   start <task>                    start a local worker on the task
   poll                            read finished workers into the board
   wait [--timeout-sec <n>]        poll until a running task finishes, or n seconds (600) pass
-  run [--timeout-sec <n>]         start ready local tasks up to the board's concurrency, review each
+  run [--timeout-sec <n>] [--wake <a,b>]
+                                  start ready local tasks up to the board's concurrency, review each
                                   finished one with a fresh Haiku reviewer, merge and finish what
                                   passes (a failing review gets one fix round), and keep going;
                                   exit 0 when every task is merged, 2 when nothing more happens
                                   without the lead (a task that needs it waits for the rest to
-                                  finish first) or at the timeout
+                                  finish first), at the timeout, or as soon as one of the --wake
+                                  tasks has merged or needs you (a search whose findings become new
+                                  tasks, say); the workers keep going, so add and run again
   fix <task> [--by-hand]          (findings as text on stdin) resume the worker for its fix round.
                                   A cloud session gets them as a message; --by-hand (and wherever
                                   claude isn't signed in) writes that message for you to send
@@ -108,7 +115,7 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
                                   a blocked or failed local task back to todo; start then gives it a
                                   fresh worker on its own branch and worktree, earlier work kept and
                                   brought up to date with bfw/<run>/main, on model m if given (a
-                                  Sonnet worker for what Haiku found too big), the note in its brief
+                                  stronger one for a task found too big), the note in its brief
   edit <task> [--done-check <cmd>] [--depends-on <a,b>] [--files <a,b>] [--may-overlap <a,b>]
                                   change a todo, blocked or failed task's done check, dependencies or
                                   files; --may-overlap names tasks it may run beside though their
@@ -118,7 +125,33 @@ const USAGE = `usage: node driver.ts <command> --dir <.bfw/run>, from the repo
   drop <task> --reason <why>      retire a todo task (one whose dependency won't merge): it fails
   revert <task> --reason <why>    take a merged task's change back out of bfw/<run>/main (a revert
                                   commit of its merge); the board and SUMMARY.md say why
-  scratch <name> [--at <ref>]     a throwaway checkout of <ref> (default: the run's base) at
+  sync [--from <branch>]          merge the newest main branch (origin's default, or <branch>) into
+                                  bfw/<run>/main, then run install, every merged task's done check
+                                  and merge_check: it stays only if they all pass. While run is
+                                  working, run does it on its next pass, and stops for you if it fails
+  sync resolve [--from <branch>]  the same, but a conflict or a failed check stays in the integration
+                                  worktree for you to fix; then
+  sync continue                   run the checks again and commit it, or
+  sync abort                      put the integration worktree back as it was
+  compare --command "<cmd>" [--build "<cmd>"] [--a <ref>] [--b <ref>] [--pairs <n>]
+          [--read time|number] [--better less|more] [--timeout-sec <n>]
+                                  run <cmd> on two builds by turns (10 pairs) and say whether the
+                                  difference is real or noise. a is by default the main branch's
+                                  commit the run last brought in (its base before a sync), b is
+                                  bfw/<run>/main. Each gets a fresh checkout, install and --build,
+                                  deleted afterwards; the name of a scratch checkout uses that one as
+                                  it stands. It times <cmd>, or with --read number takes the last
+                                  number <cmd> prints; less is better unless --better more. Every
+                                  result is kept in .bfw/<run>/measures.jsonl
+  offer <name> <a,b> [--with <commit,...>] [--onto <branch>]
+                                  a branch bfw/<run>/offer-<name> on the newest main branch (or
+                                  <branch>) with only those merged tasks, and your own commits named
+                                  by --with (an acceptance test they need), for merging while the run
+                                  goes on. It is made only if the tasks' done checks and merge_check
+                                  pass on it. It isn't pushed: that takes the user's yes. Pushed
+                                  under its own name, finish-run deletes it there once it is merged
+  scratch <name> [--at <ref>]     a throwaway checkout of <ref> (default: the main branch's commit the
+                                  run last brought in, its base before a sync) at
                                   .bfw/<run>/scratch/<name>, to build or measure another version;
                                   \`scratch <name> remove\` deletes it; finish-run deletes them all
   start <cloud task> [--approved "<text>"]
@@ -187,7 +220,7 @@ function main(argv: string[]): number | Promise<number> {
   return fn(ctx, pos);
 }
 
-const CMDS: Record<string, (c: Ctx, pos: string[]) => number | Promise<number>> = { init, add, commit, start, attach, poll, wait, run, fix, answer, review: reviewByHand, cost, merge, update, split, finish, "finish-run": finishRun, stop, retry, edit, resolve: resolveTask, rereview, remerge, drop, revert, scratch, runners, gate };
+const CMDS: Record<string, (c: Ctx, pos: string[]) => number | Promise<number>> = { init, add, commit, start, attach, poll, wait, run, fix, answer, review: reviewByHand, cost, merge, update, split, finish, "finish-run": finishRun, stop, retry, edit, resolve: resolveTask, rereview, remerge, drop, revert, scratch, sync, compare, offer, runners, gate };
 
 // ---------- commands ----------
 
@@ -596,12 +629,16 @@ async function run(c: Ctx): Promise<number> {
   if (!(limit > 0)) throw new Fail("--timeout-sec must be a number of seconds");
   // a wait of NaN would never end
   const every = Number(process.env.BFW_RUN_POLL_MS) > 0 ? Number(process.env.BFW_RUN_POLL_MS) : 2000;
+  const board = needBoard(c);
+  const wake = c.flags.wake === undefined ? [] : ids(c.flags.wake, "--wake").map(id => task(board, id));
+  for (const t of wake) if (t.state === "merged") throw new Fail(`${t.id} is merged already: there is nothing to wake you for`);
   if (needBoard(c).tasks.some(t => DRIVEN.has(t.backend) && t.state !== "merged") && signedOut()) throw new Fail(`${SIGNED_OUT}, and run starts its workers and reviewers with \`claude -p\`: make the tasks cloud tasks, which you start and attach yourself, or run \`claude auth login\``);
   const lock = claimRun(c);
   try {
-    return await loop(c, Date.now() + limit * 1000, every);
+    if (existsSync(join(c.dir, SYNC_OPEN))) throw new Fail("a sync waits in the integration worktree: finish it (sync continue) or take it out (sync abort) first");
+    return await loop(c, Date.now() + limit * 1000, every, new Set(wake.map(t => t.id)));
   } finally {
-    if (existsSync(lock) && readFileSync(lock, "utf8").trim() === String(process.pid)) rmSync(lock);
+    unclaimRun(lock);
   }
 }
 
@@ -618,6 +655,17 @@ function claimRun(c: Ctx): string {
   return lock;
 }
 
+function unclaimRun(lock: string): void {
+  if (existsSync(lock) && readFileSync(lock, "utf8").trim() === String(process.pid)) rmSync(lock);
+}
+
+// A list of ids given as one argument, such as "a,b".
+function ids(list: string, what: string): string[] {
+  const xs = list.split(",").map(x => x.trim());
+  if (xs.includes("")) throw new Fail(`${what} ${JSON.stringify(list)}: give ids separated by commas`);
+  return [...new Set(xs)];
+}
+
 function startReady(c: Ctx): void {
   for (const t of needBoard(c).tasks) {
     if (t.state !== "todo" || !DRIVEN.has(t.backend) || whyNot(needBoard(c), t) !== undefined) continue;
@@ -630,7 +678,7 @@ function startReady(c: Ctx): void {
   }
 }
 
-async function loop(c: Ctx, until: number, every: number): Promise<number> {
+async function loop(c: Ctx, until: number, every: number, wake: Set<string>): Promise<number> {
   const first = needBoard(c);
   if (first.tasks.length === 0) return out("nothing to do: the board has no tasks\n");
   // what the lead already knows about doesn't wake it again
@@ -661,12 +709,27 @@ async function loop(c: Ctx, until: number, every: number): Promise<number> {
       known.delete(t.id);
       if (merge(c, [t.id]) === 0) finish(c, [t.id]);
     }
+    // a sync asked for while this works, for the same reason
+    const ask = join(c.dir, SYNC_ASK);
+    if (existsSync(ask)) {
+      const from = readFileSync(ask, "utf8").trim();
+      rmSync(ask);
+      let code = 1;
+      try {
+        code = syncFrom(c, from === "" ? undefined : from, false);
+      } catch (err) {
+        process.stderr.write(`${(err as Error).message}\n`);
+      }
+      if (code !== 0) return out("needs the lead: the sync you asked for didn't go in (above)\n"), 2;
+    }
     startReady(c);
     const b = needBoard(c);
     // A task that needs the lead waits while others still work: each wake costs a lead turn, so
     // the lead gets them together, once nothing else can move.
     const lead = b.tasks.filter(t => LEAD.has(t.state) && !known.has(t.id));
     if (b.tasks.every(t => t.state === "merged")) return out(`all ${b.tasks.length} tasks merged\n`);
+    const woke = b.tasks.filter(t => wake.has(t.id) && (t.state === "merged" || (LEAD.has(t.state) && !known.has(t.id))));
+    if (woke.length > 0) return stopFor(b, "you asked to be woken for this; the rest goes on, so run again", woke);
     const active = b.tasks.filter(t => (t.state === "running" || t.state === "review") && DRIVEN.has(t.backend));
     if (active.length === 0) return lead.length > 0 ? stopFor(b, "needs the lead", lead) : stopFor(b, "nothing more can start without the lead", b.tasks.filter(t => t.state !== "merged"));
     if (Date.now() > until) return stopFor(b, "still working at the timeout", [...lead, ...active]);
@@ -1012,11 +1075,7 @@ function mergeTask(c: Ctx, pos: string[]): number {
 
   // From here the integration worktree was clean, so anything in it that isn't the merge came
   // from the done_check; on every way out but success it goes back to how it was.
-  const restore = () => {
-    if (git(into, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").code === 0) git(into, "merge", "--abort");
-    git(into, "restore", "--staged", "--worktree", "--", ".");
-    git(into, "clean", "-dfq");
-  };
+  const restore = () => restoreTree(into);
   writeFileSync(mergingFile(c), `${JSON.stringify({ task: t.id, head, before: mustGit(into, "rev-parse", "HEAD"), pid: process.pid } satisfies Merging)}\n`);
   const grouped = (cmd: string, cwd: string, timeout: number) => groupedIn(cmd, cwd, timeout, join(c.dir, "check.pid"));
   try {
@@ -1738,15 +1797,14 @@ function finishRun(c: Ctx): number {
   const busy = board.tasks.filter(t => t.state === "running" || t.state === "review");
   if (busy.length > 0) throw new Fail(`${busy.map(t => `${t.id} is ${t.state}`).join(", ")}: merge, block or fail it first`);
   if (c.flags.discard !== undefined && !c.flags.discard.trim()) throw new Fail("--discard needs the reason");
-  if (c.flags.into !== undefined) {
-    const ref = git(c.repo, "rev-parse", "--symbolic-full-name", c.flags.into).out.trim();
-    if (!/^refs\/(heads|remotes)\//.test(ref)) throw new Fail(`--into ${c.flags.into} isn't a branch: name the branch the result belongs in`);
-    if (/^refs\/(heads|remotes\/[^/]+)\/bfw\//.test(ref)) throw new Fail(`--into ${c.flags.into} is a run's branch, not the branch the result belongs in`);
-  }
+  if (c.flags.into !== undefined) notOurs(c, "--into", c.flags.into, "the branch the result belongs in");
+  if (existsSync(join(c.dir, SYNC_OPEN))) throw new Fail("a sync waits in the integration worktree: finish it (sync continue) or take it out (sync abort) first");
   recoverMerge(c);
   checkBranches(c);
   clearScratch(c);
   if (c.flags.archived !== undefined) sessionsClosed(c);
+  // asked before cleanup, which judges an offer's branch against it
+  const into = c.flags.into ?? mainBranch(c);
   stopRunners(c);
   const main = `bfw/${c.run}/main`;
   const tip = git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${main}`).out.trim();
@@ -1755,13 +1813,13 @@ function finishRun(c: Ctx): number {
   // Everything but the integration branch goes through cleanup. That one is judged below against
   // the main branch only: cleanup's own test (merged into the checked-out branch) isn't enough.
   const isMain = (x: Record<string, string>) => (x.kind === "branch" || x.kind === "remote-branch") && x.name === main;
+  recordPushedOffers(c, board, into);
   const recs = readLedger(c);
   const rest = recs.filter(x => !isMain(x) && (x.state === "live" || x.state === "planned" || (x.state === "kept" && (x.kept_by === "cleanup" || x.kept_by === "owner")))).map(x => x.id!);
   const r = rest.length > 0 ? runLedger(c, "cleanup", "--apply", "--include-remote", "--id", rest.join(",")) : { code: 0, out: "", err: "" };
   out(r.out);
   if (r.code !== 0) process.stderr.write(r.err);
   if (r.code !== 0) archiveHint(c, "finish-run");
-  const into = c.flags.into ?? mainBranch(c);
   const ours = recs.filter(x => isMain(x) && x.state !== "released" && x.state !== "gone");
   if (ours.length > 0 && tip !== "") {
     const merged = into !== "" && git(c.repo, "merge-base", "--is-ancestor", tip, into).code === 0;
@@ -1790,6 +1848,18 @@ function finishRun(c: Ctx): number {
   const a = runLedger(c, "audit");
   out(a.out);
   return r.code === 0 && a.code === 0 ? 0 : 1;
+}
+
+// The offers someone pushed: on the ledger, so cleanup deletes them on origin once they are merged,
+// and the audit names one that isn't.
+function recordPushedOffers(c: Ctx, board: Board, into: string): void {
+  const held = readLedger(c).filter(x => x.kind === "remote-branch").map(x => x.name);
+  const offers = [...new Set(board.tasks.flatMap(t => (t.offered === undefined ? [] : [t.offered])))].filter(b => !held.includes(b));
+  if (offers.length === 0 || into === "" || git(c.repo, "remote", "get-url", "origin").code !== 0) return;
+  for (const b of offers) {
+    if (git(c.repo, "ls-remote", "--exit-code", "origin", `refs/heads/${b}`).code !== 0) continue;
+    ledger(c, "live", ledger(c, "plan", "remote-branch", "--repo", c.repo, "--remote", "origin", "--name", b, "--into", into));
+  }
 }
 
 // The local branches (bfw/ ones aside) and the commit each points at, as init found them. A worker's
@@ -1850,12 +1920,38 @@ function mainBranch(c: Ctx): string {
   return ["main", "master"].find(b => git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${b}`).code === 0) ?? "";
 }
 
+// Fails unless the name a flag gave is a branch, and not one of a run's own.
+function notOurs(c: Ctx, flag: string, name: string, what: string): void {
+  const ref = git(c.repo, "rev-parse", "--symbolic-full-name", name).out.trim();
+  if (!/^refs\/(heads|remotes)\//.test(ref)) throw new Fail(`${flag} ${name} isn't a branch: name ${what}`);
+  if (/^refs\/(heads|remotes\/[^/]+)\/bfw\//.test(ref)) throw new Fail(`${flag} ${name} is a run's branch, not ${what}`);
+}
+
+// The main branch sync and offer work from, as it is now: the one named, else mainBranch's.
+function newestMain(c: Ctx, flag: string, name: string | undefined): string {
+  if (name === undefined) {
+    const main = mainBranch(c);
+    if (main === "") throw new Fail(`no main branch found: name it with ${flag}`);
+    // fetching failed, and what is here may be old: say so rather than call it the newest
+    if (!main.startsWith("origin/") && git(c.repo, "remote", "get-url", "origin").code === 0) throw new Fail(`couldn't fetch origin's main branch; ${flag} ${main} uses the local one`);
+    return main;
+  }
+  const remote = /^origin\/(.+)$/.exec(name)?.[1];
+  if (remote !== undefined) {
+    const f = git(c.repo, "fetch", "-q", "origin", remote);
+    if (f.code !== 0) throw new Fail(`couldn't fetch ${name}: ${f.err.trim().split("\n")[0]}`);
+  }
+  notOurs(c, flag, name, "the branch the result belongs in");
+  return name;
+}
+
 function summaryOf(board: Board, main: string, tip: string, branches: string[]): string {
   const unread = board.tasks.filter(t => t.cost_due || t.cost_unknown).map(t => t.id);
-  const lines = [`# Run ${board.run}`, "", `Goal: ${board.spec.goal}`, "", `Result: ${main} at ${tip || "(deleted)"}`, `Cost: $${board.cost_usd ?? 0}${board.review_usd === undefined ? "" : ` (workers $${round2(board.cost_usd - board.review_usd)}, reviewers $${board.review_usd})`}${board.lead_usd === undefined ? "" : `; the lead's own: ~$${board.lead_usd}${board.lead_budget_usd === undefined ? "" : ` of $${board.lead_budget_usd}`}`}`, ...(unread.length > 0 ? [`Not in that cost, never read: ${unread.join(", ")}`] : []), ...(branches.length > 0 ? ["", "## Branches by topic", "", ...branches.map(b => `- ${b}`)] : []), "", "## Tasks", ""];
+  const lines = [`# Run ${board.run}`, "", `Goal: ${board.spec.goal}`, "", ...(board.spec.focus === undefined ? [] : [`Focus: ${board.spec.focus}`, "", `Stops: ${board.spec.stop}`, ""]), `Result: ${main} at ${tip || "(deleted)"}`, `Cost: $${board.cost_usd ?? 0}${board.review_usd === undefined ? "" : ` (workers $${round2(board.cost_usd - board.review_usd)}, reviewers $${board.review_usd})`}${board.lead_usd === undefined ? "" : `; the lead's own: ~$${board.lead_usd}${board.lead_budget_usd === undefined ? "" : ` of $${board.lead_budget_usd}`}`}`, ...(unread.length > 0 ? [`Not in that cost, never read: ${unread.join(", ")}`] : []), ...(branches.length > 0 ? ["", "## Branches by topic", "", ...branches.map(b => `- ${b}`)] : []), "", "## Tasks", ""];
   for (const t of board.tasks) {
     lines.push(`- **${t.id}** (${t.backend}, ${t.reverted === undefined ? t.state : "merged, then reverted"}): ${t.title}`);
     if (t.reverted !== undefined) lines.push(`  reverted: ${t.reverted}`);
+    if (t.offered !== undefined) lines.push(`  offered on ${t.offered}`);
     if (t.summary) lines.push(`  ${t.summary}`);
     if (t.verified_sha) lines.push(`  verified ${t.verified_sha}`);
     if (t.reason) lines.push(`  reason: ${t.reason}`);
@@ -1973,8 +2069,7 @@ function revert(c: Ctx, pos: string[]): number {
   recoverMerge(c);
   const into = join(c.dir, "worktrees", INTEGRATION);
   if (mustGit(into, "status", "--porcelain") !== "") throw new Fail("the integration worktree has uncommitted changes: commit them (driver commit) or take them out first");
-  const subject = `bfw: merge ${t.id}: `;
-  const sha = mustGit(into, "log", "--format=%H %s", "--fixed-strings", `--grep=${subject}`, "HEAD").split("\n").find(l => l.slice(41).startsWith(subject))?.slice(0, 40);
+  const sha = mergeOf(c, t);
   if (sha === undefined) throw new Fail(`no merge commit of ${t.id} on bfw/${c.run}/main (a task you resolved yourself has none): take its change out with driver commit, then board revert {"id": "${t.id}", "reason": ...}`);
   const r = git(into, "revert", "--no-commit", "-m", "1", sha);
   if (r.code !== 0) {
@@ -1988,6 +2083,12 @@ function revert(c: Ctx, pos: string[]): number {
   mustGit(into, "commit", "-q", "-m", `bfw: revert ${t.id}: ${t.title.slice(0, 60)}`, "-m", `Reverts ${sha}.\n\n${why}`);
   out(boardOp(c.dir, "revert", { id: t.id, reason: why }));
   return out(`${mustGit(into, "rev-parse", "--short", "HEAD")} on bfw/${c.run}/main reverts ${t.id}. Run the gate before you go on\n`);
+}
+
+// The merge commit that brought a task in, or undefined (the lead did its work, or it had none).
+function mergeOf(c: Ctx, t: Task): string | undefined {
+  const subject = `bfw: merge ${t.id}: `;
+  return mustGit(c.repo, "log", "--format=%H %s", "--fixed-strings", `--grep=${subject}`, `bfw/${c.run}/main`).split("\n").find(l => l.slice(41).startsWith(subject))?.slice(0, 40);
 }
 
 // A throwaway checkout for the lead (a baseline build to measure against, say), kept under the
@@ -2006,13 +2107,22 @@ function scratch(c: Ctx, pos: string[]): number {
     return out(`removed scratch checkout ${name}\n`);
   }
   if (existsSync(path)) throw new Fail(`${path} exists: remove it first (scratch ${name} remove)`);
-  const at = c.flags.at ?? board.base ?? `bfw/${c.run}/main`;
+  const sha = addScratch(c, path, c.flags.at ?? mainCommit(c, board));
+  return out(`scratch checkout of ${sha.slice(0, 12)} at ${path}: it is deleted with everything in it at finish-run\n`);
+}
+
+// What the run's work is measured against: the main branch as the run last brought it in.
+function mainCommit(c: Ctx, board: Board): string {
+  return board.synced ?? board.base ?? `bfw/${c.run}/main`;
+}
+
+function addScratch(c: Ctx, path: string, at: string): string {
   const sha = git(c.repo, "rev-parse", "--verify", "--quiet", `${at}^{commit}`).out.trim();
   if (sha === "") throw new Fail(`no commit ${at}`);
   mkdirSync(dirname(path), { recursive: true });
   mustGit(c.repo, "worktree", "add", "-q", "--detach", path, sha);
   copyInto(c, path, toCopy(c));
-  return out(`scratch checkout of ${sha.slice(0, 12)} at ${path}: it is deleted with everything in it at finish-run\n`);
+  return sha;
 }
 
 // The folder goes first, then git forgets the checkout (prune): no forced git remove, which the
@@ -2036,6 +2146,7 @@ function clearScratch(c: Ctx): void {
 // driver runs outside the sandbox.
 function commit(c: Ctx): number {
   needBoard(c);
+  if (existsSync(join(c.dir, SYNC_OPEN))) throw new Fail("a sync waits in the integration worktree: sync continue checks and commits it");
   const message = (c.flags.message ?? "").trim();
   if (message === "") throw new Fail("commit needs --message <what the commit is>");
   const into = join(c.dir, "worktrees", INTEGRATION);
@@ -2061,6 +2172,7 @@ function update(c: Ctx): number {
   const lock = join(c.dir, "run.pid");
   if (existsSync(lock) && alive(Number(readFileSync(lock, "utf8")))) throw new Fail("run is working and merges in the same worktree: update once it has stopped");
   recoverMerge(c);
+  if (existsSync(join(c.dir, SYNC_OPEN))) throw new Fail("a sync waits in the integration worktree: finish it (sync continue) or take it out (sync abort) first");
   if (c.flags.abort !== undefined) {
     if (git(into, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").code !== 0) throw new Fail("no update is waiting for you");
     mustGit(into, "merge", "--abort");
@@ -2217,6 +2329,294 @@ function gate(c: Ctx): number {
   return r.status === 0 ? 0 : 1;
 }
 
+// ---------- sync, compare, offer ----------
+
+const SYNC_ASK = "sync.ask"; // a sync for run to do; holds --from, or nothing
+const SYNC_OPEN = "sync.json"; // a sync left in the integration worktree for the lead to fix
+
+// The newest main branch, brought into the run: a long run otherwise builds and measures against
+// the commit it started from while main moves on, and meets it all at once at the end.
+function sync(c: Ctx, pos: string[]): number {
+  needBoard(c);
+  const word = pos[0];
+  if (pos.length > 1 || (word !== undefined && !["resolve", "continue", "abort"].includes(word))) throw new Fail(`sync ${pos.join(" ")}: the only words after it are resolve, continue and abort`);
+  const from = c.flags.from;
+  if (from !== undefined && (word === "continue" || word === "abort")) throw new Fail(`sync ${word} takes no --from`);
+  let lock: string;
+  try {
+    lock = claimRun(c);
+  } catch (err) {
+    if (word !== undefined) throw new Fail(`${(err as Error).message}: sync ${word} works in the integration worktree, so wait until it stops`);
+    writeFileSync(join(c.dir, SYNC_ASK), from ?? "");
+    return out("run is working: it syncs on its next pass, or when you start run again\n");
+  }
+  try {
+    const open = join(c.dir, SYNC_OPEN);
+    if (word === "continue" || word === "abort") {
+      if (!existsSync(open)) throw new Fail(`no sync waits in the integration worktree`);
+      if (word === "continue") return syncContinue(c, open);
+      restoreTree(join(c.dir, "worktrees", INTEGRATION));
+      rmSync(open);
+      return out(`sync taken out: bfw/${c.run}/main is as it was\n`);
+    }
+    if (existsSync(open)) throw new Fail("a sync waits in the integration worktree already: sync continue, or sync abort");
+    rmSync(join(c.dir, SYNC_ASK), { force: true });
+    recoverMerge(c); // never a sync on top of half a merge
+    return syncFrom(c, from, word === "resolve");
+  } finally {
+    unclaimRun(lock);
+  }
+}
+
+// Only for a tree that was clean before what is now being taken out.
+function restoreTree(into: string): void {
+  if (git(into, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").code === 0) git(into, "merge", "--abort");
+  git(into, "restore", "--staged", "--worktree", "--", ".");
+  git(into, "clean", "-dfq");
+}
+
+// leave: a conflict or a failed check stays in the integration worktree for the lead to fix.
+function syncFrom(c: Ctx, from: string | undefined, leave: boolean): number {
+  const into = join(c.dir, "worktrees", INTEGRATION);
+  if (mustGit(into, "status", "--porcelain") !== "") throw new Fail(`the integration worktree ${into} has uncommitted changes: commit them (driver commit) or take them out first`);
+  const main = newestMain(c, "--from", from);
+  const sha = mustGit(c.repo, "rev-parse", `${main}^{commit}`);
+  if (git(into, "merge-base", "--is-ancestor", sha, "HEAD").code === 0) {
+    boardOp(c.dir, "synced", { sha });
+    return out(`bfw/${c.run}/main already holds ${main} (${sha.slice(0, 12)})\n`);
+  }
+  const giveUp = (why: string) => {
+    if (leave) writeFileSync(join(c.dir, SYNC_OPEN), `${JSON.stringify({ main, sha })}\n`);
+    else restoreTree(into);
+    process.stderr.write(`sync: ${why}\n${leave ? `It waits in ${into}: fix it there, then sync continue (or sync abort)` : `Nothing changed. sync resolve${from === undefined ? "" : ` --from ${from}`} leaves it in the integration worktree for you to fix`}\n`);
+    return 1;
+  };
+  const m = git(into, "merge", "--no-ff", "--no-commit", sha);
+  setAsideLeftovers(c, { id: "_sync" }, into);
+  if (m.code !== 0) {
+    const files = git(into, "diff", "--name-only", "--diff-filter=U").out.trim().split("\n").filter(Boolean);
+    if (files.length === 0) {
+      restoreTree(into);
+      throw new Fail(`merging ${main} failed: ${(m.err || m.out).trim().split("\n")[0]}`);
+    }
+    return giveUp(`${main} (${sha.slice(0, 12)}) conflicts with the run's work in ${files.join(", ")}`);
+  }
+  const wrong = syncChecks(c, into);
+  if (wrong.length > 0) return giveUp(`with ${main} (${sha.slice(0, 12)}) merged in,\n${wrong.map(w => `  ${w}\n`).join("")}`.trimEnd());
+  return syncCommit(c, into, main, sha);
+}
+
+function syncContinue(c: Ctx, open: string): number {
+  const into = join(c.dir, "worktrees", INTEGRATION);
+  const { main, sha } = JSON.parse(readFileSync(open, "utf8")) as { main: string; sha: string };
+  if (git(into, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").out.trim() !== sha) throw new Fail(`the integration worktree no longer holds the merge of ${sha.slice(0, 12)}: sync abort, then sync again`);
+  const marked = git(into, "diff", "--name-only", "--diff-filter=U", "-z").out.split("\0").filter(f => f !== "" && existsSync(join(into, f)) && /^(<{7}|>{7})( |$)/m.test(readFileSync(join(into, f), "utf8")));
+  if (marked.length > 0) throw new Fail(`${marked.join(", ")} still ${marked.length > 1 ? "have" : "has"} conflict markers`);
+  mustGit(into, "add", "-A");
+  const wrong = syncChecks(c, into);
+  if (wrong.length > 0) {
+    process.stderr.write(`sync: with ${main} (${sha.slice(0, 12)}) merged in,\n${wrong.map(w => `  ${w}\n`).join("")}It still waits in ${into}\n`);
+    return 1;
+  }
+  const code = syncCommit(c, into, main, sha);
+  rmSync(open, { force: true });
+  return code;
+}
+
+// What fails on the merged tree: all of it, not only the first, so the lead sees how far main and
+// the run have drifted apart. A check's own changes to files are taken out again.
+function syncChecks(c: Ctx, into: string): string[] {
+  const board = needBoard(c);
+  const wrong: string[] = [];
+  if (board.install !== undefined) {
+    const r = grouped(board.install, into, 900_000);
+    if (r.status !== 0) return [`install failed (${board.install}): ${tailOf(r)}`];
+  }
+  const seen = new Set<string>();
+  let passed = "";
+  for (const t of board.tasks) {
+    if (t.state !== "merged" || t.reverted !== undefined || t.backend === "subagent" || seen.has(t.done_check)) continue;
+    seen.add(t.done_check);
+    const r = grouped(passed === "" ? t.done_check : withoutShared(t.done_check, passed), into, 600_000);
+    if (r.status === 0) passed = t.done_check;
+    else wrong.push(`${t.id}'s done_check fails (${r.error ? "timed out" : `exit ${r.status}`}): ${tailOf(r)}`);
+  }
+  if (board.merge_check !== undefined) {
+    const r = grouped(board.merge_check, into, 900_000);
+    if (r.status !== 0) wrong.push(`merge_check fails (${r.error ? "timed out" : `exit ${r.status}`}): ${tailOf(r)}`);
+  }
+  const changed = [...mustGit(into, "diff", "--name-only").split("\n"), ...mustGit(into, "ls-files", "--others", "--exclude-standard").split("\n")].filter(Boolean);
+  if (changed.length > 0) {
+    git(into, "restore", "--worktree", "--", ".");
+    git(into, "clean", "-dfq");
+    wrong.push(`install or a check changed files: ${changed.slice(0, 5).join(", ")}`);
+  }
+  return wrong;
+}
+
+function syncCommit(c: Ctx, into: string, main: string, sha: string): number {
+  mustGit(into, "commit", "-q", "-m", `bfw: bring in ${main} (${sha.slice(0, 12)})`);
+  boardOp(c.dir, "synced", { sha });
+  out(`bfw/${c.run}/main now holds ${main} (${sha.slice(0, 12)}), and every merged task's check passes on it. Measurements from before it are out of date\n`);
+  if (hasCloud(c)) {
+    // cloud tasks start from origin's copy
+    const p = pushIntegration(c);
+    if (p !== undefined) {
+      process.stderr.write(`pushing bfw/${c.run}/main failed: ${p}\nPush it before the next cloud task starts\n`);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// One command on two builds, by turns: a machine's speed drifts through the day, so numbers taken
+// at different times don't compare. Which side goes first alternates too.
+function compare(c: Ctx, pos: string[]): number {
+  const board = needBoard(c);
+  if (pos.length > 0) throw new Fail(`compare takes no ${pos[0]}: name the two sides with --a and --b`);
+  const cmd = (c.flags.command ?? "").trim();
+  if (cmd === "") throw new Fail("compare needs --command <what to run on each build>");
+  const pairs = Number(c.flags.pairs ?? 10);
+  if (!Number.isInteger(pairs) || pairs < MIN_PAIRS || pairs > 200) throw new Fail(`--pairs must be a whole number from ${MIN_PAIRS} (fewer can't tell a difference from noise) to 200`);
+  const read = c.flags.read ?? "time";
+  if (read !== "time" && read !== "number") throw new Fail("--read is time or number");
+  const better = c.flags.better ?? "less";
+  if (better !== "less" && better !== "more") throw new Fail("--better is less or more");
+  const sec = Number(c.flags["timeout-sec"] ?? 600);
+  if (!(sec > 0)) throw new Fail("--timeout-sec must be a number of seconds");
+  const made: string[] = [];
+  const side = (which: "a" | "b", ref: string) => {
+    const named = join(c.dir, "scratch", ref);
+    if (RUN_ID.test(ref) && existsSync(named)) return { ref: `scratch checkout ${ref}`, path: named, sha: mustGit(named, "rev-parse", "HEAD"), ready: true };
+    // the same length for both: where a program lies can change how fast it runs
+    const path = join(c.dir, "scratch", `compare-${process.pid}-${which}`);
+    made.push(path);
+    return { ref, path, sha: addScratch(c, path, ref), ready: false };
+  };
+  try {
+    const a = side("a", c.flags.a ?? mainCommit(c, board));
+    const b = side("b", c.flags.b ?? `bfw/${c.run}/main`);
+    for (const s of [a, b]) {
+      if (s.ready) continue;
+      for (const step of [board.install, c.flags.build]) {
+        if (step === undefined) continue;
+        const r = grouped(step, s.path, 1_800_000);
+        if (r.status !== 0) throw new Fail(`building ${s.ref} (${s.sha.slice(0, 12)}) failed (${step}): ${tailOf(r)}`);
+      }
+    }
+    const once = (s: typeof a): number => {
+      const t0 = performance.now();
+      const r = grouped(cmd, s.path, sec * 1000);
+      const ms = performance.now() - t0;
+      if (r.status !== 0) throw new Fail(`the command failed on ${s.ref} (${s.sha.slice(0, 12)}) (${r.error ? "timed out" : `exit ${r.status}`}): ${tailOf(r)}`);
+      if (read === "time") return ms;
+      const n = lastNumber(r.stdout ?? "");
+      if (n === undefined || n <= 0) throw new Fail(`the command on ${s.ref} printed ${n === undefined ? "no number" : `${n}`}; compare needs one above 0: ${tailOf(r)}`);
+      return n;
+    };
+    const got: { a: number[]; b: number[] } = { a: [], b: [] };
+    // one of each first, not counted: it fills caches for both
+    once(a);
+    once(b);
+    for (let i = 0; i < pairs; i++) {
+      for (const which of i % 2 === 0 ? (["a", "b"] as const) : (["b", "a"] as const)) got[which].push(once(which === "a" ? a : b));
+    }
+    const v = verdict(got.a, got.b);
+    const unit = read === "time" ? " ms" : "";
+    const show = (x: number) => `${Number(x.toPrecision(4))}${unit}`;
+    const by = (ratio: number) => `${Math.abs((ratio - 1) * 100).toFixed(1)}% ${ratio < 1 ? "less" : "more"}`;
+    appendFileSync(join(c.dir, "measures.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), command: cmd, read, better, a: { ref: a.ref, sha: a.sha, median: v.a, values: got.a }, b: { ref: b.ref, sha: b.sha, median: v.b, values: got.b }, ratio: v.ratio, low: v.low, high: v.high, real: v.real })}\n`);
+    out(`a: ${a.ref} (${a.sha.slice(0, 12)}): ${show(v.a)}\nb: ${b.ref} (${b.sha.slice(0, 12)}): ${show(v.b)}\n${pairs} pairs by turns, the middle value of each\n`);
+    if (v.real) out(`real: b is ${v.ratio < 1 === (better === "less") ? "better" : "worse"}, ${by(v.ratio)} than a (95% range: ${by(v.low)} to ${by(v.high)})\n`);
+    else out(`noise: no difference shown. b could be anywhere from ${by(v.low)} to ${by(v.high)} than a; more --pairs narrows that\n`);
+    const busy = needBoard(c).tasks.filter(t => t.state === "running" && t.backend === "local").length;
+    if (busy > 0) out(`${busy} local worker${busy > 1 ? "s were" : " was"} running here: that adds noise, so a small difference may be missed\n`);
+    return 0;
+  } finally {
+    for (const p of made) removeScratch(c, p);
+  }
+}
+
+// A branch with only the merged tasks the lead picks, on the newest main branch, so the user can
+// take them while the run goes on. It is put together and checked in a throwaway checkout, and
+// exists only once its checks pass there. A later sync brings it back once it is merged.
+function offer(c: Ctx, pos: string[]): number {
+  const board = needBoard(c);
+  const [name = "", list = ""] = pos;
+  if (!RUN_ID.test(name)) throw new Fail(`offer name ${JSON.stringify(name)}: use a-z, 0-9 and -`);
+  if (pos.length !== 2) throw new Fail("offer needs a name and the tasks, as one list: offer <name> <a,b>");
+  const branch = `bfw/${c.run}/offer-${name}`;
+  if (git(c.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).code === 0) throw new Fail(`${branch} exists: pick another name`);
+  const chosen = ids(list, "the tasks").map(id => task(board, id));
+  const picked = new Set(chosen.map(t => t.id));
+  const own = c.flags.with === undefined ? [] : ids(c.flags.with, "--with");
+  const line = mustGit(c.repo, "rev-list", "--first-parent", "--reverse", `bfw/${c.run}/main`).split("\n");
+  const picks: Array<{ sha: string; t?: Task }> = [];
+  for (const t of chosen) {
+    if (t.state !== "merged" || t.reverted !== undefined) throw new Fail(`${t.id} is ${t.reverted === undefined ? t.state : "reverted"}; only a merged task is offered`);
+    for (const d of t.depends_on) {
+      const dep = task(board, d);
+      if (picked.has(d)) continue;
+      if (dep.offered === undefined) throw new Fail(`${t.id} builds on ${d}: offer them together, or ${d} first`);
+      out(`${t.id} builds on ${d}, offered on ${dep.offered}: the checks tell whether the main branch has it yet\n`);
+    }
+    const sha = mergeOf(c, t);
+    if (sha !== undefined) picks.push({ sha, t });
+    else if (own.length === 0) throw new Fail(`${t.id} has no merge commit (you did its work yourself, or it changed nothing): name your own commits with --with`);
+  }
+  for (const x of own) {
+    const sha = git(c.repo, "rev-parse", "--verify", "--quiet", `${x}^{commit}`).out.trim();
+    if (sha === "" || !line.includes(sha)) throw new Fail(`--with ${x} isn't one of your commits on bfw/${c.run}/main`);
+    if (git(c.repo, "rev-parse", "--verify", "--quiet", `${sha}^2`).code === 0) throw new Fail(`--with ${x} is a merge: name the task, or your own commit`);
+    picks.push({ sha });
+  }
+  picks.sort((x, y) => line.indexOf(x.sha) - line.indexOf(y.sha));
+  const onto = newestMain(c, "--onto", c.flags.onto);
+
+  const path = join(c.dir, "scratch", `offer-${process.pid}`);
+  try {
+    addScratch(c, path, onto);
+    let commits = 0;
+    for (const p of picks) {
+      const what = p.t?.id ?? p.sha.slice(0, 12);
+      const r = git(path, "cherry-pick", "--no-commit", ...(p.t === undefined ? [] : ["-m", "1"]), p.sha);
+      if (r.code !== 0) {
+        const files = git(path, "diff", "--name-only", "--diff-filter=U").out.trim().split("\n").filter(Boolean);
+        const others = board.tasks.filter(o => o.state === "merged" && !picked.has(o.id) && files.some(f => o.files.some(g => matchesGlob(f, g.replace(/^\.\//, ""))))).map(o => o.id);
+        throw new Fail(`${what} doesn't apply to ${onto} on its own: a conflict in ${files.join(", ") || (r.err || r.out).trim().split("\n")[0]}.${others.length > 0 ? ` ${others.join(", ")} also changed that: offer them together, or` : ""} sync first and try again`);
+      }
+      if (git(path, "diff", "--cached", "--quiet").code === 0) {
+        out(`${what}: ${onto} has it already\n`);
+        continue;
+      }
+      if (p.t === undefined) mustGit(path, "commit", "-q", "-C", p.sha);
+      else {
+        // for the main branch's history: the task's title, and what its worker concluded
+        const body = [p.t.summary ?? "", ...(p.t.checks ?? []).map(x => `- ${x}`)].filter(Boolean).join("\n");
+        mustGit(path, "commit", "-q", "-m", p.t.title, ...(body ? ["-m", body] : []));
+      }
+      commits++;
+    }
+    if (commits === 0) throw new Fail(`nothing to offer: ${onto} has all of it already`);
+    const sha = mustGit(path, "rev-parse", "HEAD");
+    for (const [what, cmd] of [["install", board.install], ...chosen.map(t => [`${t.id}'s done_check`, t.done_check]), ["merge_check", board.merge_check]] as Array<[string, string | undefined]>) {
+      if (cmd === undefined) continue;
+      const r = grouped(cmd, path, 900_000);
+      if (r.status !== 0) throw new Fail(`${what} fails on ${onto} with only these tasks (${r.error ? "timed out" : `exit ${r.status}`}): ${tailOf(r)}\nNo branch was made. If it needs a test or a fix of yours, name that commit with --with; if it needs another task, offer them together`);
+    }
+    const b = ledger(c, "plan", "branch", "--repo", c.repo, "--name", branch);
+    mustGit(c.repo, "branch", "--no-track", branch, sha);
+    // cleanup deletes the branch once it is merged there, and refuses before
+    mustGit(c.repo, "branch", `--set-upstream-to=${onto}`, branch);
+    ledger(c, "live", b);
+    boardOp(c.dir, "offered", { ids: chosen.map(t => t.id), branch });
+    out(`${branch} at ${sha.slice(0, 12)}: ${chosen.map(t => t.id).join(", ")} on ${onto}, ${commits} commit${commits > 1 ? "s" : ""}, checks passed\n`);
+    return out("It is only here: pushing it, or a pull request from it, takes the user's yes. Once it is merged, sync brings it back into the run\n");
+  } finally {
+    removeScratch(c, path);
+  }
+}
+
 // ---------- helpers ----------
 
 // The build output merges set aside in .bfw/<run>/leftovers/: what a build recreates (the
@@ -2253,7 +2653,7 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 // file untracked and not ignored now is one the old .gitignore hid and the merged one doesn't:
 // output an earlier build left there (dist/, say). It would fail the check (a formatter reads
 // it) or block the merge as the check's own change, so it goes to .bfw/<run>/leftovers/<task>/.
-function setAsideLeftovers(c: Ctx, t: Task, into: string): void {
+function setAsideLeftovers(c: Ctx, t: { id: string }, into: string): void {
   const stray = git(into, "ls-files", "--others", "--exclude-standard", "-z").out.split("\0").filter(Boolean);
   if (stray.length === 0) return;
   const aside = join(c.dir, "leftovers", t.id);
@@ -2309,7 +2709,8 @@ function briefFor(board: Board, t: Task, branch: string, template: string, here:
     RUN: board.run,
     BRANCH: branch,
     GOAL: board.spec.goal,
-    DONE: list(board.spec.done),
+    FOCUS: board.spec.focus === undefined ? "" : `What this run goes for, which decides what is worth doing: ${board.spec.focus.trim()}\n\n`,
+    DONE: list(board.spec.stop === undefined ? board.spec.done : [...board.spec.done, board.spec.stop]),
     OUT_OF_SCOPE: list(board.spec.out_of_scope),
     FILES: t.files.map(f => `\`${f}\``).join(", "),
     DONE_CHECK: t.done_check,

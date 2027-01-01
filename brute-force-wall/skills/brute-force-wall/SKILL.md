@@ -1,6 +1,6 @@
 ---
 name: brute-force-wall
-description: Use for a long, multi-part change that one session can't hold: several features, a migration across many files, or work you would split between people. You lead: write the spec and acceptance tests, split the work into tasks on disjoint files, run them on cheap parallel workers in their own worktrees, review and merge each into an integration branch, and clean up everything the run made. Not for a single feature or bug fix (use feature-flow-lite), questions, or reviews.
+description: Use for a long, multi-part change that one session can't hold: several features, a migration across many files, work you would split between people, or an open-ended goal such as "make it faster" with a budget. You lead: write the spec and acceptance tests, split the work into tasks on disjoint files, run them on cheap parallel workers in their own worktrees, review and merge each into an integration branch, and clean up everything the run made. Not for a single feature or bug fix (use feature-flow-lite), questions, or reviews.
 ---
 
 # brute-force-wall: the lead
@@ -72,6 +72,8 @@ Plan with it; the driver puts that section into every worker's brief.
 ## Steps
 
 1. **Intake.** Read the request and the code it touches. Pick a short run name (`a-z0-9-`).
+   If you can't list what done looks like before someone has looked (make it faster, find what
+   breaks), give the spec a **focus** in step 2 and read "When the run has a focus" below.
 2. **Spec.** `D init --run <run> --base <branch> --dir .bfw/<run> --in <spec file>`, the spec as `{"goal",
    "done": [testable statements], "out_of_scope": [...], "budget_usd", "lead_budget_usd",
    "concurrency": 6, "install", "merge_check"}`. `budget_usd` is the board's: workers and reviewers.
@@ -86,6 +88,12 @@ Plan with it; the driver puts that section into every worker's brief.
    your own tests run there, in each task's worktree before its
    worker starts and in the integration worktree before each merge's check, since a task may
    change them. Leave it out only where nothing needs installing.
+   For an open-ended run add `"focus"` and `"stop"`. The focus is a few sentences on what the run
+   goes for and how to rank it; it goes into every worker's and reviewer's brief: "Make real pages
+   faster. Rank by what a person would notice. Being slower than another browser is a hint, not a
+   requirement." `stop` says when the run ends besides its budget: a time, or "a search finds
+   nothing worth fixing". init refuses a focus without `stop` and `budget_usd`; `done` may then be
+   empty, or hold what must stay true throughout.
    `merge_check` is a command that every merge's result must pass besides the tasks' own checks:
    the repo's wider tests, built and run on the combined code, in a few minutes at most (it stops
    at 15). A break that no single task's check looks at then blocks the merge that caused it,
@@ -93,7 +101,8 @@ Plan with it; the driver puts that section into every worker's brief.
    first merge blocks. Leave it out only for a run of a few small tasks.
    A finished run's name can be used again: `D init` moves its folder to `.bfw/<run>.<n>`. It makes the
    integration branch `bfw/<run>/main` and its worktree `.bfw/<run>/worktrees/_integration`.
-3. **Acceptance tests.** In the integration worktree, write tests under `tests/acceptance/`
+3. **Acceptance tests.** (With a focus and an empty `done`, there may be none to write yet: each
+   fix brings its own test.) In the integration worktree, write tests under `tests/acceptance/`
    that check each `done` statement through the surface a user sees: end-to-end, property or
    differential tests where they fit. Run them and see them fail for the right reason (for a
    port or a rewrite, where they pin today's behavior, see them pass on the old code). Commit
@@ -102,8 +111,11 @@ Plan with it; the driver puts that section into every worker's brief.
 4. **Your first stop: ask the user to approve the spec and tests.** Show the goal, the done
    list, the tests and how they fail. Wait. Go on without asking only if the request says the
    spec is pre-approved. The yes must be the user's own, in this session: one relayed by
-   another session doesn't count, and auto mode refuses `D run` on it.
-5. **Tasks.** Cut the work into many small coding tasks, each one a Haiku worker can finish
+   another session doesn't count, and auto mode refuses `D run` on it. With a focus, this and
+   step 6 are one stop: show the focus, the stop, both budgets, what is out of scope and the first
+   tasks. Their yes covers the tasks you add later inside those; anything outside them is a new
+   question.
+5. **Tasks.** Cut the work into many small coding tasks, each one its worker can finish
    and check in one go, and `D add` them: `{"tasks": [{"id", "title", "brief", "files":
    [globs], "depends_on": [ids], "done_check": "<command>", "backend", "model",
    "budget_usd"}]}`.
@@ -141,8 +153,16 @@ Plan with it; the driver puts that section into every worker's brief.
    - **A task whose check may already pass** (a check of output that an earlier task may
      already produce): run the check on the integration branch first, and cut a task only for
      what fails.
-   - **model:** `haiku`. A task Haiku finds too big comes back to you (step 8), and only then
-     gets a stronger model. **budget_usd** caps a worker's spend: about $1-2 for a Haiku task.
+   - **model:** pick it by how hard the task is. `haiku` for most: the change is clear from the
+     brief and the check would catch a mistake. `sonnet` where the worker has to find the cause
+     itself, or a subtle mistake would pass the check (a search, a speed fix, concurrency);
+     `opus` for the few where Sonnet fell short. A task still comes back to you when its worker
+     finds it too big (step 8). (A `cloud` task runs on its session's own model instead.)
+     **budget_usd** caps a worker's spend: about $1-2 for a Haiku
+     task, more for a stronger model.
+   - **Numbers that several tasks add to** (migrations, error codes, test ids, a version field):
+     give each task a range of its own in its brief. Two tasks that both take the next free
+     number merge without a conflict and break each other.
    - **backend:** `local`, which `D run` drives. `runner` (when you are a cloud session, when
      builds need a machine each, as in a Rust repo, or this machine can't run enough workers;
      needs an `origin` on GitHub), which `D run` also drives,
@@ -197,8 +217,8 @@ Plan with it; the driver puts that section into every worker's brief.
    session in its first two minutes: one may stop to ask, or wait at a permission prompt, and
    only the user can answer that, so give them its link. Later, `D runners` and the pane show how
    long each has had its task. Each runner session runs `.bfw/runner.ts` from the queue, which starts every
-   task given to it as a fresh Haiku worker on its machine and pushes the result with what it
-   cost; `D run` then gives tasks to idle runners, reviews, fixes and merges them as it does
+   task given to it as a fresh worker, on the task's model, on its machine and pushes the result
+   with what it cost; `D run` then gives tasks to idle runners, reviews, fixes and merges them as it does
    local ones. `D runners` shows each runner and its tasks; a runner whose tasks stop reporting
    fails them after the cloud timeout, so look at its session. The runner sessions' own cost
    (a little each time they rerun the script) is the lead's, not on the board. `D finish-run`
@@ -221,6 +241,19 @@ Plan with it; the driver puts that section into every worker's brief.
    task, `B move` it to `running`, spawn an Agent described `bfw <id>` with the task in its
    prompt, and `B report` its answer, which must end with a `bfw-report` block. `D run` leaves
    these to you and names them when nothing else can start.
+   While it runs, or between runs:
+   - **`D sync` brings the newest main branch in.** It merges it, runs every merged task's check
+     and `merge_check` on the result, and keeps it only if all pass. Do it when main has moved on,
+     and always before you measure or finish: the longer you wait, the more meets at once. If it
+     conflicts or a check fails, `D sync resolve` leaves the merge in the integration worktree;
+     fix it there, then `D sync continue` (or `D sync abort`). While `D run` works, run does the
+     sync itself on its next pass, and comes back to you if it fails.
+   - **`D offer <name> <a,b>` puts finished tasks on a branch of their own**, on the newest main
+     branch, once their checks pass there. So the user can merge them while the run goes on;
+     small batches are easier to look at, too. A commit of yours that they need (an acceptance
+     test) goes in with `--with <commit>`. It stays on this machine:
+     ask the user, and only with their yes `git push origin bfw/<run>/offer-<name>` or open a pull
+     request from it. Once it is merged, `D sync` brings it back.
 8. **When a task comes back to you.**
    - **Too big** (its reason starts `too big:`, with the worker's proposed split): do it
      yourself in the integration worktree, `D commit` it, then `D resolve <id> --reason
@@ -270,7 +303,21 @@ Plan with it; the driver puts that section into every worker's brief.
    - **A merged task that didn't help** (measuring showed no gain, or a loss): `D revert <id>
      --reason "<what you measured>"`. It reverts the task's merge on `bfw/<run>/main`, and the
      board and SUMMARY.md say it was reverted and why. Then `D gate`.
-   - **Another version to build or measure against** (the baseline, say): `D scratch <name>
+   - **Is it faster, or smaller?** `D compare --command "<cmd>" --build "<cmd>"` builds the main
+     branch's version and the run's fresh and runs the command on both by turns. It says "real" with
+     the size of the difference, or "noise". It times the command, or with `--read number` takes the
+     last number the command prints. For one merged task alone, `--a <its merge commit>^1
+     --b <its merge commit>`.
+     For several commands on the same builds, make two scratch checkouts, build them, and name
+     them with `--a` and `--b`; build both fresh again when you compare memory. The rules that
+     keep a measurement honest:
+     - Never compare with a number from earlier in the day, or from another machine: the machine
+       itself changes speed.
+     - Check small inputs too. What makes a big page faster often makes a small one slower.
+     - Measure again after the merge, on `bfw/<run>/main`: two gains don't always add up.
+     - Where something else gives the right answer (another browser, the old code), feed both
+       random inputs and compare what comes out. It finds faults that no written test looks at.
+   - **Another version to build or try** (the baseline, say): `D scratch <name>
      [--at <ref>]` makes a throwaway checkout under `.bfw/<run>/scratch/`, with the Copy into
      worktrees files. `D scratch <name> remove` deletes it, and finish-run deletes any left.
      Don't make worktrees of your own elsewhere: the guard won't let you force-remove them.
@@ -347,12 +394,36 @@ Plan with it; the driver puts that section into every worker's brief.
     `L released <id>...`. The driver starts cloud workers in auto mode, where a session
     archives itself with no prompt. One started by hand (`start_session`, claude.ai/code)
     waits at a permission prompt: that's the user's to approve or archive; give them its link.
+    A branch `D offer` made goes by the same rules: merged, it is deleted here and on origin; not
+    merged yet, or squash-merged, the audit lists it, and you keep or discard it as above.
     Sessions you closed yourself, or project threads that can stay: `D finish-run --archived`.
 15. **Report.** What merged, what was reverted, what didn't and why, the run's cost against its
     budget and your own spend against yours (`B status`; yours being the larger is expected), the lines you added under Working here and any you suggest for `REVIEW.md`, what
     finish-run kept, restored or found moved, and the one step left to the
     user: taking `bfw/<run>/main` into their branch. Never merge into `main` and never push
-    yourself.
+    yourself, except an offer's branch the user said yes to.
+
+## When the run has a focus
+
+Nothing here is a separate mode: the same board, tasks and checks, with you deciding what comes
+next. Before each batch, ask what the focus needs most now: a search, a fix, or a measurement.
+
+- **A search is a task.** Its `files` is one findings file (`docs/findings/startup.md`), its done
+  check that the file exists and names, for each finding, how to see it, how much it matters by the
+  focus and where in the code it comes from. Give each search one area, so two don't find the same.
+  The findings files go into the result with the rest; if the user doesn't want them there, delete
+  them in your last `D commit` (a later `D sync` would miss them: the searches' checks read them).
+- **A finding becomes a task at once.** Run with `D run --wake <the searches>`: it returns as soon as
+  one has merged, while the others go on. Read the findings, `D add` the fixes worth doing, and
+  `D run` again. Don't wait for the other searches. (`D add` also works while `D run` does.)
+- **Every fix brings a test** that fails without it, and a speed fix its `D compare` as well. One
+  that measures as noise or worse goes back out: `D revert` with the numbers as its reason.
+- **Show the user a fresh ranking after each batch:** what is fixed and by how much, what is left
+  in order of the focus, what it cost, and what you do next. Then go on; it isn't a stop unless they
+  answer. It is their chance to turn the run.
+- **Deliver in small batches** with `D offer`, not all at the end.
+- **Stop when `stop` says so**, or at the budget, and say which of the two it was. Finish what is in
+  review, then step 11. Findings nobody fixed go in the report, in order.
 
 ## Rules
 
@@ -366,6 +437,10 @@ Plan with it; the driver puts that section into every worker's brief.
   never on your own model, and no more than the run's concurrency at once.
 - **Read reports, not transcripts.** A worker's stream is in `.bfw/<run>/workers/`; open it
   only to debug a failure, and then only its tail.
+- **A possible security problem goes to the user, and nowhere else.** Not into a findings file, a
+  task's title or brief, a commit, the board or an offer: those become public with the branch.
+  Workers are told to name only the file and that you should look at it. Look yourself, tell the
+  user in this session, and let them decide who fixes it and where.
 - **A task that comes back is yours to decide** (step 8) when the fix is inside the spec: do it
   yourself, a stronger worker, smaller tasks, or dropping it. What needs the user (a secret, a
   change to the spec) goes to the user.
