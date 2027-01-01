@@ -45,8 +45,21 @@ async function main(argv: string[]): Promise<number> {
   if (!(span > 0) || !(every > 0)) throw new Fail("--for and --poll take a number of seconds");
   const top = git(process.cwd(), "rev-parse", "--show-toplevel");
   if (top.code !== 0) throw new Fail("run it from inside the repo");
+  if (signedOut()) throw new Fail("claude isn't signed in on this machine, so no worker can run here: say so and stop. The lead has to use cloud tasks instead");
   const r = new Runner(top.out.trim(), run, name);
   return await r.work(Date.now() + span * 1000, every * 1000);
+}
+
+// As the driver's: only a clear "not signed in" counts.
+function signedOut(): boolean {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const k of PARENT_ENV) delete env[k];
+  const r = spawnSync(process.env.BFW_CLAUDE || "claude", ["auth", "status", "--json"], { env, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    return (JSON.parse(r.stdout ?? "") as { loggedIn?: unknown } | null)?.loggedIn === false;
+  } catch {
+    return false;
+  }
 }
 
 class Runner {
