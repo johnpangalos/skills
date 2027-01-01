@@ -109,7 +109,9 @@ Plan with it; the driver puts that section into every worker's brief.
    "budget_usd"}]}`.
    - **title and brief:** the title names the task in a few words (status shows 60 characters);
      the brief says in full what to change, where and what must stay the same. The worker and
-     its reviewer get both, so nothing the worker needs goes only in the title.
+     its reviewer get both, so nothing the worker needs goes only in the title. A speed task's
+     brief also names two or three unrelated workloads and the repo's timing tests, and asks for
+     their numbers before and after in the report.
    - **Size:** one slice of behavior, a few files, one slice of the acceptance tests. If you
      can't say in two sentences what a task changes, cut it again. Workers pick tasks up as
      slots free, so many small tasks keep every slot busy; a big one ties up a slot and fails
@@ -291,6 +293,11 @@ Plan with it; the driver puts that section into every worker's brief.
       test on the base (`D scratch base`, built there), from inside that checkout, and make sure
       it's the base's own build that runs. A program started from another folder may load that
       folder's files.
+    - **If the run was about speed or memory, look for what got slower elsewhere.** The workloads
+      you meant to improve don't show it. Also measure a few that have nothing to do with the
+      goal (other kinds of data, loops and sizes), on the base and on the branch, in turns on the
+      same quiet machine. And compare the numbers inside the repo's timing tests, not only pass
+      or fail: one that passes just under its limit here fails in the project's CI.
 12. **Learn.** Add a line under Working here in the integration worktree's
     `BRUTE_FORCE_WALL.md` for each thing this run taught about working in this repo that a
     worker or a later lead would need (a setting, a tool's quirk, a check that has to run a
@@ -326,6 +333,11 @@ Plan with it; the driver puts that section into every worker's brief.
     - **Its work isn't worth keeping** (a failed approach, a test run): say why, and only with
       the user's yes, `D finish-run --discard "<why>"`. Never discard code to make the audit
       pass.
+
+    **Origin may refuse to delete branches** (a cloud session's access to GitHub often doesn't
+    cover it). finish-run then keeps them on purpose, and the audit prints one command that
+    deletes them, each only at the commit it judged. Give it to the user in your report to run in
+    their own clone. Don't try another way around the refusal.
 
     Anything else the audit lists is your job: fix what keeps it (a dirty worktree, an
     unmerged task branch), keep it with `L kept <id>... --reason "<why>"`, or, with the user's

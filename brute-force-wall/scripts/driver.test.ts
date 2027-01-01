@@ -2957,3 +2957,15 @@ test("X17 a reviewer whose checkout is gone doesn't stop the next review, and on
   s.ok(["run"]);
   assert.equal(s.task("b").state, "merged");
 });
+
+test("X18 finish-run where origin refuses deletes ends clean, with the command for the owner; run again after it, nothing is left", () => {
+  const s = withOrigin();
+  cloudInReview(s);
+  s.ok(["merge", "c"]);
+  sh(s.origin, "git", "config", "receive.denyDeletes", "true");
+  const r = s.ok(["finish-run", "--archived", "--discard", "a test"]);
+  assert.match(r.out, /left on purpose: 2 branches[\s\S]*:refs\/heads\/bfw\/r1\/[\s\S]*audit: nothing left behind/);
+  sh(s.origin, "git", "config", "receive.denyDeletes", "false");
+  sh(s.repo, "sh", "-c", r.out.split("\n").find(l => l.startsWith("  git push "))!);
+  assert.equal(sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/*"), "");
+});

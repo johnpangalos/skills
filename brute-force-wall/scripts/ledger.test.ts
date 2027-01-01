@@ -1005,3 +1005,62 @@ test("C23 kept takes several ids, all or none; live and discard refuse more than
   assert.match(two.err, /one record/);
   assert.equal(list(s.run).find(x => x.id === c)!.state, "planned");
 });
+
+test("C21 a branch the remote won't let cleanup delete is kept for its owner, with one command that deletes them all", () => {
+  const s = setUp();
+  const origin = join(s.root, "origin.git");
+  sh(s.root, "git", "init", "-q", "--bare", origin);
+  sh(s.repo, "git", "remote", "add", "origin", origin);
+  const ids = ["a", "b", "c"].map(n => {
+    sh(s.repo, "git", "push", "-q", "origin", `main:bfw/r1/${n}`);
+    const id = idOf(s.run("plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", `bfw/r1/${n}`));
+    s.run("live", id);
+    return id;
+  });
+  const tip = sh(s.repo, "git", "rev-parse", "main");
+  const left = () => sh(s.repo, "git", "ls-remote", "origin", "refs/heads/bfw/*").split("\n").filter(Boolean).length;
+  // GitHub's answer to a session whose access doesn't cover the branch
+  const git403 = join(s.root, "git403");
+  writeFileSync(git403, `#!/bin/sh\ncase " $* " in *" push "*) echo "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 403" >&2; exit 128;; esac\nexec git "$@"\n`);
+  chmodSync(git403, 0o755);
+  const at = (bin: string, ...args: string[]) => spawnSync(process.execPath, [CLI, ...args, "--dir", s.dir], { cwd: s.repo, encoding: "utf8", env: { ...process.env, BFW_GIT: bin } });
+  const c = at(git403, "cleanup", "--apply", "--include-remote", "--id", ids.slice(0, 2).join(","));
+  assert.equal(c.status, 0, c.stderr);
+  assert.match(c.stdout, /kept\t[^\n]*doesn't allow deleting it from here/);
+  const d = at(git403, "discard", ids[2]!, "--sha", tip, "--reason", "test run");
+  assert.equal(d.status, 1);
+  const audit = s.run("audit");
+  assert.equal(audit.code, 0, "left on purpose");
+  assert.match(audit.out, /3 branches[\s\S]*nothing left behind/);
+  assert.equal(left(), 3);
+  // the owner's clone: a branch that moved since stays, the others go
+  sh(s.repo, "git", "commit", "-q", "--allow-empty", "-m", "later");
+  sh(s.repo, "git", "push", "-q", "origin", "main:bfw/r1/b");
+  const clone = join(s.root, "owner");
+  sh(s.root, "git", "clone", "-q", origin, clone);
+  spawnSync("sh", ["-c", audit.out.split("\n").find(l => l.startsWith("  git push "))!], { cwd: clone });
+  assert.equal(left(), 1);
+  // the next cleanup sees what is gone, and deletes the rest where it is allowed to
+  assert.equal(at("git", "cleanup", "--apply", "--include-remote").status, 0);
+  assert.equal(left(), 0);
+  const again = s.run("audit");
+  assert.equal(again.out, "audit: nothing left behind\n");
+});
+
+test("C21 a branch that moved or a lost connection isn't taken for a refusal", () => {
+  const s = setUp();
+  const origin = join(s.root, "origin.git");
+  sh(s.root, "git", "init", "-q", "--bare", origin);
+  sh(s.repo, "git", "remote", "add", "origin", origin);
+  sh(s.repo, "git", "push", "-q", "origin", "main:bfw/r1/a");
+  const id = idOf(s.run("plan", "remote-branch", "--repo", s.repo, "--remote", "origin", "--name", "bfw/r1/a"));
+  s.run("live", id);
+  const fake = join(s.root, "fakegit");
+  for (const say of [" ! [rejected] x (stale info)", " ! [remote rejected] x (cannot lock ref 'x')", "fatal: unable to access 'x': Could not resolve host"]) {
+    writeFileSync(fake, `#!/bin/sh\ncase " $* " in *" push "*) echo "${say}" >&2; exit 1;; esac\nexec git "$@"\n`);
+    chmodSync(fake, 0o755);
+    const c = spawnSync(process.execPath, [CLI, "cleanup", "--apply", "--include-remote", "--dir", s.dir], { cwd: s.repo, encoding: "utf8", env: { ...process.env, BFW_GIT: fake } });
+    assert.equal(c.status, 1, say);
+    assert.equal(s.run("audit").code, 1, say);
+  }
+});
