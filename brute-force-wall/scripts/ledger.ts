@@ -65,7 +65,7 @@ const USAGE = `usage: node ledger.ts <command> ... --dir <.bfw/run>
   reconcile [--repo <path>] [--json] compare the ledger with what exists; report orphans
   cleanup [--apply] [--include-remote] [--id <id,...>] [--json]
                                      release what is safe; a dry run without --apply
-  audit [--repo <path>] [--json]     exit 1 if anything is still live, asked or orphaned, or
+  audit [--repo <path>] [--json]     print the command for branches only the owner can delete; exit 1 if anything is still live, asked or orphaned, or
                                      kept by cleanup with no reason the lead recorded`;
 
 class Fail extends Error {}
@@ -263,6 +263,11 @@ function discard(l: Ledger, a: Args): number {
     if (now !== sha) throw new Fail(`${r.remote}/${r.name} moved: it is at ${now}, not at ${sha}`);
     // the lease makes the remote refuse if the branch moved since the check
     const d = git(repo, "push", "-q", `--force-with-lease=refs/heads/${r.name}:${sha}`, String(r.remote), `:refs/heads/${r.name}`);
+    if (d.code !== 0 && refused(d.err)) {
+      l.update(r, { kept_by: "owner", refused_sha: sha });
+      l.setState(r, "kept", `${REFUSED}; discarded: ${a.opts.reason}`);
+      throw new Fail(`${r.remote}/${r.name}: ${REFUSED}; the audit prints the command for its owner`);
+    }
     if (d.code !== 0) throw new Fail(`couldn't delete ${r.remote}/${r.name}: ${d.err.trim().split("\n")[0]}`);
   } else throw new Fail(`${r.id} is a ${r.kind}: discard is for branches only`);
   l.setState(r, "released", `discarded: ${a.opts.reason}`);
@@ -347,8 +352,8 @@ function cleanup(l: Ledger, a: Args): number {
   const remote = a.flags.has("include-remote");
   const only = a.opts.id === undefined ? undefined : new Set(a.opts.id.split(",").map(x => x.trim()));
   // A keep cleanup decided (a dirty worktree, an unmerged branch) is tried again: its cause may
-  // be gone. A keep someone asked for with `kept --reason` stays.
-  const open = (r: Rec) => r.state === "planned" || r.state === "live" || (r.state === "kept" && r.kept_by === "cleanup");
+  // be gone, or the owner has deleted a branch the remote wouldn't let us delete. A keep someone asked for with `kept --reason` stays.
+  const open = (r: Rec) => r.state === "planned" || r.state === "live" || (r.state === "kept" && (r.kept_by === "cleanup" || r.kept_by === "owner"));
   const rs = compare(l, undefined, apply).records.filter(r => open(r) && (only === undefined || only.has(r.id)));
   rs.sort((x, y) => ORDER.indexOf(x.kind) - ORDER.indexOf(y.kind));
   const actions: Action[] = [];
@@ -357,7 +362,8 @@ function cleanup(l: Ledger, a: Args): number {
     if (res.result === "error") {
       if (r.error !== res.detail) l.update(r, { error: res.detail }); // a repeat run adds nothing
     } else {
-      if (res.result === "kept" && r.kept_by !== "cleanup") l.update(r, { kept_by: "cleanup" });
+      const by = res.refused === undefined ? "cleanup" : "owner";
+      if (res.result === "kept" && (r.kept_by !== by || r.refused_sha !== res.refused)) l.update(r, { kept_by: by, refused_sha: res.refused });
       // a repeat run that keeps it for the same reason adds nothing
       if (res.result !== r.state || (res.result === "kept" && res.detail !== r.reason)) l.setState(r, res.result, res.result === "kept" ? res.detail : undefined);
     }
@@ -411,7 +417,7 @@ function plannedAction(r: Rec): string {
   return `${verbs[r.kind]} ${describe(r)}`;
 }
 
-function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; detail?: string } {
+function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; detail?: string; refused?: string } {
   const what = `${plannedAction(r)}`;
   const failed = (cmd: { err: string; out: string }) => ({ what, result: "error" as const, detail: (cmd.err || cmd.out).trim().split("\n")[0] });
   switch (r.kind) {
@@ -490,6 +496,7 @@ function release(l: Ledger, r: Rec): { what: string; result: Action["result"]; d
       if (git(repo, "merge-base", "--is-ancestor", work, into).code !== 0) return { what, result: "kept", detail: `unmerged into ${into}` };
       // only the commit just judged: the remote refuses if someone pushed since
       const d = git(repo, "push", "-q", `--force-with-lease=refs/heads/${r.name}:${sha}`, String(r.remote), `:refs/heads/${r.name}`);
+      if (d.code !== 0 && refused(d.err)) return { what, result: "kept", detail: REFUSED, refused: sha };
       return d.code === 0 ? { what, result: "released" } : failed(d);
     }
     case "pr": {
@@ -543,11 +550,13 @@ function audit(l: Ledger, a: Args): number {
   // anything still running in the run's folder, whoever started it (the lead's dev server too)
   const running = processesIn(l.dir);
   const ok = left.length === 0 && rep.orphans.length === 0 && (running?.length ?? 0) === 0;
+  const owners = rep.records.filter(r => r.state === "kept" && r.kept_by === "owner");
   const unchecked = running === undefined ? `audit: couldn't check for processes running in ${l.dir}\n` : "";
-  if (a.flags.has("json")) out(`${JSON.stringify({ ok, left, orphans: rep.orphans, running: running ?? null }, null, 2)}\n`);
+  if (a.flags.has("json")) out(`${JSON.stringify({ ok, left, orphans: rep.orphans, running: running ?? null, for_owner: owners.length > 0 ? ownersCommand(owners) : null }, null, 2)}\n`);
   else
     out(
       unchecked +
+        (owners.length > 0 ? `left on purpose: ${owners.length} branch${owners.length > 1 ? "es" : ""} the remote won't let this session delete. The owner deletes ${owners.length > 1 ? "them" : "it"} with this, in their own clone:\n  ${ownersCommand(owners)}\n` : "") +
         (ok
           ? "audit: nothing left behind\n"
           : [
@@ -557,6 +566,23 @@ function audit(l: Ledger, a: Args): number {
             ].join("")),
     );
   return ok ? 0 : 1;
+}
+
+const REFUSED = "the remote doesn't allow deleting it from here";
+
+// Whether a push that deletes a branch failed because it isn't allowed (a cloud session's access
+// to GitHub, a protected branch), which no retry here gets past; a branch that moved since, a
+// race or a lost connection isn't that.
+function refused(err: string): boolean {
+  if (/stale info|cannot lock ref|failed to update ref/i.test(err)) return false;
+  return /\b403\b|permission|denied|denying|prohibited|not allowed|protected branch|\[remote rejected\]/i.test(err);
+}
+
+// One command that deletes the branches, each only at the commit that was judged.
+function ownersCommand(rs: Rec[]): string {
+  const byRemote = new Map<string, Rec[]>();
+  for (const r of rs) byRemote.set(String(r.remote), [...(byRemote.get(String(r.remote)) ?? []), r]);
+  return [...byRemote].map(([remote, of]) => ["git push", ...of.map(r => `--force-with-lease=refs/heads/${r.name}:${r.refused_sha}`), remote, ...of.map(r => `:refs/heads/${r.name}`)].join(" ")).join("; ");
 }
 
 // What the lead does about a session asked to archive itself.

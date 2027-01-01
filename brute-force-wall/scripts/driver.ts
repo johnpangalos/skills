@@ -1747,7 +1747,7 @@ function earlierWork(c: Ctx, branch: string, path: string): { branch: boolean; w
   return { branch: true, worktree: true };
 }
 
-const OPEN = (r: Record<string, string>) => r.state === "live" || r.state === "planned" || (r.state === "kept" && r.kept_by === "cleanup");
+const OPEN = (r: Record<string, string>) => r.state === "live" || r.state === "planned" || (r.state === "kept" && (r.kept_by === "cleanup" || r.kept_by === "owner"));
 
 // A run's branch or folder that already exists is someone else's: planning it would let cleanup
 // delete it.
@@ -1815,7 +1815,7 @@ function finishRun(c: Ctx): number {
   const isMain = (x: Record<string, string>) => (x.kind === "branch" || x.kind === "remote-branch") && x.name === main;
   recordPushedOffers(c, board, into);
   const recs = readLedger(c);
-  const rest = recs.filter(x => !isMain(x) && (x.state === "live" || x.state === "planned" || (x.state === "kept" && x.kept_by === "cleanup"))).map(x => x.id!);
+  const rest = recs.filter(x => !isMain(x) && (x.state === "live" || x.state === "planned" || (x.state === "kept" && (x.kept_by === "cleanup" || x.kept_by === "owner")))).map(x => x.id!);
   const r = rest.length > 0 ? runLedger(c, "cleanup", "--apply", "--include-remote", "--id", rest.join(",")) : { code: 0, out: "", err: "" };
   out(r.out);
   if (r.code !== 0) process.stderr.write(r.err);
@@ -2751,7 +2751,7 @@ function taskRecords(c: Ctx, t: Task): Array<{ id: string; kind: string; pid?: s
   const path = join(c.dir, "worktrees", t.id);
   const recs = JSON.parse(runLedger(c, "list", "--json").out || "[]") as Array<Record<string, string>>;
   return recs
-    .filter(r => r.state === "live" || r.state === "planned" || (r.state === "kept" && r.kept_by === "cleanup"))
+    .filter(r => r.state === "live" || r.state === "planned" || (r.state === "kept" && (r.kept_by === "cleanup" || r.kept_by === "owner")))
     .filter(r => (r.kind === "worktree" && r.path === path) || ((r.kind === "branch" || r.kind === "remote-branch") && r.name === (t.branch ?? `bfw/${c.run}/${t.id}`)) || (r.kind === "claude-data" && r.path === path) || ((r.kind === "process" || r.kind === "cloud-session") && r.task === t.id))
     .map(r => ({ id: r.id!, kind: r.kind!, pid: r.pid === undefined ? undefined : String(r.pid) }));
 }

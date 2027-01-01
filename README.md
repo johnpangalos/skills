@@ -4,6 +4,8 @@ Agent skills by [@johnpangalos](https://github.com/johnpangalos).
 
 | Skill | What it does |
 |---|---|
+| [brute-force-wall](brute-force-wall/skills/brute-force-wall/SKILL.md) (`brute-force-wall:brute-force-wall`) | Leads a long change that one session can't hold. The lead writes the spec and acceptance tests and splits the work into small tasks for cheap local or cloud workers. Each task is reviewed and has to pass checks its worker can't edit before it merges into the run's branch, and the run cleans up what it made. |
+| [brute-force-wall:setup](brute-force-wall/skills/setup/SKILL.md) | Sets a repo up, once, for brute-force-wall runs: a Stop hook that runs the repo's cheap checks, deny rules on the files that judge a change, a verify skill, REVIEW.md and BRUTE_FORCE_WALL.md. |
 | [feature-flow-lite](feature-flow-lite/SKILL.md) | Takes a feature, a fix or a page to done. It says what done means and how much to check it: testable criteria, a test for each, one try at breaking the change, then everything CI runs, once. A fresh agent critiques visual work, and Haiku does the bulk work on large features. Tuned for Opus 5.6 at medium effort. |
 | [figma-flow](figma-flow/SKILL.md) (`figma-flow:figma-flow`) | Routes a Figma node to the build that fits it, and holds what both share: lint the node for values code would have to guess at, export Figma's exact values with the scripts it carries, build with the project's own components and tokens, measure the result against those values, then have a fresh agent compare screenshots. |
 | [figma-flow:component](figma-flow/skills/component/SKILL.md) | Builds or checks a Figma component or component set (variants and states) in React, measured entry by entry against Figma's exact values. A component with no code yet is built under its Figma name. |
@@ -17,6 +19,7 @@ As Claude Code plugins, from this repo's marketplace:
 
 ```sh
 /plugin marketplace add johnpangalos/skills
+/plugin install brute-force-wall@johnpangalos-skills
 /plugin install feature-flow-lite@johnpangalos-skills
 /plugin install figma-flow@johnpangalos-skills
 /plugin install heavy-limiter@johnpangalos-skills
