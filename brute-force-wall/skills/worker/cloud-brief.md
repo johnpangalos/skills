@@ -19,7 +19,7 @@ run's integration branch:
 
 Goal: {{GOAL}}
 
-The run is done when:
+{{FOCUS}}The run is done when:
 {{DONE}}
 
 Out of scope for the whole run:
@@ -56,6 +56,9 @@ The task is done when this command passes, run from the repo's root:
   worker. Say what, if anything, is committed on your branch.
 - If it needs a change to a file outside your list (a shared config, another task's file),
   report `blocked` with a summary that starts `needs:`, naming the file and the change.
+- If you come across what may be a security problem, write no details of it anywhere: not in a
+  file, a commit or your report, which can all become public. Say in the report's summary only
+  "for the lead to look at: <file>", and go on with your task.
 - If a check can't run here for a reason outside the code (the sandbox refuses to start
   something), don't report working code as `failed`: report `done`, with that check in
   `checks` as "not run here: <why>". The lead's merge runs the done check again outside.
